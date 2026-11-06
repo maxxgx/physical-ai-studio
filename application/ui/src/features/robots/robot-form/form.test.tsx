@@ -91,7 +91,7 @@ describe('RobotType and FormFields', () => {
                         ...so101FollowerDefinition,
                         type: 'MuJoCo_SO101_Follower',
                         display_name: 'MuJoCo SO-101 Follower',
-                        simulation: { scenes: [], default_scene: 'default' },
+                        simulation: { scenes: [], default_scene: 'default', noun: 'simulation', cameras: true },
                     },
                 ])
             )

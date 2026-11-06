@@ -5,6 +5,8 @@ import { type ReactNode } from 'react';
 
 import { Button, Flex, Heading, Text, View } from '@geti-ui/ui';
 
+import { capitalized } from './robot-simulation';
+
 /**
  * Shown where a simulated robot should appear while its simulation is not running: offers to start
  * it (`onStart`, from `useSimulationDialog`), or to connect again after it was started elsewhere.
@@ -14,11 +16,14 @@ export const SimulationNotRunning = ({
     onStart,
     onReconnect,
     isStarting = false,
+    noun = 'simulation',
     title,
     description,
     actions,
 }: {
     robot: { name: string };
+    /** What the process is called (`launchNoun`): "simulation", "VR leader"... */
+    noun?: string;
     onStart?: () => void;
     /** Connects again, for after the simulation was started outside Studio. */
     onReconnect?: () => void;
@@ -42,17 +47,17 @@ export const SimulationNotRunning = ({
                 gap='size-200'
             >
                 <Heading level={3} margin={0}>
-                    {title ?? (isStarting ? 'Simulation starting' : 'Simulation not running')}
+                    {title ?? `${capitalized(noun)} ${isStarting ? 'starting' : 'not running'}`}
                 </Heading>
                 <Text>
                     {description ??
-                        `${robot.name} needs a running simulation. ` +
+                        `${robot.name} needs a running ${noun}. ` +
                             'Start it to see it here, move its joints and use it in environments.'}
                 </Text>
                 <Flex gap='size-100'>
                     {onStart !== undefined ? (
                         <Button variant='accent' onPress={onStart}>
-                            {isStarting ? 'Show progress…' : 'Start simulation…'}
+                            {isStarting ? 'Show progress…' : `Start ${noun}…`}
                         </Button>
                     ) : null}
                     {onReconnect !== undefined ? (
