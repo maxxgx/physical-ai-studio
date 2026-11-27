@@ -72,7 +72,26 @@ def test_teleop_tells_a_leader_that_asks_where_the_follower_is(store: Store, tmp
     control = TeleopControl(store, leader, TeleopControlConfig(grace_s=0))
     control.on_start()
     control.on_tick()
-    assert seen == [[0.0, 10.0]]  # the follower's measured joints, before the leader is read
+    assert seen == [[0.0, 10.0], [0.0, 10.0]]  # the follower's measured joints, before each reading
+    assert store.read(ACTION).value.tolist() == [5.0, 6.0]
+
+
+def test_teleop_starts_a_leader_that_reads_only_once_it_knows_the_follower(store: Store, tmp_path: Path) -> None:
+    leader = _leader(tmp_path)
+    read = leader.get_observation
+    seen: list[list[float]] = []
+
+    def read_after_follower() -> object:
+        if not seen:  # as the headset leader: it solves from the follower's joints
+            msg = "The headset leader needs the follower's joints first"
+            raise ConnectionError(msg)
+        return read()
+
+    leader.observe_follower = lambda positions: seen.append(list(positions))  # type: ignore[attr-defined]
+    leader.get_observation = read_after_follower  # type: ignore[method-assign,assignment]
+    control = TeleopControl(store, leader, TeleopControlConfig(grace_s=0))
+    control.on_start()
+    control.on_tick()
     assert store.read(ACTION).value.tolist() == [5.0, 6.0]
 
 
