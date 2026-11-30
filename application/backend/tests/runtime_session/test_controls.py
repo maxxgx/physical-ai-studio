@@ -76,6 +76,31 @@ def test_teleop_tells_a_leader_that_asks_where_the_follower_is(store: Store, tmp
     assert store.read(ACTION).value.tolist() == [5.0, 6.0]
 
 
+def test_teleop_passes_the_last_command_to_a_leader_that_takes_it(store: Store, tmp_path: Path) -> None:
+    # A takeover: the model squeezed the gripper to -10 while it measures 10 (the object stops the fingers).
+    store.write(ACTION, [0.0, -10.0], timestamp=time.monotonic())
+    leader = _leader(tmp_path)
+    seen: list[tuple[list[float], list[float] | None]] = []
+
+    def observe(positions: object, commanded: object = None) -> None:
+        seen.append((list(positions), None if commanded is None else list(commanded)))  # type: ignore[call-overload]
+
+    leader.observe_follower = observe  # type: ignore[attr-defined]
+    control = TeleopControl(store, leader, TeleopControlConfig(grace_s=0))
+    control.on_start()
+    assert seen[0] == ([0.0, 10.0], [0.0, -10.0])  # measured, and what the follower was last told
+
+
+def test_hold_keeps_a_gripper_squeezing_what_it_holds(store: Store) -> None:
+    from runtime_session.session import _hold
+
+    store.write(ACTION, [5.0, -10.0], timestamp=time.monotonic())  # squeezing: commanded past where it measures
+    store.write(STATE, [1.0, 3.0], timestamp=time.monotonic())
+    _hold(store)
+    # The arm stays where it is; the gripper keeps its command, so it does not let go of the object.
+    assert store.read(ACTION).value.tolist() == [1.0, -10.0]
+
+
 def test_teleop_starts_a_leader_that_reads_only_once_it_knows_the_follower(store: Store, tmp_path: Path) -> None:
     leader = _leader(tmp_path)
     read = leader.get_observation

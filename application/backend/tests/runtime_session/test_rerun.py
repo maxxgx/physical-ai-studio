@@ -218,10 +218,37 @@ async def test_session_viewer_link_keeps_its_startup_settings(model_session, mon
     assert parse_qs(urlsplit(initial_url).query)["url"] == ["rerun+http://127.0.0.1:1234/proxy"]
     merge_user_settings({"rerun": {"spawn_port": 4321}})
     assert session.state().rerun_url == initial_url
+    # The recording outlives a switch, so a takeover never waits for Rerun to close: same link after a stop.
     await session.set_control(None)
-    assert session.state().rerun_url is None
+    assert session.state().rerun_url == initial_url
     await session.set_control(ModelControlConfig())
-    assert parse_qs(urlsplit(session.state().rerun_url).query)["url"] == ["rerun+http://127.0.0.1:4321/proxy"]
+    assert session.state().rerun_url == initial_url
+    # It ends with the model; the next model's recording reads the settings again.
+    await session.unload_model()
+    assert session.state().rerun_url is None
+
+
+async def test_switching_from_a_model_does_not_wait_for_rerun_to_close(model_session, monkeypatch) -> None:
+    import time as _time
+
+    from runtime_session import rerun as rerun_module
+
+    closing = []
+
+    async def slow_exit(self, *_exc: object) -> None:
+        closing.append(self.name)
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(rerun_module.RerunObserver, "__aexit__", slow_exit)
+    session = model_session
+    await session.set_control(ModelControlConfig())
+    started = _time.monotonic()
+    await session.set_control(None)
+    await session.set_control(ModelControlConfig())
+    await session.unload_model()
+    assert _time.monotonic() - started < 2.0
+    await asyncio.sleep(0.05)  # the close runs in the background
+    assert len(closing) == 1  # one recording for both runs, closed in the background with the model
 
 
 async def test_runtime_callback_logs_ticks_and_caps_latest_images(callback_observer, store: Store) -> None:
@@ -576,7 +603,7 @@ async def test_opening_session_loading_environment_and_teleop_do_not_start_rerun
     assert session.state().rerun_url is None
 
 
-async def test_play_stop_play_creates_separate_recordings(model_session: RuntimeSession) -> None:
+async def test_play_stop_play_keeps_one_recording_until_the_model_unloads(model_session: RuntimeSession) -> None:
     session = model_session
     initial = session._observer
     assert initial is None
@@ -588,18 +615,18 @@ async def test_play_stop_play_creates_separate_recordings(model_session: Runtime
     first_id = rr.get_recording_id(first._recording)
     assert session.state().rerun_url is not None
 
+    # One recording while the model is loaded: a stop and a new play (a DAgger takeover) keep it.
     await session.set_control(None)
-    assert not first.is_alive()
-    stopped = session._observer
-    assert stopped is None
-    assert session.state().rerun_url is None
-
+    assert first.is_alive()
+    assert session._observer is first
     await session.set_control(ModelControlConfig())
-    second = session._observer
-    assert second is not None
-    assert second is not first
-    assert second.is_alive()
-    assert rr.get_recording_id(second._recording) != first_id
+    assert session._observer is first
+    assert rr.get_recording_id(first._recording) == first_id
+
+    await session.unload_model()
+    await session._observers_stopped()
+    assert not first.is_alive()
+    assert session._observer is None
 
 
 async def test_control_start_failure_stops_recording(model_session) -> None:
@@ -615,6 +642,7 @@ async def test_control_start_failure_stops_recording(model_session) -> None:
         pytest.raises(ValueError, match="cannot start control"),
     ):
         await session.set_control(ModelControlConfig())
+    await session._observers_stopped()
     assert len(observers) == 1
     assert not observers[0].is_alive()
     assert session._observer is None
@@ -627,5 +655,6 @@ async def test_unloading_or_reloading_stops_recording(model_session, command: st
     await session.set_control(ModelControlConfig())
     observer = session._observer
     await getattr(session, command)()
+    await session._observers_stopped()
     assert not observer.is_alive()
     assert session._observer is None
