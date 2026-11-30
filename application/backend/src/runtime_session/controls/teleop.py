@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import time
 from typing import TYPE_CHECKING
 
@@ -27,7 +28,10 @@ class TeleopControl(Control):
 
     A leader that computes its pose from where the follower is (a VR headset
     leader solving the follower's joints) has an ``observe_follower`` method:
-    before every reading it gets the follower's latest measured joints.
+    before every reading it gets the follower's latest measured joints. One that
+    also takes ``commanded`` gets the action last sent to the follower too, so a
+    takeover can start a gripper from what it was told (a squeeze), not from
+    where it measures.
     """
 
     def __init__(self, store: Store, leader: Robot, config: TeleopControlConfig, bus: Bus | None = None) -> None:
@@ -38,6 +42,8 @@ class TeleopControl(Control):
             )
         super().__init__(store, config, name="TeleopControl", hz=config.hz, bus=bus)
         self.leader = leader
+        observe = getattr(leader, "observe_follower", None)
+        self._passes_commanded = callable(observe) and "commanded" in inspect.signature(observe).parameters
         self.grace_s = config.grace_s
         self.started_at = 0.0
 
@@ -59,7 +65,12 @@ class TeleopControl(Control):
         observe = getattr(self.leader, "observe_follower", None)
         if callable(observe):
             state = self.store.read(STATE)
-            if state is not None:
+            if state is None:
+                return
+            if self._passes_commanded:
+                action = self.store.read(ACTION)
+                observe(state.value, commanded=None if action is None else action.value)
+            else:
                 observe(state.value)
 
     def on_tick(self) -> None:

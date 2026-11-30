@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID, uuid4
 
 import anyio
+import numpy as np
 from loguru import logger
 from pydantic import BaseModel
 
@@ -222,6 +223,8 @@ class RuntimeSession:
         self._bus: Bus | None = None
         """Hosted for the session's lifetime; its parts join it."""
         self._observer: RerunObserver | None = None
+        self._observer_stops: set[asyncio.Task[None]] = set()
+        """Observers closing in the background (``_stop_observer``), kept until they are done."""
 
     async def __aenter__(self) -> Self:
         self._bus = Bus.host(self.id)
@@ -247,6 +250,7 @@ class RuntimeSession:
                 async with self._lock:
                     await self._stop_autopilot("The session closed.")
                     await self._control.unload()
+                    self._stop_observer()
                     await self._model.unload()
                     await self._dataset.unload()
                     await self._environment.unload()
@@ -418,6 +422,7 @@ class RuntimeSession:
                 raise IncompatiblePartsError(incompatible)
             await self._stop_autopilot("Another environment was loaded.")
             await self._control.unload()
+            self._stop_observer()
             await self._environment.unload()
             if not reuse_store:
                 await self._model.unload()
@@ -584,24 +589,29 @@ class RuntimeSession:
                 "The simulation's autopilot leads this follower only while it records automatically: "
                 "use Record automatically on the recording page"
             )
+        started = False
+        if isinstance(config, ModelControlConfig | HilControlConfig):
+            started = self._observer is None
+            hz = config.hz if isinstance(config, ModelControlConfig) else config.model.hz
+            await self._start_observer(environment.store, hz=hz)
         try:
-            if isinstance(config, ModelControlConfig):
-                await self._start_observer(environment.store, hz=config.hz)
-            elif isinstance(config, HilControlConfig):
-                await self._start_observer(environment.store, hz=config.model.hz)
             control = build_control(
                 config, environment.store, environment.leader, self._model.value, self.bus, observer=self._observer
             )
-            async with self._reported(_CONTROL, control):
-                yield control
-        finally:
-            observer, self._observer = self._observer, None
-            if observer is not None:
-                observer.set_store(None)
-                await observer.__aexit__(None, None, None)
+        except Exception:
+            if started:
+                self._stop_observer()  # started for this control alone
+            raise
+        # The observer outlives the control: a switch (a DAgger takeover, say) must not wait for Rerun to close,
+        # which can take its whole stop timeout. It stops with the model or the environment (_stop_observer).
+        async with self._reported(_CONTROL, control):
+            yield control
 
     async def _start_observer(self, store: Store, *, hz: float) -> None:
-        """Start a fresh recording for this model run; visualization is best-effort."""
+        """Start a Rerun recording for the loaded model, or keep the running one; visualization is best-effort."""
+        if self._observer is not None and self._observer.is_alive():
+            self._observer.set_store(store)
+            return
         rerun_settings = get_settings().rerun
         if not rerun_settings.enabled:
             return
@@ -613,6 +623,21 @@ class RuntimeSession:
             logger.exception("Session {} could not start Rerun; continuing without visualization", self.id)
         else:
             self._observer = observer
+
+    async def _observers_stopped(self) -> None:
+        """Wait for the observers closing in the background (tests, and a session that must be quiet)."""
+        if self._observer_stops:
+            await asyncio.gather(*self._observer_stops, return_exceptions=True)
+
+    def _stop_observer(self) -> None:
+        """Stop the Rerun observer without waiting for it: Rerun can take its whole stop timeout to close."""
+        observer, self._observer = self._observer, None
+        if observer is None:
+            return
+        observer.set_store(None)
+        task = asyncio.create_task(observer.__aexit__(None, None, None))
+        self._observer_stops.add(task)
+        task.add_done_callback(self._observer_stops.discard)
 
     @asynccontextmanager
     async def _autopilot_control(self, control: AutopilotControl) -> AsyncIterator[Control]:
@@ -822,6 +847,7 @@ class RuntimeSession:
             # The control borrows the leader, and the episode records the devices being replaced.
             await self._stop_autopilot("The environment was reloaded.")
             await self._control.unload()
+            self._stop_observer()
             await self._stop_recording()
             # What the old devices left must not pass for what the new ones measure.
             loaded.environment.store.invalidate_all()
@@ -901,6 +927,7 @@ class RuntimeSession:
                 logger.info("Session {}: {}", self.id, message)
                 await self._stop_autopilot(f"The simulation of {name!r} started again.", failed=True)
                 await self._control.unload()
+                self._stop_observer()
                 await self._stop_recording()
                 loaded.environment.store.invalidate_all()
                 loaded.environment.failure = message  # what Start checks, as for a device that failed
@@ -938,6 +965,7 @@ class RuntimeSession:
                 return
             await self._stop_autopilot("The environment was unloaded.")
             await self._control.unload()
+            self._stop_observer()
             await self._environment.unload()
             self._draft = None
             self._generation += 1
@@ -1002,6 +1030,7 @@ class RuntimeSession:
             control.config, ModelControlConfig | HilControlConfig
         ):
             await self._switch_control(environment, None)
+        self._stop_observer()
         await self._model.unload()
 
     async def unload_dataset(self) -> UnloadDatasetResult | None:
@@ -1145,6 +1174,7 @@ class RuntimeSession:
             async with self._lock:
                 await self._stop_autopilot(f"The environment failed: {status.error}", failed=True)
                 await self._control.unload()
+                self._stop_observer()
                 await self._stop_recording()
             self._emit(StateMessage(data=self.state()))
 
@@ -1187,9 +1217,20 @@ class RuntimeSession:
 
 
 def _hold(store: Store) -> None:
-    """Command the follower to stay where it is now, not where the last control pointed it."""
-    if (state := store.read(STATE)) is not None:
-        store.write(ACTION, state.value, timestamp=time.monotonic())
+    """Command the follower to stay where it is now, not where the last control pointed it.
+
+    A gripper keeps what it was last commanded: one squeezing an object measures more open than its
+    command, so holding it at its measured opening would let go of the object.
+    """
+    if (state := store.read(STATE)) is None:
+        return
+    held = np.array(state.value, dtype=np.float64, copy=True)
+    last = store.read(ACTION)
+    if last is not None and len(last.value) == len(held):
+        for index, name in enumerate(store.spec.joint_names):
+            if "gripper" in name:
+                held[index] = last.value[index]
+    store.write(ACTION, held, timestamp=time.monotonic())
 
 
 def _model_mismatch(model: ProcessModel, spec: FeatureSpec) -> str | None:
