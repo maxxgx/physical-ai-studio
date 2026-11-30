@@ -4,6 +4,7 @@ import { Button, Divider, Flex, Grid, Item, Loading, minmax, Picker, Text, View 
 
 import { SessionPartName, useRuntimeSession } from '../runtime-session-provider';
 import { SessionViewer } from '../session-viewer';
+import { DaggerMode } from './dagger-mode';
 import { InferenceMode } from './inference-mode';
 import { PartControlsProvider, usePartControls } from './part-controls';
 import { PartsPanel } from './parts-panel';
@@ -21,11 +22,17 @@ interface WorkspaceMode {
     panel: ReactNode;
 }
 
-export type ModeKey = 'record' | 'inference';
+export type ModeKey = 'record' | 'inference' | 'dagger';
 
 const MODES: WorkspaceMode[] = [
     { key: 'record', label: 'Record', needs: ['environment', 'dataset'], panel: <RecordMode /> },
     { key: 'inference', label: 'Inference', needs: ['environment', 'model'], panel: <InferenceMode /> },
+    {
+        key: 'dagger',
+        label: 'DAgger (take over and record)',
+        needs: ['environment', 'model', 'dataset'],
+        panel: <DaggerMode />,
+    },
 ];
 
 const ARTICLE: Record<SessionPartName, string> = {

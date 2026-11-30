@@ -1,0 +1,189 @@
+import { ReactNode, useEffect, useState } from 'react';
+
+import { Item, Picker, Slider, Text, TextArea } from '@geti-ui/ui';
+
+import { $api } from '../../../api/client';
+import { SchemaExecutionConfig, SchemaModelControlConfig } from '../../../api/openapi-spec';
+import { useRuntimeSession } from '../runtime-session-provider';
+
+const EXECUTION_MODES: { key: SchemaExecutionConfig['mode']; label: string }[] = [
+    { key: 'sync', label: 'Synchronous' },
+    { key: 'async', label: 'Asynchronous' },
+    { key: 'rtc', label: 'Real-time chunking (RTC)' },
+];
+
+// The settings the RTC trials on the reBot ran with: guide 25 of a 50-action chunk, weight 5.
+const RTC_HORIZON = 25;
+const RTC_GUIDANCE = 5;
+// The API's own bound on execution_horizon (ExecutionConfig).
+const API_MAX_HORIZON = 100;
+
+/** The default task of the dataset the loaded model was trained on, or none. */
+const useDefaultTask = (model_id: string | undefined) => {
+    const { data: model } = $api.useQuery(
+        'get',
+        '/api/models/{model_id}',
+        { params: { path: { model_id: model_id ?? '' } } },
+        { enabled: model_id !== undefined }
+    );
+    const dataset_id = model?.model.dataset_id ?? undefined;
+    const { data: dataset } = $api.useQuery(
+        'get',
+        '/api/dataset/{dataset_id}',
+        { params: { path: { dataset_id: dataset_id ?? '' } } },
+        { enabled: dataset_id !== undefined }
+    );
+    return dataset?.default_task ?? '';
+};
+
+export interface ModelSettings {
+    /** The task, the execution mode and its settings, and the action rate, as form fields. */
+    fields: ReactNode;
+    /** The task the model runs with. */
+    task: string;
+    /** Whether the chosen execution mode can run the loaded model. */
+    runnable: boolean;
+    /** The model control these settings ask for. */
+    control: () => SchemaModelControlConfig;
+}
+
+/**
+ * The settings a model runs with: the task, the action rate and how chunks are requested.
+ * ``isLocked`` while the model runs, as they apply when it starts.
+ */
+export const useModelSettings = (isLocked: boolean): ModelSettings => {
+    const { state } = useRuntimeSession();
+    const defaultTask = useDefaultTask(state?.model?.model_id);
+    const [task, setTask] = useState(defaultTask);
+    const [mode, setMode] = useState<SchemaExecutionConfig['mode']>('sync');
+    const [threshold, setThreshold] = useState(0.5);
+    // An export guides at most half its chunk; the default is the reBot trials' 25 when the chunk has room.
+    const maxHorizon = Math.min(state?.model?.rtc_max_horizon ?? RTC_HORIZON, API_MAX_HORIZON);
+    const [horizon, setHorizon] = useState(Math.min(RTC_HORIZON, maxHorizon));
+    const [guidance, setGuidance] = useState(RTC_GUIDANCE);
+    // In ms; 0 lets RTC measure the delay on the first inferences instead.
+    const [latencyMs, setLatencyMs] = useState(0);
+    const modelTakesRtc = state?.model?.rtc === true;
+    // shortcut: set by hand, upgrade to the model's training fps once exports record it.
+    const [hz, setHz] = useState(30);
+
+    useEffect(() => setTask(defaultTask), [defaultTask]);
+    useEffect(() => setHorizon(Math.min(RTC_HORIZON, maxHorizon)), [maxHorizon]);
+
+    // A model trained on a fixed set of tasks only takes one of them.
+    const tasks = state?.model?.tasks ?? [];
+    const selectedTask = tasks.length > 0 && !tasks.includes(task) ? tasks[0] : task;
+
+    const control = (): SchemaModelControlConfig => ({
+        type: 'model',
+        task: selectedTask,
+        hz,
+        // Each mode reads its own settings: the threshold for sync and async, the rest for RTC.
+        execution: {
+            mode,
+            request_threshold: threshold,
+            execution_horizon: Math.min(horizon, maxHorizon),
+            max_guidance_weight: guidance,
+            initial_latency_s: latencyMs > 0 ? latencyMs / 1000 : null,
+        },
+        // The follower eases onto the model's actions, which may start far from where it is.
+        grace_s: 3,
+    });
+
+    const fields = (
+        <>
+            {tasks.length > 0 ? (
+                <Picker
+                    label='Task'
+                    width='100%'
+                    items={tasks.map((value) => ({ id: value }))}
+                    selectedKey={selectedTask}
+                    onSelectionChange={(key) => key !== null && setTask(String(key))}
+                    isDisabled={isLocked}
+                >
+                    {(item) => <Item key={item.id}>{item.id}</Item>}
+                </Picker>
+            ) : (
+                <TextArea label='Task' width='100%' value={task} onChange={setTask} isReadOnly={isLocked} />
+            )}
+            <Picker
+                label='Execution'
+                width='100%'
+                items={EXECUTION_MODES}
+                selectedKey={mode}
+                onSelectionChange={(key) => key !== null && setMode(key as SchemaExecutionConfig['mode'])}
+                isDisabled={isLocked}
+            >
+                {(item) => <Item key={item.key}>{item.label}</Item>}
+            </Picker>
+            {mode === 'rtc' && state?.model != null && !modelTakesRtc && (
+                <Text>This model was exported without RTC inputs. Load an RTC export, or choose another mode.</Text>
+            )}
+            <Slider
+                label='Action rate'
+                width='100%'
+                minValue={5}
+                maxValue={100}
+                step={5}
+                value={hz}
+                onChange={setHz}
+                getValueLabel={(value) => `${value} Hz`}
+                isDisabled={isLocked}
+            />
+            {mode === 'rtc' ? (
+                <>
+                    {maxHorizon > 1 ? (
+                        <Slider
+                            label='Guided actions (horizon)'
+                            width='100%'
+                            minValue={1}
+                            maxValue={maxHorizon}
+                            step={1}
+                            value={horizon}
+                            onChange={setHorizon}
+                            isDisabled={isLocked}
+                        />
+                    ) : (
+                        // A chunk of 2 or 3 actions guides exactly one: nothing to choose.
+                        <Text>Guided actions (horizon): 1</Text>
+                    )}
+                    <Slider
+                        label='Guidance weight'
+                        width='100%'
+                        minValue={0}
+                        maxValue={10}
+                        step={0.5}
+                        value={guidance}
+                        onChange={setGuidance}
+                        isDisabled={isLocked}
+                    />
+                    <Slider
+                        label='Expected inference latency'
+                        width='100%'
+                        minValue={0}
+                        maxValue={1000}
+                        step={10}
+                        value={latencyMs}
+                        onChange={setLatencyMs}
+                        getValueLabel={(value) => (value > 0 ? `${value} ms` : 'Measure')}
+                        isDisabled={isLocked}
+                    />
+                </>
+            ) : (
+                <Slider
+                    label='Request the next chunk at'
+                    width='100%'
+                    minValue={0}
+                    maxValue={1}
+                    step={0.05}
+                    value={threshold}
+                    onChange={setThreshold}
+                    formatOptions={{ style: 'percent' }}
+                    isDisabled={isLocked}
+                />
+            )}
+        </>
+    );
+
+    return { fields, task: selectedTask, runnable: mode !== 'rtc' || modelTakesRtc, control };
+};
