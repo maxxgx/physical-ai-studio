@@ -161,6 +161,12 @@ describe('DaggerMode pedals', () => {
         expect(commands()[0]).toEqual({ command: 'set_control', control: null });
     });
 
+    it('shows who drives on the page edge and its label', async () => {
+        session.control = MODEL_CONTROL;
+        await renderMode();
+        expect(screen.getByTestId('dagger-state-chip')).toHaveTextContent(/the model drives/);
+    });
+
     it('ignores B (right) while the model drives: there is no correction to accept', async () => {
         session.control = MODEL_CONTROL;
         await renderMode();

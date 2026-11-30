@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { Flex, Heading, Keyboard, Text, toast, View } from '@geti-ui/ui';
+import { createPortal } from 'react-dom';
 
 import { $api } from '../../../api/client';
 import { SchemaSessionState } from '../../../api/openapi-spec';
@@ -60,6 +61,74 @@ const PHASE_TEXT: Record<DaggerPhase, { title: string; hint: string }> = {
     correcting: { title: 'You drive: recording the correction', hint: 'Finish the task, then accept or discard.' },
     holding: { title: 'Holding', hint: 'Reset the scene, then run the model again.' },
     other: { title: 'Not running', hint: 'Run the model to start a rollout.' },
+};
+
+/** Edge colours as at the SPS booth: a yellow that needs dark text, the deck's red, Intel classic blue. */
+const TONE: Record<DaggerPhase | 'not_ready', { colour: string; edge: boolean; filled: boolean; symbol: string }> = {
+    policy: { colour: '#f5c400', edge: true, filled: true, symbol: '▶' },
+    correcting: { colour: '#d92d20', edge: true, filled: false, symbol: '●' },
+    holding: { colour: '#0068b5', edge: false, filled: false, symbol: '‖' },
+    other: { colour: '#0068b5', edge: false, filled: false, symbol: '‖' },
+    not_ready: { colour: '#5b6270', edge: false, filled: false, symbol: '○' },
+};
+
+/**
+ * A thin coloured edge around the whole page and a small label at the top, so the operator in the headset's
+ * passthrough or at the pedals sees who drives without reading the side bar. Never colour alone: the label
+ * says it too.
+ */
+const DaggerGlow = ({ tone, label }: { tone: keyof typeof TONE; label: string }) => {
+    const look = TONE[tone];
+    return createPortal(
+        <>
+            {look.edge && (
+                <div
+                    aria-hidden
+                    style={{
+                        position: 'fixed',
+                        inset: 0,
+                        pointerEvents: 'none',
+                        zIndex: 900,
+                        boxShadow: `inset 0 0 0 4px ${look.colour}cc`,
+                    }}
+                />
+            )}
+            <div
+                data-testid='dagger-state-chip'
+                role='status'
+                style={{
+                    position: 'fixed',
+                    top: 4,
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    zIndex: 901,
+                    pointerEvents: 'none',
+                    maxWidth: '70vw',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    height: 24,
+                    boxSizing: 'border-box',
+                    padding: '0 12px',
+                    borderRadius: 999,
+                    background: look.filled ? look.colour : 'rgba(20, 22, 26, 0.85)',
+                    border: `1px solid ${look.colour}`,
+                    color: look.filled ? '#1a1a1a' : '#e6e8eb',
+                    fontSize: 13,
+                    fontWeight: 600,
+                }}
+            >
+                <span aria-hidden style={{ color: look.filled ? undefined : look.colour }}>
+                    {look.symbol}
+                </span>
+                {label}
+            </div>
+        </>,
+        document.body
+    );
 };
 
 /**
@@ -199,8 +268,23 @@ export const DaggerMode = () => {
         </Flex>
     );
 
+    const keys = {
+        takeOver: formatKeyCombo(takeOverKey),
+        accept: formatKeyCombo(acceptKey),
+        discard: formatKeyCombo(discardKey),
+    };
+    const chip =
+        notReady !== null
+            ? `DAgger · not ready: ${notReady}`
+            : phase === 'policy'
+              ? `DAgger · the model drives · ${keys.takeOver} take over`
+              : phase === 'correcting'
+                ? `DAgger · you drive, recording · ${keys.accept} accept · ${keys.discard} discard`
+                : `DAgger · holding · reset the scene, ${keys.takeOver} runs the model`;
+
     return (
         <Flex direction='column' gap='size-200'>
+            <DaggerGlow tone={notReady !== null ? 'not_ready' : phase} label={chip} />
             {settings.fields}
             <View
                 backgroundColor={phase === 'correcting' ? 'red-400' : phase === 'policy' ? 'blue-400' : 'gray-200'}
