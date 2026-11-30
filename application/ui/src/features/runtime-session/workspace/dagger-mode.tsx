@@ -1,11 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { Flex, Heading, Keyboard, Text, toast, View } from '@geti-ui/ui';
 
 import { $api } from '../../../api/client';
 import { SchemaSessionState } from '../../../api/openapi-spec';
-import { formatKeyCombo, getEffectiveBindings } from '../../hotkeys/key-combo';
-import { useHotkey } from '../../hotkeys/use-hotkey';
+import { formatKeyCombo, getEffectiveBindings, keyboardEventToCombo } from '../../hotkeys/key-combo';
 import { TELEOP_CONTROL } from '../cells/robot-cell';
 import { ERROR_TOAST, failureOf, Statuses, useRuntimeSession } from '../runtime-session-provider';
 import { useModelSettings } from './model-settings';
@@ -54,6 +53,8 @@ export const whyNoDagger = (state: SchemaSessionState | null | undefined, status
     return null;
 };
 
+const TEXT_INPUTS = new Set(['text', 'search', 'email', 'number', 'password', 'tel', 'url']);
+
 const PHASE_TEXT: Record<DaggerPhase, { title: string; hint: string }> = {
     policy: { title: 'The model drives', hint: 'Nothing is recorded. Take over when it goes wrong.' },
     correcting: { title: 'You drive: recording the correction', hint: 'Finish the task, then accept or discard.' },
@@ -65,7 +66,7 @@ const PHASE_TEXT: Record<DaggerPhase, { title: string; hint: string }> = {
  * DAgger, intervention style, as the simulation's DAgger rounds ran: the model drives; when it goes wrong the
  * operator takes over with the leader from where the follower is, and only that correction is recorded, as an
  * episode of its own with the same task, until the operator accepts or discards it. The model's own actions are
- * never recorded as labels. Three pedals (hotkeys, A / B / C by default) drive it hands-free:
+ * never recorded as labels. Three pedals (hotkeys, up / right / left arrow by default) drive it hands-free:
  *
  * - A: the model drives -> hold, switch to the leader and start the episode; holding -> run the model again.
  * - B: correcting -> save the episode and hold, for the scene reset.
@@ -124,15 +125,71 @@ export const DaggerMode = () => {
     const discard = () => void run([{ command: 'discard_episode' }, hold], 'Could not discard the correction.');
     const stop = () => void run([hold], 'Could not stop the model.');
 
-    const onA = () =>
-        phase === 'policy' || phase === 'other' ? takeOver() : phase === 'holding' ? runModel() : undefined;
-    const onB = () => (phase === 'correcting' ? void accept() : undefined);
-    const onC = () => (phase === 'correcting' ? discard() : phase === 'policy' ? stop() : undefined);
-
     const aEnabled = ready && phase !== 'correcting';
-    useHotkey(bindings['dagger.take_over'], onA, aEnabled && settings.task !== '');
-    useHotkey(bindings['dagger.accept'], onB, ready && phase === 'correcting');
-    useHotkey(bindings['dagger.discard'], onC, !isPending && (phase === 'correcting' || phase === 'policy'));
+    const bEnabled = ready && phase === 'correcting';
+    const cEnabled = !isPending && (phase === 'correcting' || phase === 'policy');
+
+    /** What a pedal does now, or why it does nothing, shown so a press is never silently lost. */
+    const pedalAction = (id: 'dagger.take_over' | 'dagger.accept' | 'dagger.discard'): (() => void) | string => {
+        if (isPending) {
+            return 'Still busy with the last pedal.';
+        }
+        if (id === 'dagger.discard') {
+            return phase === 'correcting' ? discard : phase === 'policy' ? stop : 'Nothing to discard or stop.';
+        }
+        if (notReady !== null) {
+            return notReady;
+        }
+        if (!settings.runnable) {
+            return 'The chosen execution mode cannot run this model.';
+        }
+        if (id === 'dagger.accept') {
+            return phase === 'correcting' ? () => void accept() : 'No correction to accept: take over first.';
+        }
+        if (settings.task === '') {
+            return 'Enter the task first.';
+        }
+        if (phase === 'correcting') {
+            return 'Accept or discard the correction first.';
+        }
+        return phase === 'holding' ? runModel : takeOver;
+    };
+
+    // The pedals type keys. Caught before any focused control (a slider or picker would take the arrows), and a
+    // press with nothing to do says why. Only a field being typed into keeps its keys.
+    const takeOverKey = bindings['dagger.take_over'];
+    const acceptKey = bindings['dagger.accept'];
+    const discardKey = bindings['dagger.discard'];
+    const latest = useRef(pedalAction);
+    latest.current = pedalAction;
+    useEffect(() => {
+        const keys = { 'dagger.take_over': takeOverKey, 'dagger.accept': acceptKey, 'dagger.discard': discardKey };
+        const ids = ['dagger.take_over', 'dagger.accept', 'dagger.discard'] as const;
+        const onKeyDown = (event: KeyboardEvent) => {
+            const target = event.target;
+            // A slider or picker is an input too, but the pedals win there; only text being edited keeps its keys.
+            const typing =
+                (target instanceof HTMLTextAreaElement && !target.readOnly) ||
+                (target instanceof HTMLInputElement && !target.readOnly && TEXT_INPUTS.has(target.type));
+            const id = ids.find((candidate) => keys[candidate] === keyboardEventToCombo(event));
+            if (id === undefined || typing || (target instanceof HTMLElement && target.isContentEditable)) {
+                return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.repeat) {
+                return;
+            }
+            const action = latest.current(id);
+            if (typeof action === 'string') {
+                toast.info(action);
+            } else {
+                action();
+            }
+        };
+        window.addEventListener('keydown', onKeyDown, { capture: true });
+        return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
+    }, [takeOverKey, acceptKey, discardKey]);
 
     const text = PHASE_TEXT[phase];
     const pedal = (id: 'dagger.take_over' | 'dagger.accept' | 'dagger.discard', label: string, active: boolean) => (
@@ -171,11 +228,11 @@ export const DaggerMode = () => {
                     phase === 'holding' ? 'Run the model again' : 'Take over and record',
                     aEnabled
                 )}
-                {pedal('dagger.accept', 'Accept the correction, then hold', ready && phase === 'correcting')}
+                {pedal('dagger.accept', 'Accept the correction, then hold', bEnabled)}
                 {pedal(
                     'dagger.discard',
                     phase === 'policy' ? 'Stop the model and hold' : 'Discard the correction, then hold',
-                    phase === 'correcting' || phase === 'policy'
+                    cEnabled
                 )}
             </Flex>
             <Text>The pedals type these keys while this page has the focus. Change them under Settings, Hotkeys.</Text>

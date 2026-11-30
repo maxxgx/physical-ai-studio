@@ -111,18 +111,18 @@ describe('whyNoDagger', () => {
 });
 
 describe('DaggerMode pedals', () => {
-    it('A runs the model again while holding', async () => {
+    it('A (up) runs the model again while holding', async () => {
         await renderMode();
-        await userEvent.keyboard('a');
+        await userEvent.keyboard('{ArrowUp}');
 
         await waitFor(() => expect(commands()).toHaveLength(1));
         expect(commands()[0]).toMatchObject({ command: 'set_control', control: { type: 'model', task: 'pick' } });
     });
 
-    it('A takes over from the model: the leader drives first, then the episode starts', async () => {
+    it('A (up) takes over from the model: the leader drives first, then the episode starts', async () => {
         session.control = MODEL_CONTROL;
         await renderMode();
-        await userEvent.keyboard('a');
+        await userEvent.keyboard('{ArrowUp}');
 
         await waitFor(() => expect(commands()).toHaveLength(2));
         expect(commands()).toEqual([
@@ -131,23 +131,23 @@ describe('DaggerMode pedals', () => {
         ]);
     });
 
-    it('B saves the correction before holding, so the switch cannot discard it', async () => {
+    it('B (right) saves the correction before holding, so the switch cannot discard it', async () => {
         session.control = TELEOP;
         session.is_recording = true;
         await renderMode();
-        await userEvent.keyboard('b');
+        await userEvent.keyboard('{ArrowRight}');
 
         await waitFor(() => expect(commands()).toHaveLength(2));
         expect(commands()).toEqual([{ command: 'save_episode' }, { command: 'set_control', control: null }]);
         expect(await screen.findByText(/Corrections accepted here: 1/)).toBeInTheDocument();
     });
 
-    it('C discards a correction, or stops the model, and holds', async () => {
+    it('C (left) discards a correction, or stops the model, and holds', async () => {
         session.control = TELEOP;
         session.is_recording = true;
         const { unmount } = render(<DaggerMode />, { route: '/projects/p/run', path: '/projects/:project_id/run' });
         await waitFor(() => expect(screen.getByLabelText('Task')).toHaveValue('pick'));
-        await userEvent.keyboard('c');
+        await userEvent.keyboard('{ArrowLeft}');
         await waitFor(() => expect(commands()).toHaveLength(2));
         expect(commands()).toEqual([{ command: 'discard_episode' }, { command: 'set_control', control: null }]);
         unmount();
@@ -156,17 +156,29 @@ describe('DaggerMode pedals', () => {
         session.control = MODEL_CONTROL;
         session.is_recording = false;
         await renderMode();
-        await userEvent.keyboard('c');
+        await userEvent.keyboard('{ArrowLeft}');
         await waitFor(() => expect(commands()).toHaveLength(1));
         expect(commands()[0]).toEqual({ command: 'set_control', control: null });
     });
 
-    it('ignores B while the model drives: there is no correction to accept', async () => {
+    it('ignores B (right) while the model drives: there is no correction to accept', async () => {
         session.control = MODEL_CONTROL;
         await renderMode();
-        await userEvent.keyboard('b');
+        await userEvent.keyboard('{ArrowRight}');
 
         await new Promise((resolve) => setTimeout(resolve, 50));
         expect(send).not.toHaveBeenCalled();
+    });
+
+    it('takes the pedal before a focused slider, so it never moves a setting', async () => {
+        await renderMode();
+        const slider = screen.getAllByRole('slider')[0];
+        const before = slider.getAttribute('aria-valuenow');
+        slider.focus();
+        await userEvent.keyboard('{ArrowUp}');
+
+        await waitFor(() => expect(commands()).toHaveLength(1));
+        expect(commands()[0]).toMatchObject({ command: 'set_control', control: { type: 'model' } });
+        expect(slider.getAttribute('aria-valuenow')).toBe(before);
     });
 });

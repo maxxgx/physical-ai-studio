@@ -28,21 +28,21 @@ export const HOTKEY_ACTIONS: Record<HotkeyActionId, HotkeyActionDefinition> = {
         scope: 'Recording',
         defaultCombo: 'ArrowLeft',
     },
-    // A three-pedal footswitch types A, B and C by default.
+    // The lab's three-pedal footswitch types the arrows: accept and discard as in recording, take over in the middle.
     'dagger.take_over': {
         label: 'Take over from the model, or run the model again (pedal A)',
         scope: 'DAgger',
-        defaultCombo: 'A',
+        defaultCombo: 'ArrowUp',
     },
     'dagger.accept': {
         label: 'Accept the correction and hold (pedal B)',
         scope: 'DAgger',
-        defaultCombo: 'B',
+        defaultCombo: 'ArrowRight',
     },
     'dagger.discard': {
         label: 'Discard the correction, or stop the model, and hold (pedal C)',
         scope: 'DAgger',
-        defaultCombo: 'C',
+        defaultCombo: 'ArrowLeft',
     },
 };
 
