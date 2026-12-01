@@ -74,6 +74,7 @@ from schemas.runtime_session import (
     CommandDone,
     DiscardEpisodeCommand,
     ErrorMessage,
+    GetStateCommand,
     HilControlConfig,
     LoadDatasetCommand,
     LoadEnvironmentCommand,
@@ -298,6 +299,8 @@ class RuntimeSession:
         # The dataset worker serves the other episode commands; whether to start one needs what the session knows.
         bus.serve(command_key("start_episode"), StartEpisodeCommand, self.start_episode)
         bus.serve(command_key("unload_dataset"), UnloadDatasetCommand, self._unload_dataset_command)
+        # For a client that joins the bus later than the socket, like the Stream Deck companion.
+        bus.serve(command_key("get_state"), GetStateCommand, lambda _command: StateMessage(data=self.state()))
 
     def _listen(self, bus: Bus) -> None:
         """Deal with what the parts report about themselves on the bus."""

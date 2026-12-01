@@ -442,6 +442,17 @@ class StateMessage(BaseModel):
     data: SessionState
 
 
+class GetStateCommand(BaseModel):
+    """Ask the session for its state, answered with a ``StateMessage``.
+
+    For a second client on the session's bus (the Stream Deck companion), which joins after the
+    browser's socket has already received the state it starts from.
+    """
+
+    command: Literal["get_state"] = "get_state"
+    request_id: str = ""
+
+
 class ErrorMessage(BaseModel):
     type: Literal["error"] = "error"
     component: str
