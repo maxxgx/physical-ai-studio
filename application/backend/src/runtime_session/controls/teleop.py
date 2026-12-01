@@ -7,7 +7,7 @@ from loguru import logger
 
 from robots.features import feature_names
 from runtime_session.controls.base import Control
-from runtime_session.store import ACTION
+from runtime_session.store import ACTION, STATE
 
 if TYPE_CHECKING:
     from physicalai.robot import Robot
@@ -24,6 +24,10 @@ class TeleopControl(Control):
     each command is stamped due at the end of the grace period: the robot worker
     closes the gap over it rather than jumping. It tracks the leader the whole
     time, so the follower is on it when the grace period ends.
+
+    A leader that computes its pose from where the follower is (a VR headset
+    leader solving the follower's joints) has an ``observe_follower`` method:
+    before every reading it gets the follower's latest measured joints.
     """
 
     def __init__(self, store: Store, leader: Robot, config: TeleopControlConfig, bus: Bus | None = None) -> None:
@@ -38,6 +42,8 @@ class TeleopControl(Control):
         self.started_at = 0.0
 
     def on_start(self) -> None:
+        # A leader that solves from the follower's joints needs them before its first reading too.
+        self._observe_follower()
         # A leader that reads over a connection idle since it connected (a simulation's virtual
         # leader keeps an HTTP connection, which the simulation closes after a few idle seconds)
         # fails its first read, and connects again for the next one.
@@ -49,7 +55,15 @@ class TeleopControl(Control):
         # The grace period starts once the leader reads: a slow first read must not use it up.
         self.started_at = time.monotonic()
 
+    def _observe_follower(self) -> None:
+        observe = getattr(self.leader, "observe_follower", None)
+        if callable(observe):
+            state = self.store.read(STATE)
+            if state is not None:
+                observe(state.value)
+
     def on_tick(self) -> None:
+        self._observe_follower()
         observation = self.leader.get_observation()
         due = max(observation.timestamp + 1 / self.hz, self.started_at + self.grace_s)
         self.store.write(ACTION, observation.joint_positions, timestamp=due)

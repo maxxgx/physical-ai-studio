@@ -20,7 +20,9 @@ const definition = (
     package_map: {},
     joint_map: {},
     zero_calibration: calibration,
-    simulation: simulated ? { scenes: [], default_scene: 'pick', max_seed: null, labels: [] } : null,
+    simulation: simulated
+        ? { scenes: [], default_scene: 'pick', max_seed: null, labels: [], noun: 'simulation', cameras: true }
+        : null,
 });
 
 const renderCreateForm = (robotType: string) => {
