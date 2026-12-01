@@ -22,11 +22,13 @@ import {
     SchemaEnvironmentOutput,
     SchemaEnvironmentWithRelations,
     SchemaErrorMessage,
+    SchemaInterruptCommand,
     SchemaLoadDatasetCommand,
     SchemaLoadEnvironmentCommand,
     SchemaLoadModelCommand,
     SchemaObservationMessage,
     SchemaReloadEnvironmentCommand,
+    SchemaResumeCommand,
     SchemaSaveEpisodeCommand,
     SchemaSessionState,
     SchemaSetControlCommand,
@@ -35,6 +37,7 @@ import {
     SchemaStateMessage,
     SchemaStatusMessage,
     SchemaStopAutopilotRecordingCommand,
+    SchemaTakeOverCommand,
     SchemaUnloadDatasetCommand,
     SchemaUnloadEnvironmentCommand,
     SchemaUnloadModelCommand,
@@ -60,6 +63,9 @@ type Command =
     | Omit<SchemaStartEpisodeCommand, 'request_id'>
     | Omit<SchemaSaveEpisodeCommand, 'request_id'>
     | Omit<SchemaDiscardEpisodeCommand, 'request_id'>
+    | Omit<SchemaInterruptCommand, 'request_id'>
+    | Omit<SchemaTakeOverCommand, 'request_id'>
+    | Omit<SchemaResumeCommand, 'request_id'>
     | Omit<SchemaStartAutopilotRecordingCommand, 'request_id'>
     | Omit<SchemaStopAutopilotRecordingCommand, 'request_id'>;
 

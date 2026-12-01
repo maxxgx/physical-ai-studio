@@ -73,6 +73,7 @@ from schemas.runtime_session import (
     CommandDone,
     DiscardEpisodeCommand,
     ErrorMessage,
+    HilControlConfig,
     LoadDatasetCommand,
     LoadEnvironmentCommand,
     LoadModelCommand,
@@ -578,7 +579,7 @@ class RuntimeSession:
 
     @asynccontextmanager
     async def _watched_control(self, config: ControlConfig, environment: Environment) -> AsyncIterator[Control]:
-        if isinstance(config, TeleopControlConfig) and environment.description.autopilot:
+        if isinstance(config, TeleopControlConfig | HilControlConfig) and environment.description.autopilot:
             raise ValueError(
                 "The simulation's autopilot leads this follower only while it records automatically: "
                 "use Record automatically on the recording page"
@@ -586,6 +587,8 @@ class RuntimeSession:
         try:
             if isinstance(config, ModelControlConfig):
                 await self._start_observer(environment.store, hz=config.hz)
+            elif isinstance(config, HilControlConfig):
+                await self._start_observer(environment.store, hz=config.model.hz)
             control = build_control(
                 config, environment.store, environment.leader, self._model.value, self.bus, observer=self._observer
             )
@@ -995,7 +998,9 @@ class RuntimeSession:
 
     async def _unload_model(self, environment: Environment) -> None:
         """Hold the lock. A control driving the follower with the model holds it first."""
-        if (control := self._control.value) is not None and isinstance(control.config, ModelControlConfig):
+        if (control := self._control.value) is not None and isinstance(
+            control.config, ModelControlConfig | HilControlConfig
+        ):
             await self._switch_control(environment, None)
         await self._model.unload()
 
