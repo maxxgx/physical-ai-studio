@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, cast
 from physicalai.robot import TorqueControllable
 
 from exceptions import RuntimeSessionCommandError
-from runtime_session.bus import NoResponderError, command_key
+from runtime_session.bus import BusRequestError, NoResponderError, command_key
 from runtime_session.controls.base import Control
 from runtime_session.controls.model import ModelControl
 from runtime_session.controls.teleop import TeleopControl
@@ -158,6 +158,13 @@ class HilControl(Control):
         try:
             await bus.request(command_key(command), message, RecordingStatus, timeout=_EPISODE_S)
         except NoResponderError as error:
+            raise RuntimeSessionCommandError(
+                "Load a dataset to record what you take over.", error_code="no_dataset"
+            ) from error
+        except BusRequestError as error:
+            # The session serves start_episode itself and refuses it without a dataset (#1505's start gate).
+            if error.error_code != "command_unavailable":
+                raise
             raise RuntimeSessionCommandError(
                 "Load a dataset to record what you take over.", error_code="no_dataset"
             ) from error
