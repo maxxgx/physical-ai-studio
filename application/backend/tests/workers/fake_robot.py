@@ -80,3 +80,33 @@ class FakeTorqueRobot(FakeRobot):
         if not self.torque:
             raise RuntimeError("Cannot send actions with torque off")
         super().send_action(action, goal_time=goal_time)
+
+
+class FakeReleasableRobot(FakeRobot):
+    """A :class:`FakeRobot` with an OpenArm-like manual release (``set_released``), one-armed.
+
+    While released it reads its position from ``<log>.pose`` (a JSON list), as if posed by hand, and
+    ``send_action`` raises. Touching ``<log>.moving`` makes holding it again fail, as an arm still moving;
+    ``<log>.broken`` makes any change fail partway, leaving it released.
+    """
+
+    released = False
+
+    def set_released(self, *, released: bool) -> None:
+        if Path(f"{self.log}.broken").exists():  # failed partway, as a motion loop that never confirms
+            self.released = True
+            raise RuntimeError("The motion loop did not confirm the release")
+        if not released and Path(f"{self.log}.moving").exists():
+            raise ValueError("The arm still moves (40 deg/s): hold it still, then hold it again")
+        self.released = released
+
+    def get_observation(self) -> FakeObservation:
+        pose = Path(f"{self.log}.pose")
+        if self.released and pose.exists():
+            self._position = np.asarray(json.loads(pose.read_text()), dtype=np.float64)
+        return super().get_observation()
+
+    def send_action(self, action: np.ndarray, *, goal_time: float = 0.1) -> None:
+        if self.released:
+            raise RuntimeError("released: hold it again before sending actions")
+        super().send_action(action, goal_time=goal_time)

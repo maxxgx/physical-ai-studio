@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -74,12 +74,15 @@ from schemas.runtime_session import (
     CommandDone,
     DiscardEpisodeCommand,
     ErrorMessage,
+    FollowerState,
     GetStateCommand,
     HilControlConfig,
     LoadDatasetCommand,
     LoadEnvironmentCommand,
     LoadModelCommand,
     ModelControlConfig,
+    MoveFollowerHomeCommand,
+    ReleaseFollowerCommand,
     ReloadEnvironment,
     ReloadEnvironmentCommand,
     RuntimeSessionInfo,
@@ -101,7 +104,7 @@ from settings import get_settings
 from workers import dataset_worker as dataset_rpc
 from workers.base import WorkerStartupError
 from workers.dataset_worker import RecordingStatus
-from workers.robot_worker import RobotWorker
+from workers.robot_worker import RELEASE, ReleaseReply, ReleaseRequest, RobotWorker
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -133,6 +136,16 @@ _PARK_S = RobotWorker.stop_timeout_s + 5.0
 """How long a load waits for a closing session that holds one of its robots, which may park first."""
 
 _COMMAND_WAIT_S = 600.0
+_HOME_TICK_S = 0.05
+"""How often a move home writes the next point of its path."""
+_HOME_MIN_S = 2.0
+_HOME_MAX_DISTANCE = 120.0
+"""A joint further than this from home (driver units, degrees for the OpenArm) refuses the move: too far to
+move unwatched; pose it closer by hand first."""
+_HOME_ARRIVED = 1.5
+_HOME_ARRIVAL_GRACE_S = 3.0
+"""After its path ends, how long a move home waits for the measured joints to arrive before it gives up."""
+_STATE_FRESH_S = 0.5
 """How long a command passed on to a worker may take: as long as the socket waits for any command."""
 
 _CONTROL = "control"
@@ -226,6 +239,10 @@ class RuntimeSession:
         self._observer: RerunObserver | None = None
         self._observer_stops: set[asyncio.Task[None]] = set()
         """Observers closing in the background (``_stop_observer``), kept until they are done."""
+        self._released: tuple[str, ...] = ()
+        """Follower arms released for posing by hand, as the follower's worker last confirmed."""
+        self._homing: _HomeMove | None = None
+        """The follower's move home while it runs (``move_follower_home``)."""
 
     async def __aenter__(self) -> Self:
         self._bus = Bus.host(self.id)
@@ -249,6 +266,8 @@ class RuntimeSession:
         with anyio.CancelScope(shield=True):
             try:
                 async with self._lock:
+                    await self._stop_homing()
+                    self._released = ()  # the follower disconnects: its driver lets go of everything
                     await self._stop_autopilot("The session closed.")
                     await self._control.unload()
                     self._stop_observer()
@@ -293,6 +312,9 @@ class RuntimeSession:
             ),
             "load_model": (LoadModelCommand, self._load_model_command),
             "unload_model": (UnloadModelCommand, lambda _command: self.unload_model()),
+            # The Stream Deck's: served on the bus only, not forwarded from the page's socket.
+            "release_follower": (ReleaseFollowerCommand, self.release_follower),
+            "move_follower_home": (MoveFollowerHomeCommand, self.move_follower_home),
         }
         for name, (model, run) in commands.items():
             bus.serve(command_key(name), model, _as_command(name, run))
@@ -363,6 +385,9 @@ class RuntimeSession:
             dataset=dataset.state() if dataset else None,
             model=model.state() if model else None,
             autopilot_recording=self._autopilot_shown.state if self._autopilot_shown is not None else None,
+            follower=FollowerState(released=cast("list[Any]", list(self._released)), homing=self._homing is not None)
+            if self._environment.value is not None
+            else None,
         )
 
     def info(self) -> RuntimeSessionInfo:
@@ -403,6 +428,7 @@ class RuntimeSession:
         async with self._lock:
             if self.closed.is_set():
                 raise RuntimeSessionCommandError("The session is closed.", error_code="session_closed")
+            self._refuse_while_released("load an environment")
             # Described before anything is unloaded: building drivers touches no device, and a
             # refusal must leave the session as it was.
             description = await describe_environment(environment, self._robot_factory)
@@ -563,6 +589,11 @@ class RuntimeSession:
             )
         async with self._lock:
             loaded = self._environment.require("Load an environment first.")
+            if config is not None and self._released:
+                raise RuntimeSessionCommandError(
+                    f"The {' and '.join(self._released)} follower arm is released: hold it again first.",
+                    error_code="follower_released",
+                )
             if isinstance(config, ModelControlConfig) and config.execution.mode == "rtc":
                 # Before the running control and an open episode are stopped for a request that cannot run.
                 if self._model.value is None:
@@ -573,8 +604,226 @@ class RuntimeSession:
             finally:
                 self._emit(StateMessage(data=self.state()))
 
+    def _refuse_while_released(self, what: str) -> None:
+        """Raise when a follower arm is released for posing by hand: *what* would move it or let it drop.
+
+        A failed environment has lost its follower worker, whose driver let go of the arms: nothing is
+        released any more then.
+
+        Raises:
+            RuntimeSessionCommandError: An arm is released.
+        """
+        loaded = self._environment.value
+        if loaded is not None and loaded.environment.failure is not None:
+            self._released = ()
+        if self._released:
+            raise RuntimeSessionCommandError(
+                f"The {' and '.join(self._released)} follower arm is released: hold it again before you {what}.",
+                error_code="follower_released",
+            )
+
+    async def release_follower(self, command: ReleaseFollowerCommand) -> None:
+        """Release a follower arm for posing by hand, or hold it again where it is (see the command).
+
+        Raises:
+            RuntimeSessionCommandError: No environment, something drives the follower, an episode is
+                open, the follower moves home, or the follower's worker refused (it cannot release,
+                or the arm still moves).
+        """
+        async with self._lock:
+            loaded = self._environment.require("Load an environment first.")
+            if command.released:
+                why = self._why_not_idle(loaded)
+                if why is not None:
+                    raise RuntimeSessionCommandError(f"{why}: hold the follower first.", error_code="follower_busy")
+            try:
+                reply = await self.bus.request(
+                    RELEASE, ReleaseRequest(released=command.released, side=command.side), ReleaseReply, timeout=5.0
+                )
+            except TimeoutError as error:
+                # It may have happened: until a worker answer says otherwise, every arm counts as released.
+                self._released = ("unknown",)
+                raise RuntimeSessionCommandError(
+                    "The follower did not answer: treat both arms as released, support them, and hold them again.",
+                    error_code="follower_unknown",
+                ) from error
+            except BusRequestError as error:
+                if error.error_code != "release_refused":  # failed partway: who knows which arms are free
+                    self._released = ("unknown",)
+                raise RuntimeSessionCommandError(error.message, error_code=error.error_code) from error
+            except NoResponderError as error:
+                raise RuntimeSessionCommandError(
+                    "The follower is not connected.", error_code="follower_unavailable"
+                ) from error
+            finally:
+                self._emit(StateMessage(data=self.state()))
+            self._released = tuple(reply.released)
+            logger.info("Session {}: follower released {}", self.id, list(self._released) or "none")
+        self._emit(StateMessage(data=self.state()))
+
+    def _why_not_idle(self, loaded: LoadedEnvironment) -> str | None:
+        """Why the follower is not idle (something drives it, an episode records, it moves home), else ``None``."""
+        if self._control.value is not None:
+            return "Something drives the follower"
+        if self._autopilot is not None:
+            return "Automatic recording runs"
+        dataset = self._dataset.value
+        if dataset is not None and dataset.status.is_recording:
+            return "An episode is recording"
+        if self._homing is not None:
+            return "The follower moves home"
+        if loaded.environment.failure is not None:
+            return f"The environment failed ({loaded.environment.failure})"
+        return None
+
+    async def move_follower_home(self, command: MoveFollowerHomeCommand) -> None:
+        """Start moving the follower home, or keep the move going (the same request again renews its lease).
+
+        Raises:
+            RuntimeSessionCommandError: No environment, the follower is busy or released, its joints are
+                unknown or stale, a joint is not the follower's or is a gripper, or one is too far away.
+        """
+        async with self._lock:
+            loaded = self._environment.require("Load an environment first.")
+            homing = self._homing
+            if (
+                homing is not None
+                and homing.positions == command.positions
+                and homing.task is not None
+                and not homing.task.done()
+                and time.monotonic() <= homing.lease_until  # an expired lease is never revived
+            ):
+                homing.lease_until = time.monotonic() + command.lease_s
+                return
+            if command.renew:  # held after the move stopped (HOLD, say): never starts it again
+                raise RuntimeSessionCommandError("The move home stopped.", error_code="home_stopped")
+            self._refuse_while_released("move it home")
+            why = self._why_not_idle(loaded)
+            if why is not None:
+                raise RuntimeSessionCommandError(f"{why}: hold it first.", error_code="follower_busy")
+            store = loaded.environment.store
+            names = list(store.spec.joint_names)
+            columns: list[int] = []
+            for joint in command.positions:
+                key = joint if joint in names else f"{joint}.pos"
+                if key not in names:
+                    raise RuntimeSessionCommandError(f"The follower has no joint {joint}.", error_code="invalid_home")
+                if "gripper" in key:
+                    raise RuntimeSessionCommandError("A move home never moves a gripper.", error_code="invalid_home")
+                columns.append(names.index(key))
+            state = store.read(STATE)
+            if state is None or time.monotonic() - state.timestamp > _STATE_FRESH_S:
+                raise RuntimeSessionCommandError(
+                    "The follower's joints are not measured now.", error_code="follower_unavailable"
+                )
+            start = np.array([state.value[column] for column in columns], dtype=np.float64)
+            target = np.array(list(command.positions.values()), dtype=np.float64)
+            if not columns or not (np.isfinite(start).all() and np.isfinite(target).all()):
+                raise RuntimeSessionCommandError(
+                    "A move home needs finite joint targets and readings.", error_code="invalid_home"
+                )
+            distance = np.abs(target - start)
+            far = [
+                f"{names[column].removesuffix('.pos')} {gap:.0f}"
+                for column, gap in zip(columns, distance, strict=True)
+                if gap > _HOME_MAX_DISTANCE
+            ]
+            if far:
+                raise RuntimeSessionCommandError(
+                    f"Too far from home to move unwatched ({', '.join(far)}): pose it closer first.",
+                    error_code="home_too_far",
+                )
+            # A min-jerk move peaks at 1.875 x its mean speed: long enough for the fastest joint to stay within speed.
+            duration = max(_HOME_MIN_S, 1.875 * float(np.max(distance, initial=0.0)) / command.speed)
+            move = _HomeMove(positions=dict(command.positions), lease_until=time.monotonic() + command.lease_s)
+            move.task = asyncio.create_task(self._move_home(store, move, columns, start, target, duration))
+            self._homing = move
+            logger.info("Session {}: moving the follower home over {:.1f} s", self.id, duration)
+        self._emit(StateMessage(data=self.state()))
+
+    async def _move_home(  # noqa: PLR0912 - one move's path and every way it stops
+        self,
+        store: Store,
+        move: _HomeMove,
+        columns: list[int],
+        start: np.ndarray,
+        target: np.ndarray,
+        duration: float,
+    ) -> None:
+        """Write the path home to ``action`` until the joints arrive, the lease runs out, or it is cancelled."""
+        began = time.monotonic()
+        outcome = "arrived"
+        elapsed = 0.0  # path time: at most one tick a tick, so a stalled loop never speeds up along the path
+        point: np.ndarray | None = None
+        bad_feedback = False
+        previous = began
+        try:
+            while True:
+                now = time.monotonic()
+                if now > move.lease_until:
+                    outcome = "stopped: the key was let go"
+                    break
+                elapsed += min(now - previous, _HOME_TICK_S)  # a late tick never catches up
+                previous = now
+                share = min(elapsed / duration, 1.0)
+                blend = share * share * share * (10.0 - 15.0 * share + 6.0 * share * share)
+                last = store.read(ACTION)
+                measured = store.read(STATE)
+                if (
+                    last is None
+                    or measured is None
+                    or now - measured.timestamp > _STATE_FRESH_S
+                    or not np.isfinite(measured.value).all()
+                ):
+                    outcome = "stopped: the follower stopped answering"
+                    bad_feedback = True
+                    break
+                point = np.array(last.value, dtype=np.float64, copy=True)
+                for index, column in enumerate(columns):
+                    point[column] = start[index] + (target[index] - start[index]) * blend
+                store.write(ACTION, point, timestamp=now + _HOME_TICK_S)
+                if share >= 1.0:
+                    gap = max(abs(measured.value[column] - target[index]) for index, column in enumerate(columns))
+                    if gap <= _HOME_ARRIVED:
+                        break
+                    if elapsed >= duration and now - began > duration + _HOME_ARRIVAL_GRACE_S:
+                        outcome = f"stopped: still {gap:.0f} from home"
+                        break
+                await asyncio.sleep(_HOME_TICK_S)
+        except asyncio.CancelledError:
+            outcome = "stopped"
+            raise
+        finally:
+            if outcome != "arrived":
+                if bad_feedback and point is not None:
+                    store.write(ACTION, point, timestamp=time.monotonic())  # the last point sent, not bad readings
+                elif not bad_feedback:
+                    _hold(store)
+            if self._homing is move:
+                self._homing = None
+            logger.info("Session {}: move home {}", self.id, outcome)
+            self._emit(StateMessage(data=self.state()))
+            if outcome.startswith("stopped:"):
+                self._emit(
+                    ErrorMessage(
+                        component=ENVIRONMENT,
+                        message=f"Move home {outcome}",
+                        error_code="home_stopped",
+                        session_alive=True,
+                    )
+                )
+
+    async def _stop_homing(self) -> None:
+        """Stop a move home (the follower holds); call holding the lock."""
+        move, self._homing = self._homing, None
+        if move is not None and move.task is not None and not move.task.done():
+            move.task.cancel()
+            with suppress(asyncio.CancelledError):
+                await move.task
+
     async def _switch_control(self, environment: Environment, config: ControlConfig | None) -> None:
         """Hold the lock. One control at a time, by construction: the old one is joined before the next starts."""
+        await self._stop_homing()
         await self._stop_autopilot("The control was switched.")
         # An episode records one way of driving the follower; a switch mid-episode would mix two.
         await self._stop_recording()
@@ -667,6 +916,7 @@ class RuntimeSession:
         """
         async with self._lock:
             loaded = self._environment.require("Load an environment first.")
+            self._refuse_while_released("record automatically")
             description, endpoint = self._autopilot_preconditions(loaded, command)
             try:
                 recording = AutopilotRecording(
@@ -838,6 +1088,8 @@ class RuntimeSession:
             if expected is not None and (self.closed.is_set() or self._generation != expected):
                 return False
             loaded = self._environment.require("Load an environment first.")
+            self._refuse_while_released("reload the environment")
+            await self._stop_homing()
             if self._draft is not None:
                 try:
                     current = await self._resolve.environment(self._draft)
@@ -966,6 +1218,8 @@ class RuntimeSession:
         async with self._lock:
             if (environment := self.environment) is None:
                 return
+            self._refuse_while_released("unload the environment")
+            await self._stop_homing()
             await self._stop_autopilot("The environment was unloaded.")
             await self._control.unload()
             self._stop_observer()
@@ -1117,6 +1371,11 @@ class RuntimeSession:
                 f"The environment failed ({loaded.environment.failure}). Reload it, then start the episode.",
                 error_code="environment_failed",
             )
+        self._refuse_while_released("start an episode")
+        if self._homing is not None:
+            raise RuntimeSessionCommandError(
+                "The follower is moving home: let it arrive or stop it first.", error_code="follower_homing"
+            )
         try:
             # Within the client's own deadline, which the worker checks again just before it opens the episode,
             # and without a thread of its own, so the start takes one executor thread (the socket's), as on main.
@@ -1217,6 +1476,16 @@ class RuntimeSession:
             self._bus.publish(EVENTS, event)
         if event.type == "state":
             self._registry.changed()
+
+
+@dataclass
+class _HomeMove:
+    """A move home while it runs: where to, until when the requester keeps it going, and its task."""
+
+    positions: dict[str, float]
+    lease_until: float
+    task: asyncio.Task[None] | None = None
+    """Set as soon as the task is created."""
 
 
 def _hold(store: Store) -> None:

@@ -14,6 +14,15 @@ top row keeps one meaning in every mode, so a hand finds it without looking twic
 
 SETUP is the one extra each mode needs: the leader on in RECORD, the model back on after a HiL
 interruption. The screen says who drives and what records; the touch keys light in the driver's colour.
+
+A fourth mode, ARMS, has no tab: the touch keys reach it. It moves the follower home and releases an
+arm for posing by hand (an arm stuck in an awkward pose):
+
+    [ HOME ] [ RELEASE LEFT ] [ RELEASE RIGHT ] [ HOLD ]   HOME runs only while held (after 1 s);
+    [      ] [    DAGGER    ] [      HiL      ] [RECORD]   RELEASE takes a 2 s long press, and turns
+                                                           into HOLD LEFT HERE (1 s) once released
+While an arm is released or the follower moves home, every mode's screen says so, and the other modes'
+keys do nothing.
 """
 
 from __future__ import annotations
@@ -43,9 +52,51 @@ HOLD: dict[str, Any] = {"command": "set_control", "control": None}
 DISCARD_HOLD_S = 0.8
 """How long the discard key must be held before it throws the episode away."""
 
-Mode = Literal["dagger", "hil", "record"]
-MODES: tuple[Mode, ...] = ("dagger", "hil", "record")
-MODE_LABELS: dict[Mode, str] = {"dagger": "DAGGER", "hil": "HiL", "record": "RECORD"}
+Mode = Literal["dagger", "hil", "record", "arms"]
+MODES: tuple[Mode, ...] = ("dagger", "hil", "record", "arms")
+"""In the order the touch keys go through them."""
+TAB_MODES: tuple[Mode, ...] = ("dagger", "hil", "record")
+"""The modes with a key of their own; ARMS is reached with the touch keys."""
+MODE_LABELS: dict[Mode, str] = {"dagger": "DAGGER", "hil": "HiL", "record": "RECORD", "arms": "ARMS"}
+RELEASE_HOLD_S = 2.0
+"""How long RELEASE LEFT / RIGHT must be held: the arm then sinks unless supported."""
+HOLD_HERE_S = 1.0
+"""How long HOLD LEFT / RIGHT HERE must be held."""
+HOME_ARM_S = 1.0
+"""How long HOME is held before the arms start moving; they keep moving only while it stays held."""
+HOME_REPEAT_S = 0.2
+"""How often a held HOME asks the session again; the session stops the move after ``HOME_LEASE_S`` without."""
+HOME_LEASE_S = 0.6
+HOME_SPEED = 15.0
+"""Fastest joint speed of a move home, degrees per second."""
+OPENARM_HOME_JOINTS = (
+    "shoulder_pitch",
+    "shoulder_roll",
+    "shoulder_yaw",
+    "elbow",
+    "wrist_yaw",
+    "wrist_pitch",
+    "wrist_roll",
+)
+OPENARM_HOME: dict[str, float] = {
+    "left_shoulder_pitch": 42.3,
+    "left_shoulder_roll": -2.9,
+    "left_shoulder_yaw": -0.3,
+    "left_elbow": 111.7,
+    "left_wrist_yaw": -1.9,
+    "left_wrist_pitch": 27.9,
+    "left_wrist_roll": -12.1,
+    "right_shoulder_pitch": -38.5,
+    "right_shoulder_roll": 0.3,
+    "right_shoulder_yaw": 9.1,
+    "right_elbow": 110.3,
+    "right_wrist_yaw": 8.8,
+    "right_wrist_pitch": -17.6,
+    "right_wrist_roll": 27.0,
+}
+"""The bimanual OpenArm's home, degrees: the median first frame of the 88 episodes of Studio dataset
+vial-handling-v3 (elbows bent ~110 deg, forearms forward over the table). Grippers never move. To be
+checked once with the robot (CES2027.md); ``home`` in streamdeck.json replaces it."""
 
 State = Mapping[str, Any]
 Statuses = Mapping[str, Mapping[str, Any]]
@@ -88,6 +139,11 @@ class Key:
     """Shows something running (GO while an episode records): drawn lit, though it does nothing."""
     done: str = ""
     """What the screen says once the key's commands went through (``Saved``), if anything."""
+    pressing: str = ""
+    """What the screen says while the key is held to confirm (``SUPPORT THE LEFT ARM``)."""
+    repeat: tuple[dict[str, Any], ...] | None = None
+    """Hold to run: once the hold is confirmed and ``steps`` went through, sent every ``HOME_REPEAT_S`` while
+    the key stays down; letting go sends HOLD."""
 
     @property
     def enabled(self) -> bool:
@@ -107,6 +163,8 @@ class Context:
     busy: bool = False
     """A key's commands are still being sent; every key but HOLD refuses a press until they are."""
     corrections: int = field(default=0)
+    home: dict[str, float] = field(default_factory=lambda: dict(OPENARM_HOME))
+    """Joint positions of home, by joint name without ``.pos``."""
     recording_s: float | None = None
     """Seconds the open episode has recorded, as the companion saw it start; ``None`` when none is open."""
 
@@ -393,11 +451,18 @@ def setup_key(mode: Mode, state: State | None) -> Key:  # noqa: PLR0911 - one an
 
 
 def driver(state: State | None) -> tuple[str, str]:  # noqa: PLR0911 - one answer per driver
-    """Who drives the follower, and its colour as the DAgger page's edge."""
+    """Who drives the follower, and its colour as the DAgger page's edge; a released arm or a move home first."""
     control = control_type(state)
     recording = is_recording(state)
     if state is None:
         return "No session", DISABLED
+    if released := released_sides(state):
+        if "unknown" in released:
+            return "Arms unknown: support", DISCARD
+        sides = "Both arms" if "all" in released or len(released) > 1 else f"{released[0].capitalize()} arm"
+        return f"{sides} released", DISCARD
+    if homing(state):
+        return "Moving home", HOLDING
     if control == "model":
         return "Model drives", POLICY
     if control == "hil":
@@ -414,17 +479,128 @@ def driver(state: State | None) -> tuple[str, str]:  # noqa: PLR0911 - one answe
     return "Holding", CORRECTING if recording else HOLDING
 
 
+def follower_of(state: State | None) -> dict[str, Any]:
+    """The session's follower state: released arms and a move home."""
+    return dict((state or {}).get("follower") or {})
+
+
+def released_sides(state: State | None) -> list[str]:
+    """The follower's arms released for posing by hand (``left``, ``right``, or ``all``)."""
+    return list(follower_of(state).get("released") or [])
+
+
+def homing(state: State | None) -> bool:
+    """Whether the follower moves home."""
+    return bool(follower_of(state).get("homing"))
+
+
+def _joints(state: State | None) -> list[str]:
+    """The follower's joint names without ``.pos``."""
+    names = ((state or {}).get("environment") or {}).get("joint_names") or []
+    return [str(name).removesuffix(".pos") for name in names]
+
+
+def _why_arms_busy(state: State | None) -> str | None:
+    """Why the arms cannot be released or moved home now (as the session checks), else ``None``."""
+    state = state or {}
+    if state.get("environment") is None:
+        return "Load an environment"
+    if control_type(state) is not None:
+        return "Something drives: HOLD first"
+    if is_recording(state):
+        return "An episode records"
+    if (state.get("autopilot_recording") or {}).get("phase") not in (None, "stopped", "done", "failed"):
+        return "Automatic recording runs"
+    return None
+
+
+def arms_keys(state: State | None, context: Context) -> list[Key]:
+    """HOME (hold to run) and each arm's RELEASE / HOLD HERE."""
+    joints = _joints(state)
+    released = released_sides(state)
+    busy = _why_arms_busy(state)
+    positions = {name: value for name, value in context.home.items() if name in joints}
+    if homing(state):
+        home = Key("MOVING\nHOME", HOLDING, icon="home", reason="Let go to stop", live=True)
+    elif busy is not None:
+        home = _off("HOME", busy, "home")
+    elif released:
+        home = _off("HOME", "Hold the released arm first", "home")
+    elif not positions or len(positions) != len([name for name in joints if "gripper" not in name]):
+        home = _off("HOME", "No home for this robot", "home")
+    else:
+        start = {"command": "move_follower_home", "positions": positions, "speed": HOME_SPEED, "lease_s": HOME_LEASE_S}
+        home = Key(
+            "HOME",
+            HOLDING,
+            (start,),
+            icon="home",
+            hold_s=HOME_ARM_S,
+            detail="hold to run",
+            pressing="Keep holding: the arms move home while held",
+            repeat=({**start, "renew": True},),
+        )
+    sides = [side for side in ("left", "right") if any(name.startswith(f"{side}_") for name in joints)]
+    keys = []
+    for side in ("left", "right"):
+        label = side.upper()
+        if side not in sides:
+            keys.append(_off(f"RELEASE\n{label}", "No such arm", "hand"))
+        elif side in released or "all" in released or "unknown" in released:
+            keys.append(
+                Key(
+                    f"HOLD {label}\nHERE",
+                    HOLDING,
+                    ({"command": "release_follower", "released": False, "side": side},),
+                    icon="pause",
+                    hold_s=HOLD_HERE_S,
+                    detail="long press",
+                    pressing=f"Hold the {side} arm still: it stiffens where it is",
+                    done=f"{side.capitalize()} arm held",
+                )
+            )
+        elif busy is not None or homing(state):
+            keys.append(_off(f"RELEASE\n{label}", busy or "Moving home", "hand"))
+        else:
+            keys.append(
+                Key(
+                    f"RELEASE\n{label}",
+                    DISCARD,
+                    ({"command": "release_follower", "released": True, "side": side},),
+                    icon="hand",
+                    hold_s=RELEASE_HOLD_S,
+                    detail="support it",
+                    pressing=f"SUPPORT THE {label} ARM",
+                    done=f"{side.capitalize()} arm released: support it",
+                )
+            )
+    return [home, *keys]
+
+
 def all_keys(mode: Mode, state: State | None, statuses: Statuses, context: Context) -> list[Key]:
-    """The eight keys, in deck order."""
-    actions = {"dagger": dagger_keys, "hil": hil_keys, "record": record_keys}[mode](state, statuses, context)
-    modes = [Key(MODE_LABELS[name], DISABLED, mode=name, selected=name == mode) for name in MODES]
-    return [*actions, hold_key(state), setup_key(mode, state), *modes]
+    """The eight keys, in deck order. While an arm is released, only ARMS and HOLD act."""
+    if mode == "arms":
+        actions = arms_keys(state, context)
+        setup = Key("", DISABLED)
+    else:
+        actions = {"dagger": dagger_keys, "hil": hil_keys, "record": record_keys}[mode](state, statuses, context)
+        setup = setup_key(mode, state)
+        if released_sides(state):
+            reason = "An arm is released (ARMS)"
+            actions = [_off(key.label, reason, key.icon) for key in actions]
+            setup = _off(setup.label, reason, setup.icon) if setup.label else setup
+    modes = [Key(MODE_LABELS[name], DISABLED, mode=name, selected=name == mode) for name in TAB_MODES]
+    return [*actions, hold_key(state), setup, *modes]
 
 
 def screen_lines(mode: Mode, state: State | None, context: Context) -> tuple[str, str]:
     """The info screen's two lines: the mode and who drives, then what records."""
     if state is None:
         return ("No Studio session", "Open the run page in Studio")
+    if released_sides(state):
+        return (f"{MODE_LABELS[mode]} · {driver(state)[0]}", "SUPPORT IT · gripper still holds")
+    if homing(state):
+        return (f"{MODE_LABELS[mode]} · {driver(state)[0]}", "Keep HOME held · let go to stop")
     dataset = state.get("dataset") or {}
     episodes = dataset.get("episodes_recorded")
     parts = [f"REC {clock(context.recording_s)}".strip() if is_recording(state) else "not recording"]

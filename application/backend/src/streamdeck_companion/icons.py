@@ -159,7 +159,16 @@ def arrows(draw: ImageDraw.ImageDraw, box: Box, ink: Ink, _bg: Ink) -> None:
         )
 
 
+def home(draw: ImageDraw.ImageDraw, box: Box, ink: Ink, bg: Ink) -> None:
+    """A house: go home."""
+    p = _grid(box)
+    draw.polygon([p(0.5, 0.1), p(0.92, 0.48), p(0.08, 0.48)], fill=ink)
+    draw.rectangle((*p(0.2, 0.44), *p(0.8, 0.9)), fill=ink)
+    draw.rounded_rectangle((*p(0.42, 0.6), *p(0.58, 0.9)), radius=_width(box, 0.03), fill=bg)
+
+
 ICONS: dict[str, Icon] = {
+    "home": home,
     "record": record,
     "check": check,
     "cross": cross,

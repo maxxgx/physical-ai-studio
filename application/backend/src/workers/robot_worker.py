@@ -13,12 +13,15 @@ Any exception ends the worker. Nothing retries silently.
 
 from __future__ import annotations
 
+import inspect
 import time
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 from loguru import logger
+from pydantic import BaseModel
 
 from exceptions import RobotDeviceAlreadyOwnedError
 from robots.features import feature_names
@@ -34,6 +37,31 @@ if TYPE_CHECKING:
     from physicalai.robot import Robot
 
 DEFAULT_ROBOT_HZ = 100.0
+
+RELEASE = "rpc/robot/release"
+"""Served by a session's follower worker: release arms for posing by hand, or hold them again."""
+
+
+class ReleaseRequest(BaseModel):
+    released: bool
+    side: str | None = None
+
+
+class ReleaseReply(BaseModel):
+    released: list[str]
+    """The sides released now (``all`` for a one-armed follower)."""
+
+
+class ReleaseRefusedError(RuntimeError):
+    """The driver cannot release, or refused to hold again (the arm still moves): nothing changed."""
+
+    error_code = "release_refused"
+
+
+class ReleaseUncertainError(RuntimeError):
+    """Releasing or holding failed partway: which arms are released is not known."""
+
+    error_code = "release_uncertain"
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +158,11 @@ class RobotWorker(ProcessWorker["Robot"]):
         self.session_id = session_id
         self.component = component
         self._bus: Bus | None = None
+        self._released: tuple[str, ...] = ()
+        """Released sides: no action is sent while any is, and the next one starts from the measured position."""
+        self._command: Any = None
+        """The last command sent, not measured: measuring would feed tracking lag back in."""
+        self._sent_before_release: np.ndarray | None = None
 
     @asynccontextmanager
     async def lifecycle(self) -> AsyncIterator[Robot]:
@@ -142,10 +175,15 @@ class RobotWorker(ProcessWorker["Robot"]):
                 driver.connect()
                 try:
                     self._check_joint_order(driver)
-                    if not self.observe_only:
-                        observation = driver.get_observation()
-                        self._store.write(ACTION, observation.joint_positions, timestamp=observation.timestamp)
-                    yield driver
+                    with ExitStack() as served:
+                        if not self.observe_only:
+                            observation = driver.get_observation()
+                            self._store.write(ACTION, observation.joint_positions, timestamp=observation.timestamp)
+                            if self._bus is not None:
+                                # On this process's loop: a request runs between two ticks, never during one.
+                                handler = self._release_handler(driver)
+                                served.enter_context(self._bus.serve(RELEASE, ReleaseRequest, handler))
+                        yield driver
                 finally:
                     driver.disconnect()
         finally:
@@ -168,16 +206,81 @@ class RobotWorker(ProcessWorker["Robot"]):
     async def _drive(self, context: Robot) -> None:
         rate = Rate(self.hz, name=self.name)
         tick = 1.0 / self.hz
-        command = None  # the last one sent, not measured: measuring would feed tracking lag back in
         while not self.should_stop():
             observation = context.get_observation()
             self._store.write(STATE, observation.joint_positions, timestamp=observation.timestamp)
-            action = None if self.observe_only else self._store.read(ACTION)
+            # A released arm is posed by hand: nothing is sent until it is held again.
+            action = None if self.observe_only or self._released else self._store.read(ACTION)
             if action is not None:
-                if command is None:
-                    command = observation.joint_positions
+                command = self._command if self._command is not None else observation.joint_positions
                 remaining = action.timestamp - time.monotonic()
                 command = command + (action.value - command) * (tick / remaining) if remaining > tick else action.value
                 context.send_action(command, goal_time=tick * 3)
+                self._command = command
             await rate.sleep()
         logger.info("Robot worker {} stopped", self.name)
+
+    def _release_handler(self, driver: Robot) -> Any:
+        """Serve :data:`RELEASE` for a driver with ``set_released`` (the OpenArm follower's manual release)."""
+        set_released = getattr(driver, "set_released", None)
+        sided = callable(set_released) and "side" in inspect.signature(set_released).parameters
+
+        def released_now() -> tuple[str, ...]:
+            released = getattr(driver, "released", ())
+            return tuple(released) if not isinstance(released, bool) else (("all",) if released else ())
+
+        def release(request: ReleaseRequest) -> ReleaseReply:
+            if not callable(set_released):
+                raise ReleaseRefusedError("This follower cannot be released for posing by hand")
+            if request.side is not None and not sided:
+                raise ReleaseRefusedError("This follower has no separate arms to release")
+            side = request.side if sided else None
+            before = released_now()
+            if not request.released and not before:
+                return ReleaseReply(released=[])  # held already: nothing to do, the command stays as it is
+            if request.released and not before:
+                # What the arms were last sent, before anything is released: what they hold again from.
+                self._sent_before_release = None if self._command is None else np.array(self._command, copy=True)
+            self._released = ("all",)  # nothing is sent while this runs
+            reseeded: np.ndarray | None = None
+            try:
+                if sided:
+                    set_released(released=request.released, side=side)
+                else:
+                    set_released(released=request.released)
+                if not request.released:
+                    reseeded = self._reseeded(driver, side)
+            except ValueError as error:  # the arm still moves, or reads nothing valid: it stays released
+                self._released = released_now()
+                raise ReleaseRefusedError(str(error)) from error
+            except Exception as error:
+                self._released = released_now() or ("all",)
+                raise ReleaseUncertainError(f"{error}: treat the arms as released") from error
+            if reseeded is not None:
+                self._store.write(ACTION, reseeded, timestamp=time.monotonic())
+                self._command = reseeded
+            self._released = released_now()
+            logger.info("Robot worker {}: released {}", self.name, list(self._released) or "none")
+            return ReleaseReply(released=list(self._released))
+
+        return release
+
+    def _reseeded(self, driver: Robot, side: str | None) -> np.ndarray:
+        """The command to send once ``side`` is held again: its arm joints where they are now, the rest as sent.
+
+        Every other joint and each gripper keep what was last sent before the release, so whatever ``action``
+        held meanwhile (a HOLD written while the arm was moved by hand, say) does not pull an arm back,
+        retarget the other arm, or change a gripper's squeeze.
+        """
+        measured = np.asarray(driver.get_observation().joint_positions, dtype=np.float64)
+        if not np.isfinite(measured).all():
+            raise ValueError("The follower reports no valid position")
+        sent = self._sent_before_release
+        if sent is None:
+            last = self._store.read(ACTION)
+            sent = np.array(last.value if last is not None else measured, dtype=np.float64, copy=True)
+        held = np.array(sent, dtype=np.float64, copy=True)
+        for index, name in enumerate(self.spec.joint_names):
+            if "gripper" not in name and (side is None or name.startswith(f"{side}_")):
+                held[index] = measured[index]
+        return held

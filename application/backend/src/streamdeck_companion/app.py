@@ -70,6 +70,13 @@ class ModelControls:
     def get(self, model_id: str | None) -> dict[str, Any] | None:
         return self._controls.get(model_id) if model_id else None
 
+    def home(self) -> dict[str, float] | None:
+        """A home pose written into the file by hand (``"home": {"left_elbow": 110, ...}``), if any."""
+        home = self._controls.get("home")
+        if isinstance(home, dict) and home and all(isinstance(value, int | float) for value in home.values()):
+            return {str(name): float(value) for name, value in home.items()}
+        return None
+
     def remember(self, model_id: str, control: dict[str, Any]) -> None:
         if self._controls.get(model_id) == control:
             return
@@ -108,6 +115,15 @@ class Controller:
         self._recording_since: float | None = None
         """When the open episode started, as this companion saw it; ``None``: none open, or started unseen."""
         self._recording_seen = False
+        self._pressed: set[int] = set()
+        """Keys down now."""
+        self._presses = 0
+        """Counts presses: a held key acts only if no other key was pressed since it went down."""
+        self._hold_press = 0
+        self._running: tuple[int, asyncio.Task[None], Requester | None] | None = None
+        """A hold-to-run key (HOME) keeping its move going while it stays down."""
+        if (home := self.controls.home()) is not None:
+            self.context.home = home
         self._generation = 0
         """Counts episodes opening and closing and sessions coming and going: a held key acts only within one."""
 
@@ -196,6 +212,10 @@ class Controller:
     def attach_deck(self, deck: Deck | None) -> None:
         self.deck = deck  # first: an unplugged deck must not be drawn on again
         self._stop_holding()  # an unplugged deck never sends the release
+        self._pressed.clear()
+        if self._running is not None:
+            with contextlib.suppress(RuntimeError):  # no loop: nothing runs either
+                asyncio.get_running_loop().create_task(self._stop_running("Deck unplugged: stopped"))
         self._drawn.clear()
         self._screen = None
         self.draw(force=True)
@@ -206,9 +226,13 @@ class Controller:
         Any other key pressed while one is held cancels the held one. HOLD works while another key's
         commands are on their way, even before the state says something drives.
         """
+        self._pressed.add(index)
+        self._presses += 1
         if self._holding is not None and self._holding[0] != index:
             self._stop_holding()
             self.show("Cancelled")
+        if self._running is not None and self._running[0] != index:
+            await self._stop_running("Stopped")
         if index == HOLD_KEY and self._lock.locked() and self.requester is not None:
             await self._hold_now()
             return
@@ -242,7 +266,14 @@ class Controller:
         await self._send(index, key)
 
     async def release(self, index: int) -> None:
-        """Letting go of a key held to confirm, before its time, does nothing but say how to use it."""
+        """Letting go of a key held to confirm, before its time, does nothing but say how to use it.
+
+        Letting go of a hold-to-run key (HOME) stops what it runs.
+        """
+        self._pressed.discard(index)
+        if self._running is not None and self._running[0] == index:
+            await self._stop_running("Let go: stopped")
+            return
         if self._holding is None or self._holding[0] != index:
             return
         label = self._holding[1].label.replace("\n", " ")
@@ -251,6 +282,9 @@ class Controller:
 
     def _start_holding(self, index: int, key: Key) -> None:
         self._stop_holding()
+        if key.pressing:
+            self.show(key.pressing)
+        self._hold_press = self._presses
         self._holding = (index, key, time.monotonic())
         self._hold_task = asyncio.create_task(self._hold(index, key, self._generation))
         self.draw()
@@ -282,7 +316,48 @@ class Controller:
             self.draw()
             self.show("Busy; nothing done")
             return
-        await self._send(index, key, generation)
+        press = self._hold_press
+        requester = self.requester
+        if await self._send(index, key, generation) and key.repeat is not None:
+            if index not in self._pressed or self._presses != press or self.requester is not requester:
+                # Let go, another key, or another session while the first request was on its way.
+                await self._send_hold("Stopped", requester)
+                return
+            self._running = (index, asyncio.create_task(self._run(index, key.repeat, requester)), requester)
+
+    async def _run(self, index: int, steps: tuple[dict[str, Any], ...], requester: Requester | None) -> None:
+        """Keep a hold-to-run key's work going while it stays down, on the session it started on.
+
+        Stops when a request is refused, or when the companion follows another session.
+        """
+        while index in self._pressed and requester is not None and self.requester is requester:
+            await asyncio.sleep(logic.HOME_REPEAT_S)
+            if index not in self._pressed or self.requester is not requester:
+                return
+            for step in steps:
+                ack = await requester(step)
+                if not ack.ok:
+                    self._running = None
+                    self.show(ack.message or f"{step['command']} was refused")
+                    return
+
+    async def _stop_running(self, message: str) -> None:
+        """Stop a hold-to-run key's work: no more requests, and HOLD."""
+        running, self._running = self._running, None
+        if running is None:
+            return
+        running[1].cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await running[1]
+        await self._send_hold(message, running[2])
+
+    async def _send_hold(self, message: str, requester: Requester | None = None) -> None:
+        """HOLD, on the session the stopped work was for (else the current one)."""
+        requester = requester or self.requester
+        if requester is None:
+            return
+        ack = await requester(logic.HOLD)
+        self.show(message if ack.ok else (ack.message or "HOLD was refused"))
 
     async def _hold_now(self) -> None:
         """HOLD while another key's commands are on their way: stop sending them, and hold.
@@ -297,14 +372,18 @@ class Controller:
         elif not self._lock.locked():
             self.show("Holding; the rest was not sent")
 
-    async def _send(self, index: int, key: Key, generation: int | None = None) -> None:
-        """Send the key's commands in order until one is refused (or HOLD cancels the rest)."""
+    async def _send(self, index: int, key: Key, generation: int | None = None) -> bool:
+        """Send the key's commands in order until one is refused (or HOLD cancels the rest).
+
+        Returns:
+            Whether every command went through.
+        """
         assert self.requester is not None and key.steps is not None  # noqa: S101 - checked by press
         requester = self.requester  # the session the key was pressed for, to the end
         async with self._lock:
             if generation is not None and not self._still_means(index, key, generation):
                 self.show("Changed while held; nothing done")
-                return
+                return False
             self.context.busy = True
             self._working = index
             self._cancel = False
@@ -312,26 +391,27 @@ class Controller:
             try:
                 for number, step in enumerate(key.steps):
                     if self._cancel:
-                        return
+                        return False
                     if self.requester is not requester:
                         self.show("The session changed; the rest was not sent")
-                        return
+                        return False
                     ack = await requester(step)
                     if self._cancel and _drives(step):
                         # HOLD went out while this was on its way and may have landed first: hold again.
                         again = await requester(logic.HOLD)
                         self.show("Holding; the rest was not sent" if again.ok else (again.message or "HOLD refused"))
-                        return
+                        return False
                     if not ack.ok:
                         message = ack.message or f"{step['command']} was refused"
                         if number > 0 and key.steps[0].get("command") == "set_control":
                             message = f"{logic.driver(self.state)[0]}, not recording: {message}"
                         self.show(message)
-                        return
+                        return False
                 if key.counts_correction:
                     self.context.corrections += 1
                 if key.done:
                     self.show(key.done)
+                return True
             finally:
                 self.context.busy = False
                 self._working = None

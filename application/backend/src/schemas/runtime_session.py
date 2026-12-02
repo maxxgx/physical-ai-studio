@@ -293,6 +293,52 @@ class SetControlCommand(BaseModel):
     control: ControlConfig | None
 
 
+FollowerSide = Literal["left", "right"]
+
+
+class ReleaseFollowerCommand(BaseModel):
+    """Release a follower arm for posing by hand, or hold it again where it is now (the Stream Deck's).
+
+    Only while nothing drives the follower and no episode records. A released arm keeps its damping
+    and its gripper keeps holding; it is not gravity compensated, so it sinks unless supported.
+    Holding again is refused while the arm still moves. Served on the session's bus, not the socket.
+    """
+
+    command: Literal["release_follower"] = "release_follower"
+    request_id: str
+    released: bool
+    side: FollowerSide | None = Field(None, description="One arm of a two-armed follower; ``None``: all of it")
+
+
+class MoveFollowerHomeCommand(BaseModel):
+    """Move the follower's joints slowly to ``positions`` while the requester keeps asking (hold to run).
+
+    Only while nothing drives the follower, no episode records and no arm is released. Every joint
+    named must be one of the follower's; grippers are never moved. The move stops (the follower holds)
+    when ``lease_s`` passes without the same request again, on HOLD or any other control, or when the
+    measured joints arrive. Served on the session's bus, not the socket.
+    """
+
+    command: Literal["move_follower_home"] = "move_follower_home"
+    request_id: str
+    positions: dict[str, float] = Field(description="Target by joint name (``left_elbow``, ...), the driver's units")
+    speed: Annotated[float, Field(gt=0, le=15, description="Fastest joint speed, driver units per second")] = 15.0
+    lease_s: Annotated[float, Field(gt=0, le=2, description="Stop unless asked again within this long")] = 0.6
+    renew: bool = Field(
+        default=False, description="Only keep a running move to the same positions going; never start one"
+    )
+
+
+class FollowerState(BaseModel):
+    """What a follower does besides following ``action``: arms released by hand, a move home."""
+
+    released: list[FollowerSide | Literal["all", "unknown"]] = Field(
+        default_factory=list,
+        description="``unknown``: a release or hold got no answer; treat every arm as released until one comes",
+    )
+    homing: bool = False
+
+
 RuntimeSessionCommand = Annotated[
     LoadEnvironmentCommand
     | UnloadEnvironmentCommand
@@ -435,6 +481,8 @@ class SessionState(BaseModel):
     model: SessionModel | None = None
     autopilot_recording: AutopilotRecordingState | None = None
     """The running or last autopilot recording of this session; ``None`` before the first."""
+    follower: FollowerState | None = None
+    """Released arms and a move home, while an environment is loaded."""
 
 
 class StateMessage(BaseModel):

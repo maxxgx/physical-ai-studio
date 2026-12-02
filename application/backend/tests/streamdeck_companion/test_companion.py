@@ -289,7 +289,10 @@ async def test_mode_keys_and_touch_keys_switch_the_page() -> None:
     await controller.press(7)
     assert controller.mode == "record"
     await controller.press(logic.TOUCH_NEXT)
+    assert controller.mode == "arms"  # the mode without a tab
+    await controller.press(logic.TOUCH_NEXT)
     assert controller.mode == "dagger"
+    await controller.press(logic.TOUCH_PREVIOUS)
     await controller.press(logic.TOUCH_PREVIOUS)
     assert controller.mode == "record"
     assert controller.keys()[7].selected
@@ -470,3 +473,90 @@ async def test_follows_a_real_session_on_its_bus(new_session) -> None:
         follower.cancel()
         with pytest.raises(asyncio.CancelledError):
             await follower
+
+
+BIMANUAL = [f"{side}_{joint}.pos" for side in ("left", "right") for joint in (*logic.OPENARM_HOME_JOINTS, "gripper")]
+
+
+def arms_state(control: dict[str, Any] | None = None, **follower: Any) -> dict[str, Any]:
+    state = make_state(control)
+    state["environment"]["joint_names"] = BIMANUAL
+    state["follower"] = {"released": [], "homing": False, **follower}
+    return state
+
+
+async def test_touch_reaches_arms_and_no_tab_lights() -> None:
+    controller = await controller_on(arms_state(), FakeSession(), mode="record")
+    await controller.press(logic.TOUCH_NEXT)
+    assert controller.mode == "arms"
+    keys = controller.keys()
+    assert [key.label for key in keys[:3]] == ["HOME", "RELEASE\nLEFT", "RELEASE\nRIGHT"]
+    assert not any(key.selected for key in keys[5:])
+
+
+async def test_home_runs_only_while_held_and_holds_when_let_go() -> None:
+    session = FakeSession()
+    controller = await controller_on(arms_state(), session, mode="arms")
+    await controller.press(logic.GO_KEY)
+    await asyncio.sleep(0.3)
+    await controller.release(logic.GO_KEY)  # let go before it armed: nothing moves
+    assert session.sent == []
+
+    await controller.press(logic.GO_KEY)
+    await asyncio.sleep(logic.HOME_ARM_S + 0.6)
+    start, *renewals = session.sent
+    assert start["command"] == "move_follower_home" and not start.get("renew")
+    assert set(start["positions"]) == set(logic.OPENARM_HOME) and "left_gripper" not in start["positions"]
+    assert renewals and all(step.get("renew") for step in renewals)
+    await controller.release(logic.GO_KEY)
+    assert session.sent[-1] == {"command": "set_control", "control": None}
+    count = len(session.sent)
+    await asyncio.sleep(0.5)
+    assert len(session.sent) == count  # nothing after HOLD
+
+
+async def test_release_needs_a_long_press_and_turns_into_hold_here() -> None:
+    session = FakeSession()
+    controller = await controller_on(arms_state(), session, mode="arms")
+    left = 1
+    await hold(controller, left, 1.0)  # not long enough
+    assert session.sent == []
+    await hold(controller, left, logic.RELEASE_HOLD_S + 0.2)
+    assert session.sent == [{"command": "release_follower", "released": True, "side": "left"}]
+
+    await controller.on_state(arms_state(released=["left"]))
+    key = controller.keys()[left]
+    assert key.label == "HOLD LEFT\nHERE" and key.hold_s == logic.HOLD_HERE_S
+    assert controller.keys()[logic.GO_KEY].steps is None  # no HOME while an arm hangs free
+    lines = logic.screen_lines("arms", controller.state, controller.context)
+    assert "Left arm released" in lines[0]
+    await hold(controller, left, logic.HOLD_HERE_S + 0.2)
+    assert session.sent[-1] == {"command": "release_follower", "released": False, "side": "left"}
+
+
+async def test_other_modes_do_nothing_while_an_arm_is_released() -> None:
+    controller = await controller_on(arms_state(released=["right"]), FakeSession(), mode="record")
+    keys = controller.keys()
+    assert all(key.steps is None for key in keys[:3])
+    assert keys[logic.HOLD_KEY].steps is not None  # HOLD still works (and never stiffens a released arm)
+    assert logic.driver(controller.state)[1] == logic.DISCARD
+
+
+async def test_arms_are_refused_while_something_drives() -> None:
+    controller = await controller_on(arms_state(MODEL_CONTROL), FakeSession(), mode="arms")
+    assert all(key.steps is None for key in controller.keys()[:3])
+
+
+async def test_another_key_while_home_starts_stops_it() -> None:
+    session = Slow()
+    controller = await controller_on(arms_state(), session, mode="arms")
+    await controller.press(logic.GO_KEY)
+    await asyncio.sleep(logic.HOME_ARM_S + 0.1)  # armed: the start request is on its way, unanswered
+    await controller.press(1)  # another key meanwhile
+    session.gate.set()
+    await asyncio.sleep(0.5)
+    commands = [step["command"] for step in session.sent]
+    assert commands[0] == "move_follower_home"
+    assert commands[-1] == "set_control" and session.sent[-1]["control"] is None
+    assert not any(step.get("renew") for step in session.sent)
+    assert controller._running is None
