@@ -5,7 +5,7 @@ import pytest
 
 from streamdeck_companion import logic
 from streamdeck_companion.app import Ack, Controller, ModelControls, _follow_once, bus_requester, pick_session
-from streamdeck_companion.logic import CORRECTING, DISABLED, HOLDING, POLICY
+from streamdeck_companion.logic import CORRECTING, DISABLED, HOLDING, POLICY, SAVE
 from streamdeck_companion.render import KEY_SIZE, SCREEN_SIZE, key_image, screen_image
 
 MODEL_CONTROL = {
@@ -114,16 +114,43 @@ async def test_accept_saves_before_holding_and_counts_the_correction() -> None:
     assert controller.context.corrections == 1
 
 
-async def test_discard_or_stop_holds() -> None:
+async def hold(controller: Controller, index: int, seconds: float = logic.DISCARD_HOLD_S + 0.2) -> None:
+    """Press ``index``, keep it down for ``seconds``, let go."""
+    await controller.press(index)
+    await asyncio.sleep(seconds)
+    await controller.release(index)
+    while controller._working is not None or controller._hold_task is not None:  # noqa: ASYNC110
+        await asyncio.sleep(0.01)
+
+
+async def test_discard_needs_a_hold_and_then_holds_the_follower() -> None:
     session = FakeSession()
     controller = await controller_on(make_state(TELEOP, recording=True), session)
-    await controller.press(2)
+    assert controller.keys()[logic.DISCARD_KEY].hold_s > 0
+    await hold(controller, logic.DISCARD_KEY, 0.1)  # let go too early: nothing
+    assert session.sent == []
+    assert controller._message is not None and "Hold DISCARD" in controller._message[0]
+    await hold(controller, logic.DISCARD_KEY)
     assert session.sent == [{"command": "discard_episode"}, {"command": "set_control", "control": None}]
+    assert controller._message is not None and controller._message[0] == "Discarded"
 
+
+async def test_a_held_discard_stops_when_the_episode_ends_under_the_finger() -> None:
+    session = FakeSession()
+    controller = await controller_on(make_state(TELEOP, recording=True), session)
+    await controller.press(logic.DISCARD_KEY)
+    await asyncio.sleep(0.1)
+    await controller.on_state(make_state(None))  # saved from the page meanwhile
+    await asyncio.sleep(logic.DISCARD_HOLD_S)
+    await controller.release(logic.DISCARD_KEY)
+    assert session.sent == []
+
+
+async def test_hold_stops_the_model_and_discard_never_does() -> None:
     session = FakeSession()
     controller = await controller_on(make_state(MODEL_CONTROL), session)
-    assert controller.keys()[2].label == "STOP"
-    await controller.press(2)
+    assert controller.keys()[logic.DISCARD_KEY].steps is None
+    await controller.press(logic.HOLD_KEY)
     assert session.sent == [{"command": "set_control", "control": None}]
 
 
@@ -177,11 +204,22 @@ async def test_hil_keys_follow_the_control_phases() -> None:
     await controller.press(0)
     assert session.sent[-1] == {"command": "interrupt"}
     await controller.on_state(make_state({**hil_running, "phase": "interrupted"}))
-    await controller.press(1)
+    assert controller.keys()[logic.SAVE_KEY].steps is None  # the save key never just restarts the model
+    await controller.press(logic.SETUP_KEY)
+    assert session.sent[-1] == {"command": "resume"}
+    await controller.press(0)
     assert session.sent[-1] == {"command": "take_over"}
     await controller.on_state(make_state({**hil_running, "phase": "teleop"}, recording=True))
-    await controller.press(2)
+    controller._recording_since -= 5  # a five-second take-over
+    await controller.press(logic.SAVE_KEY)
     assert session.sent[-1] == {"command": "resume"}
+    assert controller.context.corrections == 1
+
+
+def test_an_unknown_hil_phase_offers_nothing() -> None:
+    hil = {"type": "hil", "model": MODEL_CONTROL, "phase": "aligning"}
+    keys = logic.all_keys("hil", make_state(hil), {}, logic.Context(model_control=MODEL_CONTROL))
+    assert all(key.steps is None for key in keys[:3])
 
 
 async def test_record_keys_mirror_the_record_page() -> None:
@@ -190,10 +228,52 @@ async def test_record_keys_mirror_the_record_page() -> None:
     await controller.press(0)
     assert session.sent == [{"command": "start_episode", "task": "record task"}]
     await controller.on_state(make_state(TELEOP, recording=True))
-    assert controller.keys()[0].steps is None
+    rec = controller.keys()[0]
+    assert rec.steps is None and rec.live and rec.label == "REC"
+    controller._recording_since -= 5  # a five-second take saves on a press
     await controller.press(1)
-    await controller.press(2)
-    assert session.sent[1:] == [{"command": "save_episode"}, {"command": "discard_episode"}]
+    assert session.sent[1:] == [{"command": "save_episode"}]
+    assert controller._message is not None and controller._message[0] == "Saved"
+    await hold(controller, 2)
+    assert session.sent[2:] == [{"command": "discard_episode"}]
+
+
+async def test_start_switches_the_leader_on_first() -> None:
+    session = FakeSession()
+    controller = await controller_on(make_state(None), session, mode="record")
+    await controller.press(0)
+    assert session.sent == [
+        {"command": "set_control", "control": TELEOP},
+        {"command": "start_episode", "task": "record task"},
+    ]
+
+
+async def test_start_without_a_leader_refuses() -> None:
+    session = FakeSession()
+    no_leader = {"environment_id": "e", "name": "OpenArm", "robot_id": "r", "leader_id": None, "autopilot": False}
+    controller = await controller_on(make_state(None, environment=no_leader), session, mode="record")
+    await controller.press(0)
+    assert session.sent == []
+
+
+async def test_a_take_shorter_than_two_seconds_saves_only_when_held() -> None:
+    session = FakeSession()
+    controller = await controller_on(make_state(TELEOP), session, mode="record")
+    await controller.on_state(make_state(TELEOP, recording=True))  # started while the deck watched
+    assert controller.keys()[logic.SAVE_KEY].hold_s > 0
+    await hold(controller, logic.SAVE_KEY, 0.05)
+    assert session.sent == []
+    await hold(controller, logic.SAVE_KEY)
+    assert session.sent == [{"command": "save_episode"}]
+
+
+async def test_the_screen_times_the_take() -> None:
+    controller = await controller_on(make_state(TELEOP), FakeSession(), mode="record")
+    await controller.on_state(make_state(TELEOP, recording=True))
+    controller._recording_since -= 83
+    controller.keys()
+    assert logic.screen_lines("record", controller.state, controller.context)[1].startswith("REC 1:23")
+    assert controller.keys()[0].detail == "1:23"
 
 
 async def test_record_refuses_under_the_autopilot() -> None:
@@ -206,49 +286,150 @@ async def test_record_refuses_under_the_autopilot() -> None:
 
 async def test_mode_keys_and_touch_keys_switch_the_page() -> None:
     controller = await controller_on(make_state(None), FakeSession())
-    await controller.press(6)
+    await controller.press(7)
     assert controller.mode == "record"
     await controller.press(logic.TOUCH_NEXT)
     assert controller.mode == "dagger"
     await controller.press(logic.TOUCH_PREVIOUS)
     assert controller.mode == "record"
-    assert controller.keys()[6].selected
+    assert controller.keys()[7].selected
+
+
+class Slow(FakeSession):
+    """Answers each command only when ``gate`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def __call__(self, command: dict[str, Any]) -> Ack:
+        self.sent.append(command)
+        if command != {"command": "set_control", "control": None}:
+            await self.gate.wait()
+        return Ack(ok=True)
 
 
 async def test_a_second_press_while_busy_is_refused() -> None:
-    gate = asyncio.Event()
-
-    class Slow(FakeSession):
-        async def __call__(self, command: dict[str, Any]) -> Ack:
-            self.sent.append(command)
-            await gate.wait()
-            return Ack(ok=True)
-
     session = Slow()
     controller = await controller_on(make_state(MODEL_CONTROL), session)
     first = asyncio.create_task(controller.press(0))
     await asyncio.sleep(0.01)
-    assert controller.keys()[0].reason == "Still busy"
-    await controller.press(2)  # stop while taking over: refused, nothing sent
-    gate.set()
+    assert controller._working == 0 and controller.context.busy
+    await controller.press(0)  # again: refused, nothing sent
+    assert controller._message is not None and "busy" in controller._message[0]
+    session.gate.set()
     await first
     assert [step["command"] for step in session.sent] == ["set_control", "start_episode"]
+
+
+async def test_hold_while_taking_over_holds_and_sends_nothing_more() -> None:
+    session = Slow()
+    controller = await controller_on(make_state(MODEL_CONTROL), session)
+    first = asyncio.create_task(controller.press(0))  # take over: leader on, then start the episode
+    await asyncio.sleep(0.01)
+    await controller.press(logic.HOLD_KEY)
+    session.gate.set()
+    await first
+    hold_command = {"command": "set_control", "control": None}
+    assert session.sent == [{"command": "set_control", "control": TELEOP}, hold_command, hold_command]
+
+
+async def test_hold_while_start_is_on_its_way_wins_though_the_state_still_says_holding() -> None:
+    session = Slow()
+    controller = await controller_on(make_state(None), session, mode="record")
+    first = asyncio.create_task(controller.press(0))  # START: leader on, then the episode
+    await asyncio.sleep(0.01)
+    await controller.press(logic.HOLD_KEY)
+    session.gate.set()
+    await first
+    hold_command = {"command": "set_control", "control": None}
+    assert session.sent == [{"command": "set_control", "control": TELEOP}, hold_command, hold_command]
+
+
+async def test_hold_undoes_a_hil_resume_still_on_its_way() -> None:
+    session = Slow()
+    hil = {"type": "hil", "model": MODEL_CONTROL, "phase": "interrupted"}
+    controller = await controller_on(make_state(hil), session, mode="hil")
+    first = asyncio.create_task(controller.press(logic.SETUP_KEY))  # RESUME
+    await asyncio.sleep(0.01)
+    await controller.press(logic.HOLD_KEY)
+    session.gate.set()
+    await first
+    hold_command = {"command": "set_control", "control": None}
+    assert session.sent == [{"command": "resume"}, hold_command, hold_command]
+
+
+async def test_hold_is_sent_even_when_the_state_says_holding() -> None:
+    session = FakeSession()
+    controller = await controller_on(make_state(None), session)  # e.g. RUN MODEL acknowledged, state not yet
+    await controller.press(logic.HOLD_KEY)
+    assert session.sent == [{"command": "set_control", "control": None}]
+
+
+async def test_a_session_change_stops_the_rest_of_a_sequence() -> None:
+    session = Slow()
+    controller = await controller_on(make_state(MODEL_CONTROL), session)
+    first = asyncio.create_task(controller.press(0))  # take over: leader on, then the episode
+    await asyncio.sleep(0.01)
+    other = FakeSession()
+    controller.requester = other  # the companion follows another session now
+    session.gate.set()
+    await first
+    assert [step["command"] for step in session.sent] == ["set_control"]  # no start_episode anywhere
+    assert other.sent == []
+
+
+async def test_unplugging_the_deck_cancels_a_held_discard() -> None:
+    session = FakeSession()
+    controller = await controller_on(make_state(TELEOP, recording=True), session)
+    await controller.press(logic.DISCARD_KEY)
+    await asyncio.sleep(0.1)
+    controller.attach_deck(None)  # the release never comes
+    await asyncio.sleep(logic.DISCARD_HOLD_S + 0.2)
+    assert session.sent == []
+
+
+async def test_another_key_cancels_a_held_discard() -> None:
+    session = FakeSession()
+    controller = await controller_on(make_state(TELEOP, recording=True), session, mode="record")
+    await controller.press(logic.DISCARD_KEY)
+    await asyncio.sleep(0.1)
+    await controller.press(logic.SAVE_KEY)  # changed their mind: save it
+    await asyncio.sleep(logic.DISCARD_HOLD_S + 0.2)
+    await controller.release(logic.DISCARD_KEY)
+    assert session.sent == [{"command": "save_episode"}]
+
+
+async def test_a_short_hil_take_over_saves_only_when_held() -> None:
+    session = FakeSession()
+    hil = {"type": "hil", "model": MODEL_CONTROL, "phase": "interrupted"}
+    controller = await controller_on(make_state(hil), session, mode="hil")
+    await controller.on_state(make_state({**hil, "phase": "teleop"}, recording=True))
+    assert controller.keys()[logic.SAVE_KEY].hold_s > 0
+    await controller.press(logic.SAVE_KEY)
+    await controller.release(logic.SAVE_KEY)
+    assert session.sent == []
 
 
 async def test_draws_every_key_and_the_screen() -> None:
     controller = await controller_on(make_state(MODEL_CONTROL), FakeSession())
     deck = controller.deck
     assert sorted(deck.keys) == list(range(8))
-    assert deck.keys[logic.STATUS_KEY].getpixel((2, 48)) == (0xF5, 0xC4, 0x00)
     assert deck.touch == {logic.TOUCH_PREVIOUS: POLICY, logic.TOUCH_NEXT: POLICY}
     assert deck.screens and deck.screens[-1].size == SCREEN_SIZE
 
 
 def test_key_images_have_the_deck_size_and_colour() -> None:
-    image = key_image(logic.Key("TAKE OVER", CORRECTING))
+    image = key_image(logic.Key("TAKE OVER", CORRECTING, icon="hand"))
     assert image.size == KEY_SIZE
-    assert image.getpixel((1, 1)) == (0xD9, 0x2D, 0x20)
-    assert screen_image(("DAGGER · HOLD", "REC ●"), HOLDING, "A long refusal " * 10).size == SCREEN_SIZE
+    bar = image.getpixel((48, 94))  # an enabled key has a bar of its colour along the bottom
+    assert bar[0] > 200 and bar[1] < 120
+    off = key_image(logic.Key("SAVE", DISABLED, icon="check"))
+    assert off.getpixel((48, 94)) == off.getpixel((2, 2))  # none on a disabled key
+    for icon in ("record", "check", "trash", "robot", "hand", "headset", "pause", "play", "resume"):
+        assert key_image(logic.Key("A LONG LABEL TO FIT", SAVE, icon=icon)).size == KEY_SIZE
+    assert key_image(logic.Key("DISCARD", logic.DISCARD, (), hold_s=1), progress=0.5).size == KEY_SIZE
+    assert screen_image(("DAGGER · HOLD", "REC 0:12"), HOLDING, "A long refusal " * 10).size == SCREEN_SIZE
 
 
 def test_picks_the_newest_session_with_an_environment() -> None:

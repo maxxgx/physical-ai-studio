@@ -18,7 +18,7 @@ def main() -> None:
     parser.add_argument("--brightness", type=int, default=70, help="Key brightness, 0-100")
     args = parser.parse_args()
     try:
-        import StreamDeck  # noqa: F401
+        import StreamDeck  # noqa: F401  # pyrefly: ignore[missing-import]
     except ImportError:
         sys.exit("The streamdeck package is missing: uv pip install streamdeck (and apt install libhidapi-libusb0)")
     from streamdeck_companion.app import main as run

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from loguru import logger
 
 from streamdeck_companion import logic
-from streamdeck_companion.logic import MODE_KEYS, MODES, STATUS_KEY, TOUCH_NEXT, TOUCH_PREVIOUS, Key, Mode
+from streamdeck_companion.logic import HOLD_KEY, MODE_KEYS, MODES, TOUCH_NEXT, TOUCH_PREVIOUS, Key, Mode
 from streamdeck_companion.render import key_image, screen_image
 
 if TYPE_CHECKING:
@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
 _MESSAGE_S = 4.0
 """How long a refusal stays on the screen, like the page's toast."""
+_HOLD_FRAME_S = 0.05
+"""How often a held key's fill is redrawn."""
 _REQUEST_TIMEOUT_S = 600.0
 """As the page's socket: every handler bounds its own work (saving an episode encodes its videos)."""
 MEMORY = Path.home() / ".cache" / "physicalai-studio" / "streamdeck.json"
@@ -91,14 +93,38 @@ class Controller:
         self.requester: Requester | None = None
         self.deck: Deck | None = None
         self._message: tuple[str, float] | None = None
-        self._drawn: dict[int, Key] = {}
+        self._drawn: dict[int, tuple[Key, float | None, bool]] = {}
+        """What each key shows now: the key, its long-press fill and its working mark."""
         self._screen: tuple[Any, ...] | None = None
         self._tasks_for: tuple[str | None, str | None] = (None, None)
         self._lock = asyncio.Lock()
+        self._working: int | None = None
+        """The key whose commands are being sent, drawn with a working mark."""
+        self._cancel = False
+        """HOLD was pressed while a key's commands were being sent: send none of the rest."""
+        self._holding: tuple[int, Key, float] | None = None
+        """A key being held to confirm: its index, the key as pressed, and when the press began."""
+        self._hold_task: asyncio.Task[None] | None = None
+        self._recording_since: float | None = None
+        """When the open episode started, as this companion saw it; ``None``: none open, or started unseen."""
+        self._recording_seen = False
+        self._generation = 0
+        """Counts episodes opening and closing and sessions coming and going: a held key acts only within one."""
 
     # -- what the session says --------------------------------------------------------------------
 
     async def on_state(self, state: dict[str, Any] | None) -> None:
+        recording = logic.is_recording(state)
+        if recording != logic.is_recording(self.state) or (state or {}).get("session_id") != (self.state or {}).get(
+            "session_id"
+        ):
+            self._generation += 1
+        if not recording:
+            self._recording_since, self._recording_seen = None, False
+        elif not self._recording_seen:
+            # Started while we watched: time it. Already open when we joined: its length is unknown.
+            self._recording_since = time.monotonic() if self.state is not None else None
+            self._recording_seen = True
         self.state = state
         model_id = ((state or {}).get("model") or {}).get("model_id")
         if (control := logic.model_control_of(state)) is not None and model_id:
@@ -134,6 +160,8 @@ class Controller:
     # -- the deck ------------------------------------------------------------------------------------
 
     def keys(self) -> list[Key]:
+        since = self._recording_since
+        self.context.recording_s = None if since is None else time.monotonic() - since
         return logic.all_keys(self.mode, self.state, self.statuses, self.context)
 
     def show(self, message: str) -> None:
@@ -145,11 +173,13 @@ class Controller:
             return
         keys = self.keys()
         for index, key in enumerate(keys):
-            if force or self._drawn.get(index) != key:
-                self.deck.set_key(index, key_image(key))
-                self._drawn[index] = key
+            progress = self._hold_progress(index)
+            look = (key, progress, self._working == index)
+            if force or self._drawn.get(index) != look:
+                self.deck.set_key(index, key_image(key, progress=progress, working=self._working == index))
+                self._drawn[index] = look
         message = self._message[0] if self._message and self._message[1] > time.monotonic() else None
-        colour = keys[STATUS_KEY].colour
+        colour = logic.driver(self.state)[1]
         screen = (logic.screen_lines(self.mode, self.state, self.context), colour, message)
         if force or screen != self._screen:
             self.deck.set_screen(screen_image(screen[0], colour, message))
@@ -157,14 +187,31 @@ class Controller:
                 self.deck.set_touch_colour(touch, colour)
             self._screen = screen
 
+    def _hold_progress(self, index: int) -> float | None:
+        if self._holding is None or self._holding[0] != index:
+            return None
+        _, key, began = self._holding
+        return min((time.monotonic() - began) / key.hold_s, 1.0)
+
     def attach_deck(self, deck: Deck | None) -> None:
-        self.deck = deck
+        self.deck = deck  # first: an unplugged deck must not be drawn on again
+        self._stop_holding()  # an unplugged deck never sends the release
         self._drawn.clear()
         self._screen = None
         self.draw(force=True)
 
     async def press(self, index: int) -> None:  # noqa: PLR0911 - one early return per kind of key
-        """What a key press does: switch the mode, or send the key's commands in order."""
+        """What a key press does: switch the mode, start holding a key that needs it, or send its commands.
+
+        Any other key pressed while one is held cancels the held one. HOLD works while another key's
+        commands are on their way, even before the state says something drives.
+        """
+        if self._holding is not None and self._holding[0] != index:
+            self._stop_holding()
+            self.show("Cancelled")
+        if index == HOLD_KEY and self._lock.locked() and self.requester is not None:
+            await self._hold_now()
+            return
         if index in (TOUCH_PREVIOUS, TOUCH_NEXT):
             step = -1 if index == TOUCH_PREVIOUS else 1
             self.mode = MODES[(MODES.index(self.mode) + step) % len(MODES)]
@@ -174,12 +221,14 @@ class Controller:
             self.mode = MODE_KEYS[index]
             self.draw()
             return
-        if index == STATUS_KEY or index > STATUS_KEY:
+        keys = self.keys()
+        if index >= len(keys):
             self.show(" · ".join(logic.screen_lines(self.mode, self.state, self.context)))
             return
-        key = self.keys()[index]
+        key = keys[index]
         if key.steps is None:
-            self.show(f"{key.label.replace(chr(10), ' ')}: {key.reason}" if key.reason else "Nothing to do")
+            if key.label:
+                self.show(f"{key.label.replace(chr(10), ' ')}: {key.reason}" if key.reason else "Nothing to do")
             return
         if self.requester is None:
             self.show("No Studio session")
@@ -187,20 +236,113 @@ class Controller:
         if self._lock.locked():
             self.show("Still busy with the last key")
             return
+        if key.hold_s > 0:
+            self._start_holding(index, key)
+            return
+        await self._send(index, key)
+
+    async def release(self, index: int) -> None:
+        """Letting go of a key held to confirm, before its time, does nothing but say how to use it."""
+        if self._holding is None or self._holding[0] != index:
+            return
+        label = self._holding[1].label.replace("\n", " ")
+        self._stop_holding()
+        self.show(f"Hold {label} to confirm")
+
+    def _start_holding(self, index: int, key: Key) -> None:
+        self._stop_holding()
+        self._holding = (index, key, time.monotonic())
+        self._hold_task = asyncio.create_task(self._hold(index, key, self._generation))
+        self.draw()
+
+    def _stop_holding(self) -> None:
+        if self._hold_task is not None and self._hold_task is not asyncio.current_task():
+            self._hold_task.cancel()
+        self._hold_task = None
+        self._holding = None
+        self.draw()
+
+    def _still_means(self, index: int, key: Key, generation: int) -> bool:
+        """Whether ``key`` at ``index`` would still send the same, in the same episode and session."""
+        return generation == self._generation and self.keys()[index].steps == key.steps
+
+    async def _hold(self, index: int, key: Key, generation: int) -> None:
+        """Fill the key while it is held; at the end send its commands, if it still means the same."""
+        began = time.monotonic()
+        while time.monotonic() - began < key.hold_s:
+            await asyncio.sleep(_HOLD_FRAME_S)
+            if not self._still_means(index, key, generation):  # the episode or session changed under the finger
+                self._stop_holding()
+                self.show("Changed while held; nothing done")
+                return
+            self.draw()
+        self._holding = None
+        self._hold_task = None
+        if self._lock.locked():  # never queued behind another key: it may change what this one would do
+            self.draw()
+            self.show("Busy; nothing done")
+            return
+        await self._send(index, key, generation)
+
+    async def _hold_now(self) -> None:
+        """HOLD while another key's commands are on their way: stop sending them, and hold.
+
+        When a driving command is still on its way, the HOLD sent after it (``_send``) says how it went.
+        """
+        self._cancel = True
+        assert self.requester is not None  # noqa: S101 - checked by press
+        ack = await self.requester(logic.HOLD)
+        if not ack.ok:
+            self.show(ack.message or "HOLD was refused")
+        elif not self._lock.locked():
+            self.show("Holding; the rest was not sent")
+
+    async def _send(self, index: int, key: Key, generation: int | None = None) -> None:
+        """Send the key's commands in order until one is refused (or HOLD cancels the rest)."""
+        assert self.requester is not None and key.steps is not None  # noqa: S101 - checked by press
+        requester = self.requester  # the session the key was pressed for, to the end
         async with self._lock:
+            if generation is not None and not self._still_means(index, key, generation):
+                self.show("Changed while held; nothing done")
+                return
             self.context.busy = True
+            self._working = index
+            self._cancel = False
             self.draw()
             try:
-                for step in key.steps:
-                    ack = await self.requester(step)
+                for number, step in enumerate(key.steps):
+                    if self._cancel:
+                        return
+                    if self.requester is not requester:
+                        self.show("The session changed; the rest was not sent")
+                        return
+                    ack = await requester(step)
+                    if self._cancel and _drives(step):
+                        # HOLD went out while this was on its way and may have landed first: hold again.
+                        again = await requester(logic.HOLD)
+                        self.show("Holding; the rest was not sent" if again.ok else (again.message or "HOLD refused"))
+                        return
                     if not ack.ok:
-                        self.show(ack.message or f"{step['command']} was refused")
+                        message = ack.message or f"{step['command']} was refused"
+                        if number > 0 and key.steps[0].get("command") == "set_control":
+                            message = f"{logic.driver(self.state)[0]}, not recording: {message}"
+                        self.show(message)
                         return
                 if key.counts_correction:
                     self.context.corrections += 1
+                if key.done:
+                    self.show(key.done)
             finally:
                 self.context.busy = False
+                self._working = None
                 self.draw()
+
+
+def _drives(step: dict[str, Any]) -> bool:
+    """Whether ``step`` can set something driving the follower (not a HOLD)."""
+    if step.get("command") == "set_control":
+        return step.get("control") is not None
+    return step.get("command") in logic.DRIVING_COMMANDS
 
 
 # -- the session, on its bus ---------------------------------------------------------------------------
@@ -289,7 +431,7 @@ def pick_session(sessions: list[dict[str, Any]], wanted: str | None) -> str | No
         return wanted if any(session["session_id"] == wanted for session in sessions) else None
     ordered = sorted(sessions, key=lambda session: session.get("started_at") or "", reverse=True)
     with_environment = [session for session in ordered if session.get("environment_name")]
-    chosen = (with_environment or ordered or [None])[0]
+    chosen = next(iter(with_environment or ordered), None)
     return chosen["session_id"] if chosen else None
 
 
@@ -355,17 +497,18 @@ class HardwareDeck:
         self.device = device
 
     def set_key(self, index: int, image: Image.Image) -> None:
-        from StreamDeck.ImageHelpers import PILHelper
+        from StreamDeck.ImageHelpers import PILHelper  # pyrefly: ignore[missing-import]
 
         with self.device:
             if index < self.device.key_count():
                 self.device.set_key_image(index, PILHelper.to_native_key_format(self.device, image))
 
     def set_screen(self, image: Image.Image) -> None:
-        from StreamDeck.ImageHelpers import PILHelper
+        from StreamDeck.ImageHelpers import PILHelper  # pyrefly: ignore[missing-import]
 
         with self.device:
-            if hasattr(self.device, "set_screen_image") and getattr(self.device, "SCREEN_PIXEL_WIDTH", 0):
+            width = getattr(self.device, "SCREEN_PIXEL_WIDTH", None)
+            if hasattr(self.device, "set_screen_image") and width:
                 self.device.set_screen_image(PILHelper.to_native_screen_format(self.device, image))
 
     def set_touch_colour(self, index: int, colour: str) -> None:
@@ -377,7 +520,7 @@ class HardwareDeck:
 
 async def keep_deck(controller: Controller, brightness: int) -> None:
     """Open the first Stream Deck with keys, draw on it, and open it again after it is unplugged."""
-    from StreamDeck.DeviceManager import DeviceManager
+    from StreamDeck.DeviceManager import DeviceManager  # pyrefly: ignore[missing-import]
 
     loop = asyncio.get_running_loop()
     warned = False
@@ -409,8 +552,7 @@ async def keep_deck(controller: Controller, brightness: int) -> None:
         warned = False
 
         def on_key(_device: Any, key: int, pressed: bool) -> None:  # the deck's reader thread
-            if pressed:
-                asyncio.run_coroutine_threadsafe(_press(controller, key), loop)
+            asyncio.run_coroutine_threadsafe(_press(controller, key, pressed=pressed), loop)
 
         device.set_key_callback(on_key)
         controller.attach_deck(HardwareDeck(device))
@@ -425,9 +567,9 @@ async def keep_deck(controller: Controller, brightness: int) -> None:
             logger.info("Stream Deck disconnected; waiting for it")
 
 
-async def _press(controller: Controller, key: int) -> None:
+async def _press(controller: Controller, key: int, *, pressed: bool) -> None:
     try:
-        await controller.press(key)
+        await (controller.press(key) if pressed else controller.release(key))
     except Exception:
         logger.exception("Key {} failed", key)
         controller.show("That key failed; see the log")
