@@ -11,9 +11,16 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, File, UploadFile, status
 from fastapi.responses import FileResponse
 
-from api.dependencies import DatasetServiceDep, EvaluationRunnerDep, ModelServiceDep, get_evaluation_service
-from exceptions import EvaluationError
+from api.dependencies import (
+    DatasetServiceDep,
+    EvaluationRunnerDep,
+    ModelServiceDep,
+    RobotSimulationServiceDep,
+    get_evaluation_service,
+)
+from exceptions import EvaluationError, SimulationNotServingError, SimulationNotSupportedError
 from schemas.evaluation import (
+    CapturedPhoto,
     CapturePhoto,
     Evaluation,
     EvaluationCreate,
@@ -21,12 +28,18 @@ from schemas.evaluation import (
     EvaluationSummary,
     EvaluationTrial,
     EvaluationUpdate,
+    SceneReset,
+    SceneResetDone,
     SceneSet,
     SceneSetWrite,
+    SceneStart,
     TrialOutcome,
     TrialStart,
 )
+from services.evaluation_runner import EvaluationRunner
 from services.evaluation_service import MAX_PHOTO_BYTES, EvaluationService
+from services.robot_simulation_service import RobotSimulationService
+from services.scene_reset import simulation_status
 from utils.jpeg import encode_jpeg_rgb
 
 EvaluationServiceDep = Annotated[EvaluationService, Depends(get_evaluation_service)]
@@ -81,6 +94,32 @@ async def upload_scene_photo(
     return await service.set_scene_photo(project_id, scene_set_id, scene_id, image)
 
 
+async def _follower_simulation(
+    project_id: UUID, session_id: str, runner: EvaluationRunner, simulations: RobotSimulationService
+) -> str | None:
+    """Where the simulation of a live session's follower serves its HTTP API; ``None`` for a real follower."""
+    robot_id = runner.follower_of(project_id, session_id)
+    try:
+        http_url, _ = await simulations.proxy_addresses(project_id, robot_id)
+    except SimulationNotSupportedError:
+        return None
+    return http_url
+
+
+async def _capture(
+    project_id: UUID, capture: CapturePhoto, runner: EvaluationRunner, simulations: RobotSimulationService
+) -> tuple[bytes, SceneStart]:
+    """The camera's latest frame as a JPEG, and how the scene starts now (the follower, a simulation's objects)."""
+    frame = runner.capture_frame(project_id, capture.session_id, capture.camera_key)
+    image = await asyncio.to_thread(encode_jpeg_rgb, frame, 90)
+    try:
+        sim_url = await _follower_simulation(project_id, capture.session_id, runner, simulations)
+    except (SimulationNotServingError, EvaluationError):
+        sim_url = None
+    status = await simulation_status(sim_url) if sim_url is not None else None
+    return image, runner.capture_start(project_id, capture.session_id, status)
+
+
 @scene_sets.post("/{scene_set_id}/scenes/{scene_id}/photo/capture")
 async def capture_scene_photo(
     project_id: UUID,
@@ -89,11 +128,11 @@ async def capture_scene_photo(
     capture: CapturePhoto,
     service: EvaluationServiceDep,
     runner: EvaluationRunnerDep,
+    simulations: RobotSimulationServiceDep,
 ) -> SceneSet:
-    """Set the scene's photo from the latest frame of a camera of a live runtime session."""
-    frame = runner.capture_frame(project_id, capture.session_id, capture.camera_key)
-    image = await asyncio.to_thread(encode_jpeg_rgb, frame, 90)
-    return await service.set_scene_photo(project_id, scene_set_id, scene_id, image)
+    """Set the scene's photo from the latest frame of a camera of a live runtime session, and its start pose."""
+    image, start = await _capture(project_id, capture, runner, simulations)
+    return await service.set_scene_photo(project_id, scene_set_id, scene_id, image, start)
 
 
 @scene_sets.delete("/{scene_set_id}/scenes/{scene_id}/photo")
@@ -102,6 +141,19 @@ async def delete_scene_photo(
 ) -> SceneSet:
     """Remove the scene's photo."""
     return await service.clear_scene_photo(project_id, scene_set_id, scene_id)
+
+
+@photos.post("/capture", status_code=status.HTTP_201_CREATED)
+async def capture_draft_photo(
+    project_id: UUID, capture: CapturePhoto, runner: EvaluationRunnerDep, simulations: RobotSimulationServiceDep
+) -> CapturedPhoto:
+    """Take a photo for a scene that is not saved yet, from a camera of a live runtime session.
+
+    Nothing is saved to a scene set: send ``photo`` and ``start`` with the scene when the set is saved. A photo no
+    scene takes is removed after a day.
+    """
+    image, start = await _capture(project_id, capture, runner, simulations)
+    return CapturedPhoto(photo=EvaluationService.store_draft_photo(project_id, image), start=start)
 
 
 @photos.get("/{photo}", response_class=FileResponse)
@@ -130,9 +182,14 @@ async def create_evaluation(
 
 
 @evaluations.get("/{evaluation_id}")
-async def get_evaluation(project_id: UUID, evaluation_id: UUID, service: EvaluationServiceDep) -> Evaluation:
-    """An evaluation with its trials, in schedule order."""
-    return await service.get_evaluation(project_id, evaluation_id)
+async def get_evaluation(
+    project_id: UUID, evaluation_id: UUID, service: EvaluationServiceDep, runner: EvaluationRunnerDep
+) -> Evaluation:
+    """An evaluation with its trials, in schedule order.
+
+    A trial whose runtime session closed while it ran reads ``stopped`` by ``session_closed``, without an episode.
+    """
+    return await runner.refresh(project_id, await service.get_evaluation(project_id, evaluation_id))
 
 
 @evaluations.patch("/{evaluation_id}")
@@ -192,3 +249,24 @@ async def reset_trial(
 ) -> EvaluationTrial:
     """Back to pending, to run again. A running trial's episode is discarded; a saved one stays in the dataset."""
     return await runner.reset_trial(project_id, evaluation_id, index)
+
+
+@evaluations.post("/{evaluation_id}/trials/{index}/reset-scene")
+async def reset_scene(
+    project_id: UUID,
+    evaluation_id: UUID,
+    index: int,
+    request: SceneReset,
+    runner: EvaluationRunnerDep,
+    simulations: RobotSimulationServiceDep,
+) -> SceneResetDone:
+    """Reset a simulated follower's scene for the pending trial: the arm to the scene's start pose, then the objects.
+
+    Only for a simulated follower, while nothing drives it: a real arm is reset by hand or with its leader arm.
+    """
+    sim_url = await _follower_simulation(project_id, request.session_id, runner, simulations)
+    if sim_url is None:
+        raise EvaluationError(
+            "The follower is a real arm: reset the scene by hand or with the leader arm.", error_code="not_simulated"
+        )
+    return await runner.reset_scene(project_id, evaluation_id, index, request, sim_url=sim_url)

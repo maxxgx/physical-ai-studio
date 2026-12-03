@@ -7,23 +7,35 @@ it records.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from exceptions import EvaluationError, ResourceNotFoundError
 from runtime_session.bus import command_key
 from runtime_session.session import Resolvers, RuntimeSession
 from schemas.dataset import Dataset
-from schemas.evaluation import EvaluationCreate, EvaluationModel, Scene, SceneSetWrite, TrialOutcome
+from schemas.evaluation import (
+    EvaluationCreate,
+    EvaluationModel,
+    Scene,
+    SceneReset,
+    SceneSetWrite,
+    SceneStart,
+    SimObjectPose,
+    TrialOutcome,
+)
 from schemas.runtime_session import DiscardEpisodeCommand, ModelControlConfig, StartEpisodeCommand, TeleopControlConfig
 from services.dataset_service import DatasetService
 from services.evaluation_runner import EvaluationRunner
 from services.evaluation_service import EvaluationService
 from services.model_service import ModelService
+from services.scene_reset import capture_start, follower_joints, move_time
 from tests.runtime_session.fixtures import make_environment
 from tests.workers.fake_dataset import FakeDatasetWorker, recording_log
 from tests.workers.fake_model import FakeModelWorker
@@ -276,3 +288,124 @@ async def test_capture_takes_the_latest_frame_of_a_session_camera(
     with pytest.raises(EvaluationError) as refused:
         runner.capture_frame(seeded.project_id, session.id, "nope")
     assert refused.value.error_code == "camera_not_found"
+
+
+async def test_a_trial_whose_session_closes_is_stopped_as_interrupted_at_once(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=600)
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+
+    await session.stop()  # the page lost its connection
+    await _until(lambda: runner.running_trial(evaluation.id) is None)
+    read = await runner.refresh(seeded.project_id, await _read(db_factory, seeded, evaluation))
+    trial = read.trials[0]
+    assert (trial.status, trial.ended_by, trial.episode_index) == ("stopped", "session_closed", None)
+    assert "not saved" in trial.error
+    # Prepare retry: the trial runs again, unscored.
+    assert (await runner.reset_trial(seeded.project_id, evaluation.id, 0)).status == "pending"
+
+
+async def test_the_first_trial_keeps_the_scene_start_pose_and_reset_scene_moves_the_arm_back(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment(leader=False))  # the follower holds between trials
+    evaluation = await _evaluation(db_factory, seeded)
+    await _until(lambda: follower_joints(session.store) is not None)
+    start = follower_joints(session.store)
+
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    kept = (await _read(db_factory, seeded, evaluation)).scenes[0].start
+    assert kept is not None and kept.joints == start
+    # The model drives the arm away from where the trial started.
+    first = next(iter(start))
+    await _until(lambda: follower_joints(session.store)[first] > start[first] + 3)
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialOutcome(outcome="timeout"))
+    assert session.state().control is None
+
+    calls: list[tuple[str, str, object]] = []
+
+    def simulation(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        calls.append((request.method, request.url.raw_path.decode(), body))
+        reply: dict[str, object] = {"seed": None} if request.url.path == "/health" else {"status": "queued"}
+        return httpx.Response(200, json=reply)
+
+    done = await runner.reset_scene(
+        seeded.project_id,
+        evaluation.id,
+        1,
+        SceneReset(session_id=session.id),
+        sim_url="http://sim",
+        transport=httpx.MockTransport(simulation),
+    )
+    assert (done.arm, done.objects) == ("moved", "reset")
+    assert done.moved_s >= 1.5
+    assert follower_joints(session.store) == pytest.approx(start, abs=0.05)
+    assert calls == [("POST", "/reset", None)]
+
+
+async def test_reset_scene_puts_the_objects_back_by_seed_and_pose_and_refuses_while_something_drives(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())  # with a leader arm
+    evaluation = await _evaluation(db_factory, seeded)
+    pose = SimObjectPose(joint="cpu/free", position=[0.1, 0.2, 0.03], wxyz=[1, 0, 0, 0])
+    scenes = [
+        s.model_copy(update={"start": SceneStart(sim_seed=900004, sim_objects=[pose])}) for s in evaluation.scenes
+    ]
+    async with db_factory() as db:
+        await EvaluationService(db).set_evaluation_scenes(seeded.project_id, evaluation.id, scenes)
+
+    calls: list[tuple[str, str, object]] = []
+
+    def simulation(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        calls.append((request.method, request.url.raw_path.decode(), body))
+        reply: dict[str, object] = {"seed": 7} if request.url.path == "/health" else {"status": "queued"}
+        return httpx.Response(200, json=reply)
+
+    reset = SceneReset(session_id=session.id, arm=False)
+    transport = httpx.MockTransport(simulation)
+
+    await session.set_control(TeleopControlConfig())
+    with pytest.raises(EvaluationError) as refused:
+        await runner.reset_scene(seeded.project_id, evaluation.id, 0, reset, sim_url="http://sim", transport=transport)
+    assert refused.value.error_code == "control_active"
+    await session.set_control(None)
+
+    with pytest.raises(EvaluationError) as refused:
+        await runner.reset_scene(
+            seeded.project_id, evaluation.id, 0, SceneReset(session_id=session.id), sim_url="http://sim"
+        )
+    assert refused.value.error_code == "no_start_pose"
+
+    done = await runner.reset_scene(
+        seeded.project_id, evaluation.id, 0, reset, sim_url="http://sim", transport=transport
+    )
+    assert (done.arm, done.objects) == ("skipped", "seed_and_poses")
+    assert calls == [
+        ("GET", "/health", None),
+        ("POST", "/seed", {"seed": 900004}),
+        ("POST", "/reset", None),
+        ("POST", "/seed", {"seed": 7}),
+        ("POST", "/objects/cpu%2Ffree/pose", {"position": [0.1, 0.2, 0.03], "wxyz": [1.0, 0.0, 0.0, 0.0]}),
+    ]
+
+
+def test_capture_start_reads_the_seed_and_objects_of_a_simulation() -> None:
+    status = {
+        "seed": 900001,
+        "objects": [
+            {"joint": "battery", "position": [0.1, 0.0, 0.02], "wxyz": [1, 0, 0, 0]},
+            {"joint": "broken", "position": [0.1]},
+        ],
+    }
+    start = capture_start(None, status)
+    assert start.joints is None
+    assert start.sim_seed == 900001
+    assert [pose.joint for pose in start.sim_objects] == ["battery"]
+    assert capture_start(None, {"seed": None}).sim_seed is None
+    assert move_time({"a": 0.0}, {"a": 90.0}) == 3.0
+    assert move_time({"a": 0.0}, {"a": 0.1}) == 1.5

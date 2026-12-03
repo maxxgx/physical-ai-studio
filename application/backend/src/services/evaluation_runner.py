@@ -35,7 +35,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
@@ -43,6 +43,7 @@ from db.engine import get_async_db_session_ctx
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType, RuntimeSessionCommandError
 from runtime_session.bus import BusRequestError, NoResponderError, command_key
 from runtime_session.dataset import dataset_episodes
+from schemas.evaluation import SceneResetDone, SceneStart
 from schemas.runtime_session import (
     DiscardEpisodeCommand,
     LoadDatasetCommand,
@@ -54,6 +55,7 @@ from schemas.runtime_session import (
 )
 from services.dataset_service import DatasetService
 from services.evaluation_service import EvaluationService
+from services.scene_reset import capture_start, follower_joints, move_follower, reset_simulation_objects
 from workers.dataset_worker import RecordingStatus
 
 if TYPE_CHECKING:
@@ -61,12 +63,21 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
     from uuid import UUID
 
+    import httpx
     from pydantic import BaseModel
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from runtime_session.registry import RuntimeSessionRegistry
     from runtime_session.session import RuntimeSession
-    from schemas.evaluation import Evaluation, EvaluationModel, EvaluationTrial, TrialEndedBy, TrialOutcome
+    from schemas.evaluation import (
+        Evaluation,
+        EvaluationModel,
+        EvaluationTrial,
+        ObjectsReset,
+        SceneReset,
+        TrialEndedBy,
+        TrialOutcome,
+    )
     from schemas.runtime_session import SessionModel
 
 _COMMAND_S = 600.0
@@ -87,6 +98,7 @@ class _Running:
     dataset_id: UUID
     episode_id: str
     timer: asyncio.Task[None] | None = None
+    watcher: asyncio.Task[None] | None = None
 
 
 class EvaluationRunner:
@@ -110,9 +122,35 @@ class EvaluationRunner:
     async def close(self) -> None:
         """Stop the time limits; the sessions closing discard the open episodes."""
         for running in self._running.values():
-            if running.timer is not None:
-                running.timer.cancel()
+            for task in (running.timer, running.watcher):
+                if task is not None:
+                    task.cancel()
         self._running.clear()
+
+    async def refresh(self, project_id: UUID, evaluation: Evaluation) -> Evaluation:
+        """The evaluation, with a trial marked running that no live session runs stopped as lost.
+
+        Polling the evaluation is how a client learns a trial ended: a trial whose session closed (its page lost
+        its connection) or that a restart left behind reads stopped by ``session_closed`` at once.
+        """
+        if not self._stale(evaluation):
+            return evaluation
+        async with self._locks[evaluation.id]:
+            async with self._db() as db:
+                evaluation = await EvaluationService(db).get_evaluation(project_id, evaluation.id)
+            return await self._recover(project_id, evaluation)
+
+    def _stale(self, evaluation: Evaluation) -> bool:
+        running = self._running.get(evaluation.id)
+        for trial in evaluation.trials:
+            if trial.status != "running":
+                continue
+            if running is None or running.index != trial.index:
+                return True
+            session = self._registry.get(running.session_id)
+            if session is None or session.closed.is_set():
+                return True
+        return False
 
     async def _read(self, project_id: UUID, evaluation_id: UUID, index: int) -> tuple[Evaluation, EvaluationTrial]:
         async with self._db() as db:
@@ -123,8 +161,19 @@ class EvaluationRunner:
         return evaluation, evaluation.trials[index]
 
     async def _recover(self, project_id: UUID, evaluation: Evaluation) -> Evaluation:
-        """Stop, as lost, a trial marked running that no session runs: Studio restarted meanwhile."""
+        """Stop, as lost, a trial marked running that no session runs: Studio restarted, or its session closed.
+
+        Hold the evaluation's lock.
+        """
         running = self._running.get(evaluation.id)
+        if running is not None:
+            session = self._registry.get(running.session_id)
+            trial = evaluation.trials[running.index] if running.index < len(evaluation.trials) else None
+            if (session is None or session.closed.is_set()) and trial is not None and trial.status == "running":
+                await self._stop(evaluation, trial, "session_closed")
+                async with self._db() as db:
+                    evaluation = await EvaluationService(db).get_evaluation(project_id, evaluation.id)
+                running = None
         stale = [
             trial
             for trial in evaluation.trials
@@ -206,6 +255,7 @@ class EvaluationRunner:
                     variant=model.variant,
                 ),
             )
+        await self._keep_start_pose(project_id, evaluation, trial, session)
         episode_id = f"eval-{evaluation_id.hex[:8]}-{index}"
         try:
             await _command(
@@ -229,6 +279,7 @@ class EvaluationRunner:
         self._running[evaluation_id] = running
         if evaluation.time_limit_s is not None:
             running.timer = asyncio.create_task(self._time_limit(running, evaluation.time_limit_s))
+        running.watcher = asyncio.create_task(self._watch_session(running, session))
         logger.info(
             "Evaluation {} trial {} started in session {}: {} on scene {} ({!r})",
             evaluation_id,
@@ -279,8 +330,9 @@ class EvaluationRunner:
         running = self._running.get(evaluation.id)
         if trial.status != "running" or running is None or running.index != trial.index:
             raise EvaluationError(f"Trial {trial.index} is not running.", error_code="trial_not_running")
-        if running.timer is not None and running.timer is not asyncio.current_task():
-            running.timer.cancel()
+        for task in (running.timer, running.watcher):
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
         try:
             episode_index, error, ended_by = await self._end(running, evaluation, trial, ended_by)
             async with self._db() as db:
@@ -368,6 +420,123 @@ class EvaluationRunner:
                 "Evaluation {} trial {}: stopping at the time limit failed", running.evaluation_id, running.index
             )
 
+    async def _watch_session(self, running: _Running, session: RuntimeSession) -> None:
+        """Stop the trial as soon as its session closes (its page lost the connection), not at its time limit."""
+        await session.closed.wait()
+        try:
+            async with self._locks[running.evaluation_id]:
+                if self._running.get(running.evaluation_id) is not running:
+                    return
+                evaluation, trial = await self._read(running.project_id, running.evaluation_id, running.index)
+        except Exception:
+            logger.exception(
+                "Evaluation {} trial {}: stopping after its session closed failed",
+                running.evaluation_id,
+                running.index,
+            )
+        else:
+            logger.warning(
+                "Evaluation {} trial {}: its session {} closed; stopped as {}",
+                evaluation.id,
+                trial.index,
+                running.session_id,
+                trial.ended_by,
+            )
+
+    async def _keep_start_pose(
+        self, project_id: UUID, evaluation: Evaluation, trial: EvaluationTrial, session: RuntimeSession
+    ) -> None:
+        """Keep the follower's pose as the scene's start pose, if the scene has none: later trials reset to it."""
+        scene = next((s for s in evaluation.scenes if s.id == trial.scene_id), None)
+        if scene is None or (scene.start is not None and scene.start.joints):
+            return
+        joints = follower_joints(session.store)
+        if not joints:
+            return
+        start = (scene.start or SceneStart()).model_copy(update={"joints": joints})
+        scenes = [s.model_copy(update={"start": start}) if s.id == scene.id else s for s in evaluation.scenes]
+        async with self._db() as db:
+            await EvaluationService(db).set_evaluation_scenes(project_id, evaluation.id, scenes)
+        logger.info("Evaluation {} scene {}: start pose kept from trial {}", evaluation.id, scene.id, trial.index)
+
+    def follower_of(self, project_id: UUID, session_id: str) -> UUID:
+        """The follower robot of a live session's environment.
+
+        Raises:
+            ResourceNotFoundError: No such live session in the project.
+            EvaluationError: The session has no environment loaded.
+        """
+        environment = self._session(project_id, session_id).state().environment
+        if environment is None:
+            raise EvaluationError("Load an environment in the session first.", error_code="no_environment")
+        return environment.robot_id
+
+    def capture_start(self, project_id: UUID, session_id: str, sim_status: dict[str, Any] | None) -> SceneStart:
+        """How a scene starts now in a live session: its follower's pose and the simulation's seed and objects."""
+        return capture_start(self._session(project_id, session_id).store, sim_status)
+
+    async def reset_scene(
+        self,
+        project_id: UUID,
+        evaluation_id: UUID,
+        index: int,
+        request: SceneReset,
+        *,
+        sim_url: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> SceneResetDone:
+        """Reset a simulated scene for a pending trial: the follower to the scene's start pose, then its objects.
+
+        The follower moves only while it holds (no control drives it) and nothing records.
+
+        Raises:
+            ResourceNotFoundError: No such evaluation, trial or live session in the project.
+            EvaluationError: A trial runs, the trial has run, the session is driving or recording, or the scene has
+                no start pose for the arm.
+        """
+        async with self._locks[evaluation_id]:
+            evaluation, trial = await self._read(project_id, evaluation_id, index)
+            if (running := self._running.get(evaluation_id)) is not None:
+                raise EvaluationError(f"Trial {running.index} is running; stop it first.", error_code="trial_running")
+            if trial.status != "pending":
+                raise EvaluationError(
+                    f"Trial {index} has run already; reset it to run it again.", error_code="trial_not_pending"
+                )
+            session = self._session(project_id, request.session_id)
+            self._check_session(session, evaluation)
+            if session.state().control is not None:
+                raise EvaluationError(
+                    "Something drives the arm (teleoperation or a model); hold it first.", error_code="control_active"
+                )
+            scene = next((s for s in evaluation.scenes if s.id == trial.scene_id), None)
+            start = scene.start if scene is not None else None
+            arm: Literal["moved", "skipped"] = "skipped"
+            moved_s = 0.0
+            if request.arm:
+                if start is None or not start.joints:
+                    raise EvaluationError(
+                        "This scene has no start pose yet: it is kept when its photo is taken in a session, "
+                        "or when its first trial starts.",
+                        error_code="no_start_pose",
+                    )
+                store = session.store
+                if store is None:
+                    raise EvaluationError("The session has no follower.", error_code="no_environment")
+                moved_s = await move_follower(store, start.joints)
+                arm = "moved"
+            objects: ObjectsReset = "skipped"
+            if request.objects:
+                objects = await reset_simulation_objects(sim_url, start, transport=transport)
+            logger.info(
+                "Evaluation {} trial {}: scene {} reset (arm {}, objects {})",
+                evaluation_id,
+                index,
+                trial.scene_id,
+                arm,
+                objects,
+            )
+            return SceneResetDone(arm=arm, objects=objects, moved_s=round(moved_s, 2))
+
     async def score_trial(
         self, project_id: UUID, evaluation_id: UUID, index: int, outcome: TrialOutcome
     ) -> EvaluationTrial:
@@ -397,8 +566,9 @@ class EvaluationRunner:
             running = self._running.get(evaluation_id)
             if trial.status == "running" and running is not None and running.index == index:
                 del self._running[evaluation_id]
-                if running.timer is not None:
-                    running.timer.cancel()
+                for task in (running.timer, running.watcher):
+                    if task is not None:
+                        task.cancel()
                 session = self._registry.get(running.session_id)
                 if session is not None and not session.closed.is_set():
                     try:

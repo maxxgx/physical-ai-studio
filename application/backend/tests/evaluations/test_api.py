@@ -10,12 +10,12 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from api.dependencies import get_evaluation_runner
+from api.dependencies import get_evaluation_runner, get_robot_simulation_service
 from db.engine import get_async_db_session
 from main import app
 from runtime_session.registry import RuntimeSessionRegistry
 from services.evaluation_runner import EvaluationRunner
-from services.evaluation_service import scene_photo_dir
+from services.evaluation_service import EvaluationService, scene_photo_dir
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -39,6 +39,7 @@ def client(db, db_factory) -> Iterator[TestClient]:
     runner = EvaluationRunner(RuntimeSessionRegistry(), db=db_factory)
     app.dependency_overrides[get_async_db_session] = session
     app.dependency_overrides[get_evaluation_runner] = lambda: runner
+    app.dependency_overrides[get_robot_simulation_service] = lambda: None  # no session: never asked
     yield TestClient(app)
     app.dependency_overrides.clear()
 
@@ -87,8 +88,11 @@ def test_scene_set_crud_keeps_photos_by_scene_id(client: TestClient, seeded: See
     assert served.status_code == 200
     assert served.content == _png()
 
-    # A client cannot point a scene at another file; an edit keeps the stored photo, by scene id.
-    edited = [{**SCENES[1], "prompt": "Put the CPU in the black box"}, {**SCENES[0], "photo": "0" * 32 + ".jpg"}]
+    # A client cannot point a scene at a file the project does not store; an edit keeps the stored photo, by id.
+    missing = [{**SCENES[0], "photo": "0" * 32 + ".jpg"}]
+    refused = client.put(f"{base}/{created['id']}", json={"name": "Spots v2", "scenes": missing})
+    assert (refused.status_code, refused.json()["error_code"]) == (400, "photo_not_found")
+    edited = [{**SCENES[1], "prompt": "Put the CPU in the black box"}, SCENES[0]]
     updated = client.put(f"{base}/{created['id']}", json={"name": "Spots v2", "scenes": edited}).json()
     assert updated["name"] == "Spots v2"
     assert [(scene["id"], scene["photo"]) for scene in updated["scenes"]] == [("S2", None), ("S1", photo)]
@@ -206,3 +210,32 @@ def test_results_of_a_fresh_evaluation_are_empty_cells(client: TestClient, seede
 
 def test_photos_live_under_the_project(seeded: Seeded) -> None:
     assert scene_photo_dir(seeded.project_id).name == str(seeded.project_id)
+
+
+def test_a_draft_photo_and_start_are_saved_with_the_scene_set_and_kept_until_then(
+    client: TestClient, seeded: Seeded
+) -> None:
+    base = f"/api/projects/{seeded.project_id}/scene-sets"
+    # Taking a photo needs a live session; nothing is saved without one.
+    capture = {"session_id": "gone", "camera_key": "overview"}
+    assert client.post(f"/api/projects/{seeded.project_id}/scene-photos/capture", json=capture).status_code == 404
+    assert client.get(base).json() == []
+
+    draft = EvaluationService.store_draft_photo(seeded.project_id, _png())
+    # Another scene set's edit does not remove the draft photo the editor still shows.
+    _scene_set(client, seeded)
+    assert client.get(f"/api/projects/{seeded.project_id}/scene-photos/{draft}").status_code == 200
+
+    start = {"joints": {"shoulder_pan.pos": 12.5}, "sim_seed": 900004, "sim_objects": None}
+    scene = {**SCENES[0], "photo": draft, "start": start}
+    created = client.post(base, json={"name": "Drafted", "scenes": [scene]})
+    assert created.status_code == 201, created.text
+    saved = created.json()["scenes"][0]
+    assert (saved["photo"], saved["start"]["joints"], saved["start"]["sim_seed"]) == (
+        draft,
+        {"shoulder_pan.pos": 12.5},
+        900004,
+    )
+    # An edit that leaves them out keeps them.
+    kept = client.put(f"{base}/{created.json()['id']}", json={"name": "Drafted", "scenes": [SCENES[0]]}).json()
+    assert (kept["scenes"][0]["photo"], kept["scenes"][0]["start"]["sim_seed"]) == (draft, 900004)

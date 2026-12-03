@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import os
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -28,6 +29,7 @@ from schemas.evaluation import (
     Scene,
     SceneSet,
     SceneSetWrite,
+    SceneStart,
     TrialEndedBy,
     TrialOutcome,
 )
@@ -45,6 +47,8 @@ if TYPE_CHECKING:
 
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 _PHOTO_FORMATS = {"JPEG": "jpg", "PNG": "png"}
+DRAFT_PHOTO_KEEP_S = 24 * 3600
+"""How long a photo no scene shows is kept: the editor takes photos before its scene set is saved."""
 
 
 def now() -> datetime:
@@ -79,7 +83,12 @@ class EvaluationService:
         return scene_set
 
     async def create_scene_set(self, project_id: UUID, write: SceneSetWrite) -> SceneSet:
-        scenes = [scene.model_copy(update={"photo": None}) for scene in write.scenes]  # photos come from uploads
+        """Store a new scene set; a scene's photo, if sent, must be a photo the project stores (a draft photo).
+
+        Raises:
+            EvaluationError: A scene's photo is not stored in the project (400).
+        """
+        scenes = [_with_stored_photo(project_id, scene, None) for scene in write.scenes]
         stamp = now()
         scene_set = SceneSet(
             id=uuid4(), project_id=project_id, name=write.name, scenes=scenes, created_at=stamp, updated_at=stamp
@@ -88,12 +97,16 @@ class EvaluationService:
         return await self.get_scene_set(project_id, scene_set.id)
 
     async def update_scene_set(self, project_id: UUID, scene_set_id: UUID, write: SceneSetWrite) -> SceneSet:
-        """Replace the name and scenes; each scene keeps the photo stored for its id."""
+        """Replace the name and scenes; a scene sent without a photo or start keeps those stored for its id.
+
+        Raises:
+            EvaluationError: A scene's photo is not stored in the project (400).
+        """
         existing = await self.get_scene_set(project_id, scene_set_id)
-        photos = {scene.id: scene.photo for scene in existing.scenes}
-        scenes = [scene.model_copy(update={"photo": photos.get(scene.id)}) for scene in write.scenes]
+        stored = {scene.id: scene for scene in existing.scenes}
+        scenes = [_with_stored_photo(project_id, scene, stored.get(scene.id)) for scene in write.scenes]
         await self._save_scenes(project_id, existing, scenes, name=write.name)
-        await self._collect_photos(project_id)
+        await self._collect_photos(project_id, released=_photos(existing.scenes))
         return await self.get_scene_set(project_id, scene_set_id)
 
     async def _save_scenes(self, project_id: UUID, scene_set: SceneSet, scenes: list[Scene], name: str) -> None:
@@ -102,14 +115,16 @@ class EvaluationService:
         )
 
     async def delete_scene_set(self, project_id: UUID, scene_set_id: UUID) -> None:
-        await self.get_scene_set(project_id, scene_set_id)
+        existing = await self.get_scene_set(project_id, scene_set_id)
         await self._scene_sets(project_id).delete_by_id(scene_set_id)
-        await self._collect_photos(project_id)
+        await self._collect_photos(project_id, released=_photos(existing.scenes))
 
     # Scene photos
 
-    async def set_scene_photo(self, project_id: UUID, scene_set_id: UUID, scene_id: str, image: bytes) -> SceneSet:
-        """Store ``image`` (JPEG or PNG) as the scene's photo, replacing the one it had.
+    async def set_scene_photo(
+        self, project_id: UUID, scene_set_id: UUID, scene_id: str, image: bytes, start: SceneStart | None = None
+    ) -> SceneSet:
+        """Store ``image`` (JPEG or PNG) as the scene's photo, replacing the one it had, and ``start`` if given.
 
         Raises:
             EvaluationError: Not a JPEG or PNG image, or too big (400).
@@ -117,9 +132,10 @@ class EvaluationService:
         scene_set = await self.get_scene_set(project_id, scene_set_id)
         scene = _scene(scene_set, scene_id)
         photo = _store_photo(project_id, image)
-        scenes = [s.model_copy(update={"photo": photo}) if s.id == scene.id else s for s in scene_set.scenes]
+        update: dict[str, object] = {"photo": photo} if start is None else {"photo": photo, "start": start}
+        scenes = [s.model_copy(update=update) if s.id == scene.id else s for s in scene_set.scenes]
         await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
-        await self._collect_photos(project_id)
+        await self._collect_photos(project_id, released=_photos(scene_set.scenes))
         return await self.get_scene_set(project_id, scene_set_id)
 
     async def clear_scene_photo(self, project_id: UUID, scene_set_id: UUID, scene_id: str) -> SceneSet:
@@ -127,8 +143,17 @@ class EvaluationService:
         scene = _scene(scene_set, scene_id)
         scenes = [s.model_copy(update={"photo": None}) if s.id == scene.id else s for s in scene_set.scenes]
         await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
-        await self._collect_photos(project_id)
+        await self._collect_photos(project_id, released=_photos(scene_set.scenes))
         return await self.get_scene_set(project_id, scene_set_id)
+
+    @staticmethod
+    def store_draft_photo(project_id: UUID, image: bytes) -> str:
+        """Store a photo no scene shows yet (the editor's draft); it is kept for a day unless a scene takes it.
+
+        Raises:
+            EvaluationError: Not a JPEG or PNG image, or too big (400).
+        """
+        return _store_photo(project_id, image)
 
     @staticmethod
     def photo_path(project_id: UUID, photo: str) -> Path:
@@ -144,11 +169,12 @@ class EvaluationService:
             raise ResourceNotFoundError(ResourceType.SCENE_PHOTO, photo)
         return path
 
-    async def _collect_photos(self, project_id: UUID) -> None:
+    async def _collect_photos(self, project_id: UUID, *, released: set[str]) -> None:
         """Remove the project's photos no scene set or evaluation shows any more.
 
         An evaluation keeps the scenes it was created with, so a photo replaced in the scene set stays as long as
-        an evaluation shows it.
+        an evaluation shows it. A photo no scene ever showed (a draft) is kept for ``DRAFT_PHOTO_KEEP_S``; one that
+        a scene showed until this change (``released``) goes at once.
         """
         directory = scene_photo_dir(project_id)
         if not directory.is_dir():
@@ -157,8 +183,13 @@ class EvaluationService:
         used |= {
             scene.photo for evaluation in await self._evaluations(project_id).get_all() for scene in evaluation.scenes
         }
+        drafts_from = time.time() - DRAFT_PHOTO_KEEP_S
         for path in directory.iterdir():
-            if path.name not in used and _is_photo_id(path.name):
+            if (
+                path.name not in used
+                and _is_photo_id(path.name)
+                and (path.name in released or path.stat().st_mtime < drafts_from)
+            ):
                 path.unlink(missing_ok=True)
 
     # Evaluations
@@ -264,7 +295,13 @@ class EvaluationService:
         if any(trial.status == "running" for trial in evaluation.trials):
             raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
         await self._evaluations(project_id).delete_by_id(evaluation_id)
-        await self._collect_photos(project_id)
+        await self._collect_photos(project_id, released=_photos(evaluation.scenes))
+
+    async def set_evaluation_scenes(self, project_id: UUID, evaluation_id: UUID, scenes: list[Scene]) -> None:
+        """Replace the evaluation's copy of its scenes (the runner keeps a scene's start pose in it)."""
+        await self._evaluations(project_id).set_fields(
+            evaluation_id, scenes=[scene.model_dump(mode="json") for scene in scenes]
+        )
 
     async def results(self, project_id: UUID, evaluation_id: UUID) -> EvaluationResults:
         return evaluation_results(await self.get_evaluation(project_id, evaluation_id))
@@ -352,6 +389,27 @@ class EvaluationService:
         )
         await self._evaluations(project_id).save_trial(evaluation_id, pending)
         return pending
+
+
+def _photos(scenes: list[Scene]) -> set[str]:
+    return {scene.photo for scene in scenes if scene.photo is not None}
+
+
+def _with_stored_photo(project_id: UUID, scene: Scene, stored: Scene | None) -> Scene:
+    """``scene`` with the photo and start it was sent with, else the stored scene's.
+
+    Raises:
+        EvaluationError: The photo sent is not one the project stores (400).
+    """
+    photo = scene.photo if scene.photo is not None else (stored.photo if stored is not None else None)
+    start = scene.start if scene.start is not None else (stored.start if stored is not None else None)
+    if scene.photo is not None and not (scene_photo_dir(project_id) / scene.photo).is_file():
+        raise EvaluationError(
+            f"Photo {scene.photo!r} is not stored in this project; take it again.",
+            error_code="photo_not_found",
+            http_status=400,
+        )
+    return scene.model_copy(update={"photo": photo, "start": start})
 
 
 def _scene(scene_set: SceneSet, scene_id: str) -> Scene:
