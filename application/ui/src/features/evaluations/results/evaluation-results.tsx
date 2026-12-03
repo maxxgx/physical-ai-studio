@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { Button, Flex, Heading, Link, Loading, Text, toast } from '@geti-ui/ui';
 import { LinkOut } from '@geti-ui/ui/icons';
@@ -95,15 +95,29 @@ const failureNote = (stats: SchemaSuccessStats) => {
     return parts.length > 0 ? parts.join(' · ') : null;
 };
 
-/** Episodes show in the dataset once the session lets go of it; until then a replay has nothing to open. */
-const useReplayable = (dataset_id: string | null) => {
-    const { data: episodes } = $api.useQuery(
+/**
+ * Episodes show in the dataset once the session lets go of it; until then a replay has nothing to open. The list is
+ * read again whenever the session's hold on the dataset changes (loaded, unloaded, an episode saved), and on
+ * ``refetch`` once the episodes are written out.
+ */
+export const useReplayable = (dataset_id: string | null) => {
+    const session = useOptionalRuntimeSession();
+    const { data: episodes, refetch } = $api.useQuery(
         'get',
         '/api/dataset/{dataset_id}/episodes',
         { params: { path: { dataset_id: dataset_id ?? '' } } },
         { enabled: dataset_id !== null, staleTime: 0 }
     );
-    return new Set((episodes ?? []).map((episode) => episode.episode_index));
+    const loaded = session?.state?.dataset;
+    const held = loaded == null ? 'none' : `${loaded.dataset_id}|${loaded.episodes_recorded}`;
+    const lastHeld = useRef(held);
+    useEffect(() => {
+        if (lastHeld.current !== held && dataset_id !== null) {
+            void refetch();
+        }
+        lastHeld.current = held;
+    }, [held, dataset_id, refetch]);
+    return { replayable: new Set((episodes ?? []).map((episode) => episode.episode_index)), refetch };
 };
 
 const TrialTable = ({
@@ -188,7 +202,7 @@ const TrialTable = ({
 };
 
 /** Writes the session's episodes into the evaluation dataset, so they can be replayed. */
-const SaveForReplay = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
+const SaveForReplay = ({ evaluation, onSaved }: { evaluation: SchemaEvaluation; onSaved: () => void }) => {
     const session = useOptionalRuntimeSession();
     const [isPending, setIsPending] = useState(false);
     const loaded = session?.state?.dataset;
@@ -201,7 +215,9 @@ const SaveForReplay = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         setIsPending(true);
         try {
             const ack = await session.send({ command: 'unload_dataset' });
-            if (!ack.ok) {
+            if (ack.ok) {
+                onSaved();
+            } else {
                 toast.negative(ack.error?.message ?? 'The episodes could not be written to the dataset.');
             }
         } finally {
@@ -229,7 +245,7 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
     const { project_id } = useProjectId();
     const { data: results, isPending } = useEvaluationResults(project_id, evaluation.id ?? '');
     const [selection, setSelection] = useState<Selection | null>(null);
-    const replayable = useReplayable(evaluation.dataset_id ?? null);
+    const { replayable, refetch: refetchEpisodes } = useReplayable(evaluation.dataset_id ?? null);
     const trials = evaluation.trials ?? [];
 
     if (isPending || results === undefined) {
@@ -373,7 +389,7 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
                 </Text>
             )}
 
-            <SaveForReplay evaluation={evaluation} />
+            <SaveForReplay evaluation={evaluation} onSaved={() => void refetchEpisodes()} />
 
             {selection !== null ? (
                 <section className={classes.detail} aria-label='Trials of the selected cell'>

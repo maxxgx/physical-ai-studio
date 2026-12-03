@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it, rs } from '@rstest/core';
+import { beforeEach, describe, expect, it, rs } from '@rstest/core';
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
@@ -18,8 +18,11 @@ import {
 import { render } from '../../../test-utils/render';
 import { EvaluationResults, formatInterval, formatRate, highestObserved } from './evaluation-results';
 
+/** The live session, if the test opens one: it holds the evaluation's dataset until it writes it out. */
+const live: { session: { state: unknown; send: (command: unknown) => Promise<unknown> } | null } = { session: null };
+
 rs.mock('../../runtime-session/runtime-session-provider', () => ({
-    useOptionalRuntimeSession: () => null,
+    useOptionalRuntimeSession: () => live.session,
 }));
 
 const SCENES = [getMockedScene({ id: 's1', name: 'S1 · battery' }), getMockedScene({ id: 's2', name: 'S2 · chip' })];
@@ -91,6 +94,40 @@ const renderResults = (results = RESULTS) => {
 };
 
 describe('EvaluationResults', () => {
+    beforeEach(() => {
+        live.session = null;
+    });
+
+    it('shows the replay links as soon as the session writes the episodes out, without reopening', async () => {
+        let written = false;
+        live.session = {
+            state: { dataset: { dataset_id: 'dataset-eval', episodes_recorded: 2, is_recording: false } },
+            send: rs.fn(async () => {
+                written = true;
+                return { ok: true };
+            }),
+        };
+        server.use(
+            http.get('/api/projects/{project_id}/evaluations/{evaluation_id}/results', () =>
+                HttpResponse.json(RESULTS)
+            ),
+            http.get('/api/dataset/{dataset_id}/episodes', () =>
+                HttpResponse.json((written ? [{ episode_index: 0 }, { episode_index: 1 }] : []) as never)
+            )
+        );
+        render(<EvaluationResults evaluation={getMockedEvaluation({ scenes: SCENES, trials: TRIALS })} />, {
+            route: '/projects/project-1/evaluate',
+            path: '/projects/:project_id/evaluate',
+        });
+
+        await userEvent.click(await screen.findByRole('button', { name: /F2 on S1 · battery/ }));
+        expect(await screen.findByText('Episode 1 · not yet')).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole('button', { name: 'Save episodes for replay' }));
+        expect(await screen.findByRole('link', { name: /replay episode 1/i })).toBeInTheDocument();
+        expect(screen.getByRole('link', { name: /replay episode 2/i })).toBeInTheDocument();
+    });
+
     it('shows each cell as rate and count with its Wilson interval, and empty cells as n=0', async () => {
         renderResults();
 
