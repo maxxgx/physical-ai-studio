@@ -4,6 +4,7 @@ import { Button } from '@geti-ui/ui';
 import { clsx } from 'clsx';
 
 import { SchemaEvaluation, SchemaEvaluationTrial } from '../../../api/openapi-spec';
+import { LiveTrial, useEvaluationContext } from '../evaluation-context';
 import { outcomeLabel, outcomeTone } from '../outcomes';
 import { trialNumber, trialScene } from './trial-phase';
 
@@ -40,20 +41,30 @@ const TrialState = ({
     evaluation,
     trial,
     previous,
+    live,
 }: {
     evaluation: SchemaEvaluation;
     trial: SchemaEvaluationTrial;
     previous: SchemaEvaluationTrial | undefined;
+    /** What the control card says of this trial, if it is the one on screen. */
+    live: LiveTrial | null;
 }) => {
     if (trial.status === 'scored') {
         const tone = outcomeTone(evaluation.outcomes, trial.outcome);
         return <span className={clsx(shared.tonePill, tone && shared[tone])}>{outcomeLabel(trial.outcome)}</span>;
     }
+    if (live !== null && live.index === trial.index) {
+        return <span className={classes[live.tone]}>{live.label}</span>;
+    }
     if (trial.status === 'running') {
         return <span className={classes.running}>Running</span>;
     }
     if (trial.status === 'stopped') {
-        return <span className={classes.muted}>To score</span>;
+        return trial.ended_by === 'session_closed' ? (
+            <span className={classes.interrupted}>Interrupted</span>
+        ) : (
+            <span className={classes.muted}>To score</span>
+        );
     }
     const swap = previous !== undefined && previous.model_id !== trial.model_id;
     return <span className={classes.muted}>{swap ? 'Model swap' : '—'}</span>;
@@ -71,11 +82,11 @@ const ModelScores = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                 const successes = scored.filter((trial) => trial.outcome && success.has(trial.outcome)).length;
                 return (
                     <div key={model.model_id} className={classes.scoreRow}>
-                        <dt>
+                        <dt title={model.name}>
                             <span className={clsx(classes.modelChip, classes[`model${index}`])} aria-hidden>
                                 {String.fromCharCode(65 + index)}
                             </span>
-                            {model.name}
+                            <span className={classes.truncate}>{model.name}</span>
                         </dt>
                         <dd className={shared.tabular}>{scored.length > 0 ? `${successes}/${scored.length}` : '—'}</dd>
                     </div>
@@ -88,6 +99,7 @@ const ModelScores = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
 /** The trials around the current one (or all of them), and the running score per model. */
 export const ScheduleList = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const [showAll, setShowAll] = useState(false);
+    const { liveTrial } = useEvaluationContext();
     const trials = evaluation.trials ?? [];
     const focus = evaluation.current_trial ?? evaluation.next_trial ?? trials.length - 1;
     const from = showAll ? 0 : Math.max(0, focus - BEFORE);
@@ -120,13 +132,18 @@ export const ScheduleList = ({ evaluation }: { evaluation: SchemaEvaluation }) =
                                     {trialNumber(trial.index)}
                                 </span>
                                 <span className={classes.trialScene}>{trialScene(evaluation, trial)?.name}</span>
-                                <span className={classes.trialModel}>
+                                <span className={classes.trialModel} title={evaluation.models[model]?.name}>
                                     <span className={clsx(classes.modelChip, classes[`model${model}`])} aria-hidden>
                                         {String.fromCharCode(65 + Math.max(0, model))}
                                     </span>
-                                    {evaluation.models[model]?.name}
+                                    <span className={classes.truncate}>{evaluation.models[model]?.name}</span>
                                 </span>
-                                <TrialState evaluation={evaluation} trial={trial} previous={trials[trial.index - 1]} />
+                                <TrialState
+                                    evaluation={evaluation}
+                                    trial={trial}
+                                    previous={trials[trial.index - 1]}
+                                    live={liveTrial}
+                                />
                             </li>
                         );
                     })}

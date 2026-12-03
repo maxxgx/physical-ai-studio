@@ -1,19 +1,26 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+import { toast } from '@geti-ui/ui';
 import { beforeEach, describe, expect, it, rs } from '@rstest/core';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
+import { $api } from '../../../api/client';
 import { SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionState } from '../../../api/openapi-spec';
 import { http } from '../../../api/utils';
 import { server } from '../../../msw-node-setup';
-import { getMockedEvaluation, getMockedEvaluationTrial } from '../../../test-utils/mocks/mock-evaluation';
+import {
+    getMockedEvaluation,
+    getMockedEvaluationTrial,
+    getMockedScene,
+} from '../../../test-utils/mocks/mock-evaluation';
 import { render } from '../../../test-utils/render';
 import { Statuses } from '../../runtime-session/runtime-session-provider';
 import { EvaluateMode } from '../evaluate-mode';
 import { EvaluationProvider } from '../evaluation-context';
+import { ScheduleList } from './schedule-list';
 import { derivePhase } from './trial-phase';
 
 const PROJECT_ID = 'project-1';
@@ -108,6 +115,14 @@ const renderRun = () =>
             path: '/projects/:project_id/evaluate',
         }
     );
+
+/** The schedule of the evaluation the backend has now, beside the run panel, as the workspace shows them. */
+const ScheduleFor = () => {
+    const { data } = $api.useQuery('get', EVALUATION, {
+        params: { path: { project_id: PROJECT_ID, evaluation_id: 'evaluation-1' } },
+    });
+    return data ? <ScheduleList evaluation={data} /> : null;
+};
 
 const sentControls = () =>
     send.mock.calls.filter((call: unknown[]) => (call[0] as { command: string }).command === 'set_control');
@@ -249,6 +264,114 @@ describe('TrialRunPanel', () => {
         expect(await screen.findByText('Evaluation complete.')).toBeInTheDocument();
         expect(screen.getByText('1 of 1 trials saved.')).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'View results' })).toBeInTheDocument();
+    });
+});
+
+describe('TrialRunPanel interruptions and resets', () => {
+    it('shows a trial whose session closed as interrupted, with Prepare retry, never as a silent loss', async () => {
+        useBackend([
+            getMockedEvaluationTrial({
+                index: 0,
+                status: 'stopped',
+                ended_by: 'session_closed',
+                error: 'The runtime session closed during the trial; its episode was not saved.',
+                started_at: new Date(Date.now() - 5_000).toISOString(),
+            }),
+            getMockedEvaluationTrial({ index: 1 }),
+        ]);
+        renderRun();
+
+        expect(await screen.findByText('Trial interrupted.')).toBeInTheDocument();
+        expect(screen.getByText(/its episode was not saved/)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /success/i })).toBeDisabled();
+        await userEvent.keyboard('1');
+        expect(requests).toHaveLength(0);
+
+        await userEvent.click(screen.getByRole('button', { name: 'Prepare retry' }));
+        await waitFor(() => expect(requests).toEqual([{ path: 'reset 0', body: null }]));
+        expect(await screen.findByRole('button', { name: /start trial 01/i })).toBeEnabled();
+    });
+
+    it('says Saving… in the schedule as soon as the card says the time limit was reached', async () => {
+        useBackend([
+            getMockedEvaluationTrial({
+                index: 0,
+                status: 'running',
+                started_at: new Date(Date.now() - 61_000).toISOString(),
+            }),
+            getMockedEvaluationTrial({ index: 1 }),
+        ]);
+        render(
+            <EvaluationProvider isActive>
+                <EvaluateMode />
+                <ScheduleFor />
+            </EvaluationProvider>,
+            {
+                route: `/projects/${PROJECT_ID}/evaluate?evaluation=evaluation-1`,
+                path: '/projects/:project_id/evaluate',
+            }
+        );
+
+        expect(await screen.findByText('Time limit reached')).toBeInTheDocument();
+        const row = screen.getAllByRole('listitem')[0];
+        await waitFor(() => expect(row).toHaveTextContent('Saving…'));
+        expect(row).not.toHaveTextContent('Running');
+    });
+
+    it('resets a simulated scene from the reset card: the arm to the start pose, then the objects', async () => {
+        const toastPositive = rs.spyOn(toast, 'positive').mockImplementation(() => undefined as never);
+        session.state = sessionState({ control: null });
+        useBackend([getMockedEvaluationTrial({ index: 0 }), getMockedEvaluationTrial({ index: 1 })]);
+        evaluation = getMockedEvaluation({
+            ...evaluation,
+            scenes: [getMockedScene({ start: { joints: { 'shoulder_pan.pos': 10 }, sim_seed: 900004 } })],
+        });
+        server.use(
+            http.get('/api/projects/{project_id}/robots/{robot_id}', () =>
+                HttpResponse.json({ id: 'robot-1', name: 'reBot sim', type: 'MuJoCo_reBotB601_Follower' } as never)
+            ),
+            http.get('/api/robots/catalog', () =>
+                HttpResponse.json([{ type: 'MuJoCo_reBotB601_Follower', simulation: { scenes: [] } }] as never)
+            ),
+            http.post(`${TRIAL}/reset-scene`, async ({ params, request }) => {
+                requests.push({ path: `reset-scene ${params.index}`, body: await request.json() });
+                return HttpResponse.json({ arm: 'moved', objects: 'seed', moved_s: 2.4 });
+            })
+        );
+        renderRun();
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Reset scene' }));
+        await waitFor(() =>
+            expect(requests).toEqual([
+                { path: 'reset-scene 0', body: { session_id: 'session-1', arm: true, objects: true } },
+            ])
+        );
+        expect(toastPositive).toHaveBeenCalledWith(
+            'Trial 01: Arm back at the start pose (2.4 s) · objects reset to the scene’s seed.'
+        );
+
+        await userEvent.click(screen.getByRole('button', { name: 'Reset arm' }));
+        await waitFor(() =>
+            expect(requests.at(-1)).toEqual({
+                path: 'reset-scene 0',
+                body: { session_id: 'session-1', arm: true, objects: false },
+            })
+        );
+    });
+
+    it('tells a real arm’s operator to reset by hand', async () => {
+        session.state = sessionState({ control: null });
+        useBackend([getMockedEvaluationTrial({ index: 0 })]);
+        server.use(
+            http.get('/api/projects/{project_id}/robots/{robot_id}', () =>
+                HttpResponse.json({ id: 'robot-1', name: 'reBot', type: 'reBotB601_Follower' } as never)
+            ),
+            http.get('/api/robots/catalog', () => HttpResponse.json([{ type: 'reBotB601_Follower' }] as never))
+        );
+        renderRun();
+
+        expect(await screen.findByText('Real arm: reset it by hand or with the leader arm.')).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Reset arm' })).not.toBeInTheDocument();
     });
 });
 

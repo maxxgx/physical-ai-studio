@@ -3,7 +3,7 @@
 .panel {
     display: flex;
     flex-direction: column;
-    gap: var(--spectrum-global-dimension-size-150);
+    gap: var(--spectrum-global-dimension-size-100);
 }
 
 .card {
@@ -435,7 +435,7 @@
 
 .trialRow {
     display: grid;
-    grid-template-columns: 84px 28px minmax(0, 1fr) 128px 120px;
+    grid-template-columns: 84px 28px minmax(0, 1fr) minmax(0, 1.3fr) 112px;
     align-items: center;
     gap: var(--spectrum-global-dimension-size-100);
     min-height: 30px;
@@ -490,6 +490,23 @@
     font-weight: 600;
 }
 
+.saving {
+    color: var(--spectrum-global-color-static-orange-400);
+    font-weight: 600;
+}
+
+.interrupted {
+    color: var(--spectrum-global-color-static-red-400);
+    font-weight: 600;
+}
+
+.truncate {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .muted {
     font-size: var(--spectrum-global-dimension-font-size-75);
     color: var(--spectrum-global-color-gray-700);
@@ -513,9 +530,22 @@
     display: flex;
     align-items: center;
     gap: var(--spectrum-global-dimension-size-75);
+    min-width: 0;
 }
 
 .scoreRow dd {
     margin: 0;
     font-weight: 700;
+}
+
+/* Resetting a simulated scene from the reset card; the hint tells a real arm's operator what to do instead. */
+.simResetActions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.resetHint {
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-700);
 }

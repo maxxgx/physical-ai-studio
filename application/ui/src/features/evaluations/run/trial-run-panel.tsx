@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useRef, useState } from 'react';
+import { ReactNode, Suspense, useEffect, useRef, useState } from 'react';
 
 import {
     ActionButton,
@@ -29,10 +29,12 @@ import { HUMAN_TOUCH_OUTCOME, outcomeButtons, outcomeLabel, TIMEOUT_OUTCOME } fr
 import { ScenePhoto } from '../scene-photo';
 import { useEndTone } from './end-tone';
 import { OutcomeGrid } from './outcome-grid';
+import { SimulatedReset } from './simulated-reset';
 import {
     derivePhase,
     formatClock,
     isModelLoaded,
+    liveTrialOf,
     Phase,
     secondsLeft,
     trialModel,
@@ -69,11 +71,14 @@ const ResetCard = ({
     evaluation,
     trial,
     isResetting,
+    children,
 }: {
     project_id: string;
     evaluation: SchemaEvaluation;
     trial: SchemaEvaluationTrial;
     isResetting: boolean;
+    /** How to reset the scene: the simulation's actions, or what to do with a real arm. */
+    children?: ReactNode;
 }) => {
     const scene = trialScene(evaluation, trial);
     return (
@@ -103,6 +108,7 @@ const ResetCard = ({
                     Match the reference photo
                 </div>
             )}
+            {children}
         </section>
     );
 };
@@ -133,7 +139,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     const { project_id } = useProjectId();
     const evaluation_id = evaluation.id ?? '';
     const { state, statuses, send, retry } = useRuntimeSession();
-    const { setResultsOpen, setEvaluationId } = useEvaluationContext();
+    const { setResultsOpen, setEvaluationId, setLiveTrial } = useEvaluationContext();
     const { data: settings } = $api.useQuery('get', '/api/settings');
     const bindings = getEffectiveBindings(settings?.hotkeys.bindings);
     const tone = useEndTone();
@@ -151,6 +157,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     const [pauseNext, setPauseNext] = useState(false);
     const [counts, setCounts] = useState<TrialCounts | null>(null);
     const [lastScored, setLastScored] = useState<number | null>(null);
+    const [isResettingScene, setIsResettingScene] = useState(false);
 
     const meta = { awaits: evaluationInvalidates(project_id, evaluation_id) };
     const startTrial = $api.useMutation('post', `${TRIAL}/start`, { meta });
@@ -175,6 +182,20 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     const now = useNow(phase.kind === 'running' || phase.kind === 'swap' || phase.kind === 'starting');
     const left = phase.kind === 'running' ? secondsLeft(phase.trial, evaluation.time_limit_s ?? null, now) : null;
     const trialCounts = counts !== null && trial !== null && counts.index === trial.index ? counts : null;
+
+    // The schedule says what this card says of the trial on screen (Running, Saving…, Interrupted).
+    const live = liveTrialOf(phase, left);
+    const liveIndex = live?.index ?? null;
+    const liveLabel = live?.label ?? null;
+    const liveTone = live?.tone ?? null;
+    useEffect(() => {
+        setLiveTrial(
+            liveIndex === null || liveLabel === null || liveTone === null
+                ? null
+                : { index: liveIndex, label: liveLabel, tone: liveTone }
+        );
+    }, [liveIndex, liveLabel, liveTone, setLiveTrial]);
+    useEffect(() => () => setLiveTrial(null), [setLiveTrial]);
 
     // Load what the next trial needs while the operator resets: the evaluation's dataset, then its model.
     const latestState = useRef(state);
@@ -250,7 +271,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
 
     const start = async () => {
         const session_id = state?.session_id;
-        if (phase.kind !== 'reset' || phase.whyNotReady !== null || session_id === undefined) {
+        if (phase.kind !== 'reset' || phase.whyNotReady !== null || session_id === undefined || isResettingScene) {
             return;
         }
         const index = phase.trial.index;
@@ -348,7 +369,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
 
     const canScore = phase.kind === 'running' || phase.kind === 'scoring' || phase.kind === 'saveFailed';
     const preselected = phase.kind === 'scoring' && phase.timedOut ? TIMEOUT_OUTCOME : null;
-    const isReady = phase.kind === 'reset' && phase.whyNotReady === null;
+    const isReady = phase.kind === 'reset' && phase.whyNotReady === null && !isResettingScene;
     const buttons = outcomeButtons(evaluation.outcomes);
 
     useEvaluationKeys({
@@ -435,15 +456,33 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                     evaluation={evaluation}
                     trial={trial}
                     isResetting={['reset', 'swap', 'returning', 'paused', 'loadFailed'].includes(phase.kind)}
-                />
+                >
+                    {state?.environment && state.session_id && (
+                        <Suspense fallback={null}>
+                            <SimulatedReset
+                                evaluation={evaluation}
+                                trial={trial}
+                                robot_id={state.environment.robot_id}
+                                session_id={state.session_id}
+                                isHeld={state.control == null}
+                                canReset={
+                                    ['reset', 'swap', 'paused', 'loadFailed'].includes(phase.kind) &&
+                                    trial.status === 'pending' &&
+                                    starting === null
+                                }
+                                onResetting={setIsResettingScene}
+                            />
+                        </Suspense>
+                    )}
+                </ResetCard>
             ) : null}
 
             {phase.kind !== 'complete' && (
                 <section className={classes.card} aria-label='Model control'>
                     <div className={classes.cardTitle}>
-                        <span className={classes.controlTitle}>
+                        <span className={classes.controlTitle} title={model?.name}>
                             {trial && <ModelChip evaluation={evaluation} model_id={trial.model_id} />}
-                            <span>{model?.name ?? '—'}</span>
+                            <span className={classes.truncate}>{model?.name ?? '—'}</span>
                             <span className={classes.cardTitleDetail}>· Model control</span>
                         </span>
                         <TooltipTrigger>
@@ -637,6 +676,15 @@ const controlCopy = (
                 detail: 'Opening the episode with the scene’s prompt.',
                 clock: null,
             };
+        case 'interrupted':
+            return {
+                light: 'negative',
+                title: 'Trial interrupted.',
+                detail:
+                    'The session closed during the trial (the connection dropped), so its episode was not saved. ' +
+                    'Check the arm, then Prepare retry runs the trial again, unscored.',
+                clock: null,
+            };
         case 'returning':
             return { light: 'notice', title: 'Returning to teleop…', detail: null, clock: null };
         case 'paused':
@@ -736,12 +784,16 @@ const ControlActions = ({
                     )}
                 </div>
             );
-        case 'scoring':
-            return phase.trial.ended_by === 'session_closed' ? (
-                <Button variant='secondary' onPress={() => onPrepareRetry(phase.trial.index)}>
+        case 'interrupted':
+            return (
+                <Button
+                    variant='accent'
+                    onPress={() => onPrepareRetry(phase.trial.index)}
+                    UNSAFE_className={classes.bigButton}
+                >
                     Prepare retry
                 </Button>
-            ) : null;
+            );
         case 'reset':
         case 'swap':
         case 'starting':

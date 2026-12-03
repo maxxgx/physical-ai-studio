@@ -12,6 +12,7 @@ export type Phase =
     | { kind: 'disconnected'; trial: SchemaEvaluationTrial | null }
     | { kind: 'running'; trial: SchemaEvaluationTrial }
     | { kind: 'scoring'; trial: SchemaEvaluationTrial; timedOut: boolean }
+    | { kind: 'interrupted'; trial: SchemaEvaluationTrial }
     | { kind: 'saving'; trial: SchemaEvaluationTrial }
     | { kind: 'saveFailed'; trial: SchemaEvaluationTrial; message: string }
     | { kind: 'starting'; trial: SchemaEvaluationTrial; loadingModel: boolean }
@@ -114,6 +115,10 @@ export const derivePhase = ({
         return connected ? { kind: 'running', trial: current } : { kind: 'disconnected', trial: current };
     }
     if (current?.status === 'stopped') {
+        // Its session closed under it (the page lost its connection): no episode, so no score; it runs again.
+        if (current.ended_by === 'session_closed') {
+            return { kind: 'interrupted', trial: current };
+        }
         return { kind: 'scoring', trial: current, timedOut: current.ended_by === 'time_limit' };
     }
     if (starting !== null && trials[starting] !== undefined) {
@@ -158,3 +163,26 @@ export const secondsLeft = (trial: SchemaEvaluationTrial, timeLimit: number | nu
 
 /** "08" for trial index 7: trials read from 1, two digits as on the booth sheet. */
 export const trialNumber = (index: number) => String(index + 1).padStart(2, '0');
+
+/** What the schedule says of the trial on screen in ``phase``, as its control card does; ``null`` for nothing live. */
+export const liveTrialOf = (
+    phase: Phase,
+    left: number | null
+): { index: number; label: string; tone: 'running' | 'saving' | 'interrupted' } | null => {
+    switch (phase.kind) {
+        case 'starting':
+            return { index: phase.trial.index, label: 'Starting…', tone: 'running' };
+        case 'running':
+            return left !== null && left <= 0
+                ? { index: phase.trial.index, label: 'Saving…', tone: 'saving' }
+                : { index: phase.trial.index, label: 'Running', tone: 'running' };
+        case 'saving':
+            return { index: phase.trial.index, label: 'Saving…', tone: 'saving' };
+        case 'interrupted':
+            return { index: phase.trial.index, label: 'Interrupted', tone: 'interrupted' };
+        case 'disconnected':
+            return phase.trial ? { index: phase.trial.index, label: 'Disconnected', tone: 'interrupted' } : null;
+        default:
+            return null;
+    }
+};

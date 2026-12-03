@@ -27,7 +27,7 @@ const RealOrSim = ({ robot_id }: { robot_id: string }) => {
 /** Which evaluation, on what, which trial of how many, and how many are saved (progress moves on save). */
 export const RunHeader = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const { project_id } = useProjectId();
-    const { state } = useRuntimeSession();
+    const { state, isSettling } = useRuntimeSession();
     const { setResultsOpen, setEvaluationId, isResultsOpen } = useEvaluationContext();
     const update = $api.useMutation('patch', '/api/projects/{project_id}/evaluations/{evaluation_id}', {
         meta: { invalidates: evaluationInvalidates(project_id, evaluation.id ?? '') },
@@ -35,7 +35,7 @@ export const RunHeader = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const focus = focusTrial(evaluation);
     const isFinished = evaluation.status === 'finished';
     const isRunning = (evaluation.trials ?? []).some((trial) => trial.status === 'running');
-    const where = state?.environment?.name ?? 'No environment';
+    const where = state?.environment?.name ?? (isSettling ? '' : 'No environment');
 
     const onAction = async (key: string) => {
         if (key === 'results') {
@@ -60,7 +60,7 @@ export const RunHeader = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         <header className={classes.header}>
             <div className={classes.headerTop}>
                 <h2 className={classes.headerTitle}>{evaluation.name}</h2>
-                <span className={classes.headerWhere}>
+                <span className={classes.headerWhere} title={where}>
                     {state?.environment && (
                         <Suspense fallback={null}>
                             <RealOrSim robot_id={state.environment.robot_id} /> ·{' '}
