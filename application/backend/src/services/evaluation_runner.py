@@ -1,0 +1,462 @@
+"""Run evaluation trials in a live runtime session: the model drives while the evaluation's dataset records.
+
+A trial is one episode. Starting one sends the session the commands its websocket client would send, onto the
+session's bus, in this order:
+
+1. ``load_dataset`` (the evaluation's dataset), if another one or none is loaded;
+2. ``load_model`` (the trial's model, backend, device and variant), if another one or none is loaded;
+3. ``set_control`` (the model, with the trial's prompt as its task);
+4. ``start_episode`` (the prompt as the task).
+
+The control starts before the episode because ``set_control`` discards an open episode (an episode records one
+way of driving), so the first moment of the run, before the episode opens, is not recorded.
+
+Stopping (the operator, the time limit, or the outcome of a running trial) sends ``save_episode`` and then
+``set_control`` back to teleoperation (or to hold), and records the episode's index on the trial. The model drives
+until the episode is saved, for the same reason. A failed save is kept as the trial's ``error``.
+
+The runner holds which trial runs in which session in memory, as the session itself lives in memory: after a
+restart a trial still marked running is stopped as lost the next time its evaluation is touched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from loguru import logger
+
+from db.engine import get_async_db_session_ctx
+from exceptions import EvaluationError, ResourceNotFoundError, ResourceType, RuntimeSessionCommandError
+from runtime_session.bus import BusRequestError, NoResponderError, command_key
+from runtime_session.dataset import dataset_episodes
+from schemas.runtime_session import (
+    DiscardEpisodeCommand,
+    LoadDatasetCommand,
+    LoadModelCommand,
+    SaveEpisodeCommand,
+    SetControlCommand,
+    StartEpisodeCommand,
+    TeleopControlConfig,
+)
+from services.dataset_service import DatasetService
+from services.evaluation_service import EvaluationService
+from workers.dataset_worker import RecordingStatus
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from contextlib import AbstractAsyncContextManager
+    from uuid import UUID
+
+    from pydantic import BaseModel
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from runtime_session.registry import RuntimeSessionRegistry
+    from runtime_session.session import RuntimeSession
+    from schemas.evaluation import Evaluation, EvaluationModel, EvaluationTrial, TrialEndedBy, TrialOutcome
+    from schemas.runtime_session import SessionModel
+
+_COMMAND_S = 600.0
+"""How long one command may take: loading a model or a big dataset takes a while; the socket waits as long."""
+
+_STOP_COMMAND_S = 60.0
+"""How long saving the episode or switching the control back may take before the trial is stopped anyway."""
+
+type DbFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+
+
+@dataclass
+class _Running:
+    project_id: UUID
+    evaluation_id: UUID
+    index: int
+    session_id: str
+    dataset_id: UUID
+    episode_id: str
+    timer: asyncio.Task[None] | None = None
+
+
+class EvaluationRunner:
+    """Starts and stops evaluation trials in runtime sessions; one per API process."""
+
+    def __init__(self, registry: RuntimeSessionRegistry, db: DbFactory = get_async_db_session_ctx) -> None:
+        self._registry = registry
+        self._db = db
+        self._running: dict[UUID, _Running] = {}
+        """The trial running in each evaluation, at most one."""
+        self._locks: defaultdict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
+        """One per evaluation: its trials start, stop and are scored one at a time."""
+        self._starting: set[str] = set()
+        """Sessions a trial is being started in; with ``_running``, a session runs one trial at a time."""
+
+    def running_trial(self, evaluation_id: UUID) -> int | None:
+        """The index of the trial running in the evaluation, if one runs in this process."""
+        running = self._running.get(evaluation_id)
+        return running.index if running is not None else None
+
+    async def close(self) -> None:
+        """Stop the time limits; the sessions closing discard the open episodes."""
+        for running in self._running.values():
+            if running.timer is not None:
+                running.timer.cancel()
+        self._running.clear()
+
+    async def _read(self, project_id: UUID, evaluation_id: UUID, index: int) -> tuple[Evaluation, EvaluationTrial]:
+        async with self._db() as db:
+            evaluation = await EvaluationService(db).get_evaluation(project_id, evaluation_id)
+        evaluation = await self._recover(project_id, evaluation)
+        if not 0 <= index < len(evaluation.trials):
+            raise ResourceNotFoundError(ResourceType.EVALUATION_TRIAL, f"{evaluation_id}/{index}")
+        return evaluation, evaluation.trials[index]
+
+    async def _recover(self, project_id: UUID, evaluation: Evaluation) -> Evaluation:
+        """Stop, as lost, a trial marked running that no session runs: Studio restarted meanwhile."""
+        running = self._running.get(evaluation.id)
+        stale = [
+            trial
+            for trial in evaluation.trials
+            if trial.status == "running" and (running is None or running.index != trial.index)
+        ]
+        if not stale:
+            return evaluation
+        async with self._db() as db:
+            service = EvaluationService(db)
+            for trial in stale:
+                logger.warning("Evaluation {} trial {} was left running; stopped as lost", evaluation.id, trial.index)
+                await service.trial_stopped(
+                    project_id,
+                    evaluation.id,
+                    trial,
+                    ended_by="session_closed",
+                    episode_index=None,
+                    error="Studio stopped while the trial ran; its episode was not saved.",
+                )
+            return await service.get_evaluation(project_id, evaluation.id)
+
+    def _session(self, project_id: UUID, session_id: str) -> RuntimeSession:
+        session = self._registry.get(session_id)
+        if session is None or session.closed.is_set() or session.project_id != project_id:
+            raise ResourceNotFoundError(ResourceType.RUNTIME_SESSION, session_id)
+        return session
+
+    async def start_trial(self, project_id: UUID, evaluation_id: UUID, index: int, session_id: str) -> EvaluationTrial:
+        """Load what the trial needs into the session, have the model drive, and start recording its episode.
+
+        Raises:
+            ResourceNotFoundError: No such evaluation, trial or live session in the project.
+            EvaluationError: The trial has run, another trial runs, or the session is not ready for it.
+            RuntimeSessionCommandError: The session refused a command; the follower holds or is teleoperated.
+        """
+        async with self._locks[evaluation_id]:
+            evaluation, trial = await self._read(project_id, evaluation_id, index)
+            if evaluation.status == "finished":
+                raise EvaluationError("The evaluation is finished.", error_code="evaluation_finished")
+            if (running := self._running.get(evaluation_id)) is not None:
+                raise EvaluationError(f"Trial {running.index} is running; stop it first.", error_code="trial_running")
+            if trial.status != "pending":
+                raise EvaluationError(
+                    f"Trial {index} has run already; reset it to run it again.", error_code="trial_not_pending"
+                )
+            session = self._session(project_id, session_id)
+            if session_id in self._starting or any(r.session_id == session_id for r in self._running.values()):
+                raise EvaluationError("Another trial runs in this session.", error_code="session_busy")
+            self._starting.add(session_id)
+            try:
+                return await self._start(project_id, evaluation, trial, session)
+            finally:
+                self._starting.discard(session_id)
+
+    async def _start(
+        self, project_id: UUID, evaluation: Evaluation, trial: EvaluationTrial, session: RuntimeSession
+    ) -> EvaluationTrial:
+        """Hold the evaluation's lock, with the session reserved."""
+        dataset_id = evaluation.dataset_id
+        if dataset_id is None:
+            raise EvaluationError("The evaluation's dataset was deleted.", error_code="dataset_missing")
+        self._check_session(session, evaluation)
+        model = next(m for m in evaluation.models if m.model_id == trial.model_id)
+        index = trial.index
+        evaluation_id = evaluation.id
+        session_id = session.id
+        state = session.state()
+        if state.dataset is None or state.dataset.dataset_id != dataset_id:
+            await _command(session, "load_dataset", LoadDatasetCommand(request_id="", dataset_id=dataset_id))
+        if not _is_loaded(state.model, model):
+            await _command(
+                session,
+                "load_model",
+                LoadModelCommand(
+                    request_id="",
+                    model_id=model.model_id,
+                    backend=model.backend,
+                    device=model.device,
+                    variant=model.variant,
+                ),
+            )
+        episode_id = f"eval-{evaluation_id.hex[:8]}-{index}"
+        try:
+            await _command(
+                session,
+                "set_control",
+                SetControlCommand(request_id="", control=evaluation.control.for_prompt(trial.prompt)),
+            )
+            await _command(
+                session,
+                "start_episode",
+                StartEpisodeCommand(request_id="", task=trial.prompt, dataset_id=dataset_id, episode_id=episode_id),
+                RecordingStatus,
+            )
+            async with self._db() as db:
+                started = await EvaluationService(db).trial_started(project_id, evaluation, trial)
+        except Exception:
+            # Back to how the operator drives between trials; switching the control discards an episode that opened.
+            await self._release(session, evaluation)
+            raise
+        running = _Running(project_id, evaluation_id, index, session_id, dataset_id, episode_id)
+        self._running[evaluation_id] = running
+        if evaluation.time_limit_s is not None:
+            running.timer = asyncio.create_task(self._time_limit(running, evaluation.time_limit_s))
+        logger.info(
+            "Evaluation {} trial {} started in session {}: {} on scene {} ({!r})",
+            evaluation_id,
+            index,
+            session_id,
+            model.name,
+            trial.scene_id,
+            trial.prompt,
+        )
+        return started
+
+    @staticmethod
+    def _check_session(session: RuntimeSession, evaluation: Evaluation) -> None:
+        """Refuse what would lose or mix up work in the session; changes nothing.
+
+        Raises:
+            EvaluationError: Why the trial cannot start in it.
+            RuntimeSessionCommandError: Automatic recording runs.
+        """
+        session.check_command("start_episode")
+        state = session.state()
+        if state.environment is None:
+            raise EvaluationError("Load an environment in the session first.", error_code="no_environment")
+        if evaluation.environment_id is not None and state.environment.environment_id != evaluation.environment_id:
+            raise EvaluationError(
+                f"The session has environment {state.environment.name!r} loaded, not the evaluation's.",
+                error_code="environment_mismatch",
+            )
+        if state.dataset is not None and state.dataset.is_recording:
+            raise EvaluationError(
+                "An episode is being recorded in the session; save or discard it first.", error_code="episode_open"
+            )
+
+    async def stop_trial(
+        self, project_id: UUID, evaluation_id: UUID, index: int, ended_by: TrialEndedBy = "operator"
+    ) -> EvaluationTrial:
+        """Save the running trial's episode and hand the follower back.
+
+        Raises:
+            EvaluationError: The trial is not running.
+        """
+        async with self._locks[evaluation_id]:
+            evaluation, trial = await self._read(project_id, evaluation_id, index)
+            return await self._stop(evaluation, trial, ended_by)
+
+    async def _stop(self, evaluation: Evaluation, trial: EvaluationTrial, ended_by: TrialEndedBy) -> EvaluationTrial:
+        """Hold the evaluation's lock."""
+        running = self._running.get(evaluation.id)
+        if trial.status != "running" or running is None or running.index != trial.index:
+            raise EvaluationError(f"Trial {trial.index} is not running.", error_code="trial_not_running")
+        if running.timer is not None and running.timer is not asyncio.current_task():
+            running.timer.cancel()
+        try:
+            episode_index, error, ended_by = await self._end(running, evaluation, trial, ended_by)
+            async with self._db() as db:
+                stopped = await EvaluationService(db).trial_stopped(
+                    running.project_id,
+                    evaluation.id,
+                    trial,
+                    ended_by=ended_by,
+                    episode_index=episode_index,
+                    error=error,
+                )
+        finally:
+            # Only once the trial says so: whoever sees no running trial reads it stopped.
+            del self._running[evaluation.id]
+        logger.info(
+            "Evaluation {} trial {} stopped ({}), episode {}", evaluation.id, trial.index, ended_by, episode_index
+        )
+        return stopped
+
+    async def _end(
+        self, running: _Running, evaluation: Evaluation, trial: EvaluationTrial, ended_by: TrialEndedBy
+    ) -> tuple[int | None, str | None, TrialEndedBy]:
+        """Save the episode and hand the follower back; the episode's index, why it was not saved, and how it ended."""
+        session = self._registry.get(running.session_id)
+        if session is None or session.closed.is_set():
+            return None, "The runtime session closed during the trial; its episode was not saved.", "session_closed"
+        episode_index: int | None = None
+        error: str | None = None
+        try:
+            status: RecordingStatus = await _command(
+                session,
+                "save_episode",
+                SaveEpisodeCommand(request_id="", dataset_id=running.dataset_id, episode_id=running.episode_id),
+                RecordingStatus,
+                timeout=_STOP_COMMAND_S,
+            )
+        except RuntimeSessionCommandError as failure:
+            error = f"The episode was not saved: {failure.message}"
+            logger.warning("Evaluation {} trial {}: {}", evaluation.id, trial.index, error)
+        else:
+            try:
+                episode_index = await self._episode_index(running.dataset_id, status)
+            except Exception:
+                logger.exception("Evaluation {} trial {}: reading the episode index failed", evaluation.id, trial.index)
+                error = "The episode was saved, but Studio could not tell its index in the dataset."
+        finally:
+            await self._release(session, evaluation)
+        return episode_index, error, ended_by
+
+    async def _episode_index(self, dataset_id: UUID, status: RecordingStatus) -> int:
+        """Where the episode just saved lands in the dataset: after those on disk and those saved before it."""
+        async with self._db() as db:
+            dataset = await DatasetService(db).get_dataset_by_id(dataset_id)
+        return dataset_episodes(dataset) + status.episodes_recorded - 1
+
+    async def _release(self, session: RuntimeSession, evaluation: Evaluation) -> None:
+        """Take the model off the follower: back to teleoperation, or hold. Never raises: holding is the fallback."""
+        environment = session.state().environment
+        teleop = (
+            evaluation.after_trial == "teleop"
+            and environment is not None
+            and environment.leader_id is not None
+            and not environment.autopilot
+        )
+        attempts = [TeleopControlConfig(), None] if teleop else [None]
+        for control in attempts:
+            try:
+                await _command(
+                    session, "set_control", SetControlCommand(request_id="", control=control), timeout=_STOP_COMMAND_S
+                )
+                return
+            except Exception:
+                logger.exception("Evaluation {}: switching the control to {} failed", evaluation.id, control)
+
+    async def _time_limit(self, running: _Running, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+        try:
+            async with self._locks[running.evaluation_id]:
+                if self._running.get(running.evaluation_id) is not running:
+                    return
+                evaluation, trial = await self._read(running.project_id, running.evaluation_id, running.index)
+                await self._stop(evaluation, trial, "time_limit")
+        except Exception:
+            logger.exception(
+                "Evaluation {} trial {}: stopping at the time limit failed", running.evaluation_id, running.index
+            )
+
+    async def score_trial(
+        self, project_id: UUID, evaluation_id: UUID, index: int, outcome: TrialOutcome
+    ) -> EvaluationTrial:
+        """Record the operator's score; a running trial is stopped first, its episode saved.
+
+        Raises:
+            EvaluationError: Not one of the evaluation's outcomes (400), or the trial has not run.
+        """
+        async with self._locks[evaluation_id]:
+            evaluation, trial = await self._read(project_id, evaluation_id, index)
+            if outcome.outcome not in {o.name for o in evaluation.outcomes}:
+                names = ", ".join(o.name for o in evaluation.outcomes)
+                raise EvaluationError(
+                    f"{outcome.outcome!r} is not an outcome of this evaluation ({names}).",
+                    error_code="unknown_outcome",
+                    http_status=400,
+                )
+            if trial.status == "running":
+                trial = await self._stop(evaluation, trial, "operator")
+            async with self._db() as db:
+                return await EvaluationService(db).trial_scored(project_id, evaluation, trial, outcome)
+
+    async def reset_trial(self, project_id: UUID, evaluation_id: UUID, index: int) -> EvaluationTrial:
+        """Back to pending, to run again. A running trial's episode is discarded and the follower handed back."""
+        async with self._locks[evaluation_id]:
+            evaluation, trial = await self._read(project_id, evaluation_id, index)
+            running = self._running.get(evaluation_id)
+            if trial.status == "running" and running is not None and running.index == index:
+                del self._running[evaluation_id]
+                if running.timer is not None:
+                    running.timer.cancel()
+                session = self._registry.get(running.session_id)
+                if session is not None and not session.closed.is_set():
+                    try:
+                        await _command(
+                            session,
+                            "discard_episode",
+                            DiscardEpisodeCommand(
+                                request_id="", dataset_id=running.dataset_id, episode_id=running.episode_id
+                            ),
+                            RecordingStatus,
+                            timeout=_STOP_COMMAND_S,
+                        )
+                    except RuntimeSessionCommandError as failure:  # switching the control discards it anyway
+                        logger.warning("Evaluation {} trial {}: {}", evaluation_id, index, failure.message)
+                    await self._release(session, evaluation)
+            async with self._db() as db:
+                return await EvaluationService(db).trial_reset(project_id, evaluation_id, trial)
+
+    def capture_frame(self, project_id: UUID, session_id: str, camera_key: str) -> Any:
+        """The latest frame (RGB, HxWx3) of a camera of a live session.
+
+        Raises:
+            ResourceNotFoundError: No such live session in the project.
+            EvaluationError: The session has no such camera, or no frame from it yet.
+        """
+        session = self._session(project_id, session_id)
+        store = session.store
+        if store is None or camera_key not in store.spec.observations:
+            raise EvaluationError(
+                f"The session has no camera {camera_key!r}.", error_code="camera_not_found", http_status=404
+            )
+        frame = store.read_observation(camera_key)
+        if frame is None:
+            raise EvaluationError(f"Camera {camera_key!r} has no frame yet.", error_code="no_frame")
+        return frame.value.copy()
+
+
+def _is_loaded(loaded: SessionModel | None, wanted: EvaluationModel) -> bool:
+    if loaded is None:
+        return False
+    return (
+        loaded.model_id == wanted.model_id
+        and loaded.backend == wanted.backend
+        and loaded.variant == wanted.variant
+        and wanted.device in {"auto", loaded.device}
+    )
+
+
+async def _command[R](
+    session: RuntimeSession,
+    name: str,
+    command: BaseModel,
+    reply: type[R] | Any = dict[str, Any],
+    *,
+    timeout: float = _COMMAND_S,  # noqa: ASYNC109 - the bus enforces it
+) -> R:
+    """Send ``command`` onto the session's bus, as its websocket forwards a client's command.
+
+    Raises:
+        RuntimeSessionCommandError: Refused, nothing serves it now, or it timed out (409).
+    """
+    session.check_command(name)
+    try:
+        return await session.bus.request(command_key(name), command, reply, timeout=timeout)
+    except BusRequestError as error:
+        raise RuntimeSessionCommandError(error.message, error_code=error.error_code) from error
+    except NoResponderError as error:
+        raise RuntimeSessionCommandError(
+            f"Nothing can {name} right now; load what it needs first.", error_code="command_unavailable"
+        ) from error
+    except TimeoutError as error:
+        raise RuntimeSessionCommandError(f"{name} did not finish in time", error_code="command_timeout") from error

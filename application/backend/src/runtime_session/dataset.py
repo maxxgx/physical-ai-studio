@@ -94,6 +94,13 @@ def dataset_fps(dataset: Dataset, requested: int | None = None) -> int:
     return requested or DEFAULT_RECORDING_FPS
 
 
+def dataset_episodes(dataset: Dataset) -> int:
+    """Episodes in the dataset on disk. A recording appends the episodes it saves after these, in order, and
+    copies them into the dataset when it is unloaded."""
+    info = _info(dataset)
+    return int(info.get("total_episodes", 0)) if info is not None else 0
+
+
 def dataset_spec(dataset: Dataset) -> FeatureSpec | None:
     """The joints and cameras the dataset was recorded with, or ``None`` when nothing is recorded yet.
 
