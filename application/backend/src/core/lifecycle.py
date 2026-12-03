@@ -16,6 +16,7 @@ from runtime_session.store import sweep_stale_blocks
 from schemas.remote_trainer import SshConnection
 from services import remote_trainer_tunnel_manager
 from services.camera_claims import CameraClaimRegistry
+from services.evaluation_runner import EvaluationRunner
 from services.event_processor import EventProcessor
 from services.health_service import HealthService
 from services.remote_trainer_service import RemoteTrainerService
@@ -85,6 +86,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # aliased project rows for the same physical device share one pin.
     app.state.camera_claim_registry = CameraClaimRegistry()
     app.state.runtime_session_registry = RuntimeSessionRegistry()
+    # Runs evaluation trials in those sessions; in memory too, as the sessions are.
+    app.state.evaluation_runner = EvaluationRunner(app.state.runtime_session_registry)
 
     # The one simulation Studio starts for a simulated robot. Owned by this
     # process, not a session worker, so it outlives sessions; stopped below.
@@ -138,6 +141,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # Ideally RobotHardwareManager would have a shutdown_all method too.
     # For now, we assume active workers unregistering will trigger releases.
 
+    await app.state.evaluation_runner.close()
     await app.state.runtime_session_registry.close_all()
     # Keep draining worker events while shutdown waits for child processes to exit.
     await asyncio.to_thread(app_scheduler.shutdown)

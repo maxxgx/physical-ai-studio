@@ -14,6 +14,9 @@ from api.dataset import router as dataset_router
 from api.dataset_import import router as imports_router
 from api.dependencies import HealthServiceDep
 from api.environments import router as project_environments_router
+from api.evaluations import evaluations as evaluations_router
+from api.evaluations import photos as scene_photos_router
+from api.evaluations import scene_sets as scene_sets_router
 from api.hardware import router as hardware_router
 from api.job import router as job_router
 from api.logs import router as logs_router
@@ -62,6 +65,9 @@ app.include_router(robot_observations_router)
 app.include_router(runtime_ws_router)
 app.include_router(runtime_sessions_router)
 app.include_router(project_environments_router)
+app.include_router(scene_sets_router)
+app.include_router(scene_photos_router)
+app.include_router(evaluations_router)
 app.include_router(hardware_router)
 app.include_router(camera_router)
 app.include_router(dataset_router)

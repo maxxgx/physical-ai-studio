@@ -1,0 +1,207 @@
+"""Scene sets, photos and evaluations over the REST API, on a migrated database (no runtime session)."""
+
+from __future__ import annotations
+
+import io
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from api.dependencies import get_evaluation_runner
+from db.engine import get_async_db_session
+from main import app
+from runtime_session.registry import RuntimeSessionRegistry
+from services.evaluation_runner import EvaluationRunner
+from services.evaluation_service import scene_photo_dir
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    import httpx
+
+    from .conftest import Seeded
+
+SCENES: list[dict[str, Any]] = [
+    {"id": "S1", "name": "Near left", "prompt": "Put the battery in the blue box", "expected": "blue box"},
+    {"id": "S2", "name": "Far right", "prompt": "Put the CPU in the green box", "objects": ["CPU"]},
+]
+
+
+@pytest.fixture
+def client(db, db_factory) -> Iterator[TestClient]:
+    async def session():
+        async with db() as opened:
+            yield opened
+
+    runner = EvaluationRunner(RuntimeSessionRegistry(), db=db_factory)
+    app.dependency_overrides[get_async_db_session] = session
+    app.dependency_overrides[get_evaluation_runner] = lambda: runner
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+
+
+def _png(color: tuple[int, int, int] = (200, 30, 30)) -> bytes:
+    buffer = io.BytesIO()
+    Image.fromarray(np.full((8, 8, 3), color, dtype=np.uint8)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _scene_set(client: TestClient, seeded: Seeded) -> dict:
+    response = client.post(f"/api/projects/{seeded.project_id}/scene-sets", json={"name": "Spots", "scenes": SCENES})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _evaluation(client: TestClient, seeded: Seeded, scene_set: dict, **overrides: Any) -> httpx.Response:
+    body = {
+        "name": "Friday",
+        "scene_set_id": scene_set["id"],
+        "models": [{"model_id": str(model_id), "backend": "torch"} for model_id in seeded.model_ids],
+        "trials_per_scene": 2,
+        "order": "abba",
+        "dataset_id": str(seeded.dataset_id),
+        "environment_id": str(seeded.environment_id),
+        "operator": "Max",
+        **overrides,
+    }
+    return client.post(f"/api/projects/{seeded.project_id}/evaluations", json=body)
+
+
+def test_scene_set_crud_keeps_photos_by_scene_id(client: TestClient, seeded: Seeded) -> None:
+    base = f"/api/projects/{seeded.project_id}/scene-sets"
+    created = _scene_set(client, seeded)
+    assert [scene["id"] for scene in created["scenes"]] == ["S1", "S2"]
+    assert created["scenes"][1]["objects"] == ["CPU"]
+    assert client.get(base).json()[0]["id"] == created["id"]
+    # Another project does not see it.
+    assert client.get(f"/api/projects/{seeded.other_project_id}/scene-sets/{created['id']}").status_code == 404
+
+    uploaded = client.put(f"{base}/{created['id']}/scenes/S1/photo", files={"photo": ("s1.png", _png(), "image/png")})
+    assert uploaded.status_code == 200, uploaded.text
+    photo = uploaded.json()["scenes"][0]["photo"]
+    assert photo.endswith(".png")
+    served = client.get(f"/api/projects/{seeded.project_id}/scene-photos/{photo}")
+    assert served.status_code == 200
+    assert served.content == _png()
+
+    # A client cannot point a scene at another file; an edit keeps the stored photo, by scene id.
+    edited = [{**SCENES[1], "prompt": "Put the CPU in the black box"}, {**SCENES[0], "photo": "0" * 32 + ".jpg"}]
+    updated = client.put(f"{base}/{created['id']}", json={"name": "Spots v2", "scenes": edited}).json()
+    assert updated["name"] == "Spots v2"
+    assert [(scene["id"], scene["photo"]) for scene in updated["scenes"]] == [("S2", None), ("S1", photo)]
+
+    # Replacing the photo removes the old file, which nothing shows any more.
+    replaced = client.put(
+        f"{base}/{created['id']}/scenes/S1/photo", files={"photo": ("s1.png", _png((1, 2, 3)), "image/png")}
+    ).json()
+    assert replaced["scenes"][1]["photo"] != photo
+    assert client.get(f"/api/projects/{seeded.project_id}/scene-photos/{photo}").status_code == 404
+
+    cleared = client.delete(f"{base}/{created['id']}/scenes/S1/photo").json()
+    assert cleared["scenes"][1]["photo"] is None
+    assert client.delete(f"{base}/{created['id']}").status_code == 204
+    assert client.get(f"{base}/{created['id']}").status_code == 404
+
+
+def test_photos_must_be_images_and_scene_ids_unique(client: TestClient, seeded: Seeded) -> None:
+    base = f"/api/projects/{seeded.project_id}/scene-sets"
+    created = _scene_set(client, seeded)
+    not_an_image = {"photo": ("x.png", b"not an image", "image/png")}
+    bad = client.put(f"{base}/{created['id']}/scenes/S1/photo", files=not_an_image)
+    assert bad.status_code == 400
+    assert bad.json()["error_code"] == "photo_invalid"
+    assert client.put(f"{base}/{created['id']}/scenes/S9/photo", files={"photo": ("x.png", _png())}).status_code == 404
+    assert client.get(f"/api/projects/{seeded.project_id}/scene-photos/..%2Fdata").status_code == 404
+    duplicate = client.post(base, json={"name": "Twice", "scenes": [SCENES[0], SCENES[0]]})
+    assert duplicate.status_code == 400
+
+
+def test_create_an_evaluation_with_its_schedule_and_read_it_back(client: TestClient, seeded: Seeded) -> None:
+    scene_set = _scene_set(client, seeded)
+    response = _evaluation(client, seeded, scene_set)
+    assert response.status_code == 201, response.text
+    evaluation = response.json()
+    f, h = (str(model_id) for model_id in seeded.model_ids)
+    assert [model["name"] for model in evaluation["models"]] == ["F", "H"]
+    assert evaluation["status"] == "planned"
+    assert [o["name"] for o in evaluation["outcomes"]] == [
+        "success",
+        "wrong box",
+        "wrong object",
+        "dropped",
+        "timeout",
+        "human touch",
+    ]
+    execution = {"mode": "sync", "request_threshold": 0.5}
+    assert evaluation["control"] == {"hz": 30.0, "execution": execution, "grace_s": 3.0}
+    assert evaluation["time_limit_s"] == 60
+    trials = evaluation["trials"]
+    assert [(t["index"], t["scene_id"], t["model_id"]) for t in trials] == [
+        (0, "S1", f),
+        (1, "S1", h),
+        (2, "S1", h),
+        (3, "S1", f),
+        (4, "S2", f),
+        (5, "S2", h),
+        (6, "S2", h),
+        (7, "S2", f),
+    ]
+    assert trials[4]["prompt"] == "Put the CPU in the green box"
+    assert (evaluation["n_trials"], evaluation["n_scored"]) == (8, 0)
+
+    base = f"/api/projects/{seeded.project_id}/evaluations"
+    listed = client.get(base).json()
+    assert [(e["id"], e["n_trials"]) for e in listed] == [(evaluation["id"], 8)]
+    assert "trials" not in listed[0]
+    assert client.get(f"{base}/{evaluation['id']}").json() == evaluation
+
+    # The evaluation keeps the scenes it was created with.
+    client.put(f"/api/projects/{seeded.project_id}/scene-sets/{scene_set['id']}", json={"name": "x", "scenes": []})
+    assert client.get(f"{base}/{evaluation['id']}").json()["scenes"][0]["prompt"] == SCENES[0]["prompt"]
+
+    patched = client.patch(f"{base}/{evaluation['id']}", json={"notes": "fingers v2", "status": "finished"}).json()
+    assert (patched["notes"], patched["status"], patched["operator"]) == ("fingers v2", "finished", "Max")
+    assert patched["finished_at"] is not None
+    assert client.delete(f"{base}/{evaluation['id']}").status_code == 204
+    assert client.get(base).json() == []
+
+
+def test_an_evaluation_needs_valid_models_dataset_and_scenes(client: TestClient, seeded: Seeded) -> None:
+    scene_set = _scene_set(client, seeded)
+    openvino = [{"model_id": str(seeded.model_ids[0]), "backend": "openvino"}]
+    missing_export = _evaluation(client, seeded, scene_set, models=openvino)
+    assert missing_export.status_code == 400
+    assert missing_export.json()["error_code"] == "model_export_missing"
+    twice = [{"model_id": str(seeded.model_ids[0]), "backend": "torch"}] * 2
+    assert _evaluation(client, seeded, scene_set, models=twice).status_code == 400
+    assert _evaluation(client, seeded, scene_set, outcomes=[{"name": "meh"}]).status_code == 400
+    assert _evaluation(client, seeded, scene_set, dataset_id=str(seeded.model_ids[0])).status_code == 404
+    assert _evaluation(client, seeded, scene_set, environment_id=str(seeded.model_ids[0])).status_code == 404
+    empty = client.post(f"/api/projects/{seeded.project_id}/scene-sets", json={"name": "Empty"}).json()
+    assert _evaluation(client, seeded, empty).json()["error_code"] == "no_scenes"
+
+
+def test_scoring_needs_a_trial_that_ran_and_one_of_the_outcomes(client: TestClient, seeded: Seeded) -> None:
+    evaluation = _evaluation(client, seeded, _scene_set(client, seeded)).json()
+    trials = f"/api/projects/{seeded.project_id}/evaluations/{evaluation['id']}/trials"
+    assert client.post(f"{trials}/0/outcome", json={"outcome": "success"}).json()["error_code"] == "trial_not_run"
+    assert client.post(f"{trials}/0/outcome", json={"outcome": "great"}).status_code == 400
+    assert client.post(f"{trials}/99/outcome", json={"outcome": "success"}).status_code == 404
+    assert client.post(f"{trials}/0/stop").json()["error_code"] == "trial_not_running"
+    started = client.post(f"{trials}/0/start", json={"session_id": "gone"})
+    assert started.status_code == 404
+
+
+def test_results_of_a_fresh_evaluation_are_empty_cells(client: TestClient, seeded: Seeded) -> None:
+    evaluation = _evaluation(client, seeded, _scene_set(client, seeded)).json()
+    results = client.get(f"/api/projects/{seeded.project_id}/evaluations/{evaluation['id']}/results").json()
+    assert len(results["cells"]) == 4
+    assert {(c["n"], c["planned"], c["success_rate"], c["ci_low"]) for c in results["cells"]} == {(0, 2, None, None)}
+    assert [(m["name"], m["planned"]) for m in results["models"]] == [("F", 4), ("H", 4)]
+
+
+def test_photos_live_under_the_project(seeded: Seeded) -> None:
+    assert scene_photo_dir(seeded.project_id).name == str(seeded.project_id)
