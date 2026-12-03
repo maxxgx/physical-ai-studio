@@ -1,10 +1,8 @@
 import { ReactNode, useEffect, useState } from 'react';
 
 import {
+    ActionButton,
     Button,
-    Disclosure,
-    DisclosurePanel,
-    DisclosureTitle,
     Divider,
     Flex,
     Heading,
@@ -19,7 +17,7 @@ import {
     toast,
     View,
 } from '@geti-ui/ui';
-import { Add, Edit } from '@geti-ui/ui/icons';
+import { Add, ChevronDownLight, ChevronRightSmallLight, Edit } from '@geti-ui/ui/icons';
 import { clsx } from 'clsx';
 
 import { $api } from '../../../api/client';
@@ -239,6 +237,7 @@ export const EvaluationSetup = () => {
     const [datasetNameEdited, setDatasetNameEdited] = useState(false);
     const [operator, setOperator] = useState('');
     const [notes, setNotes] = useState('');
+    const [showRunSettings, setShowRunSettings] = useState(false);
 
     const sceneSet = sceneSets?.find(({ id }) => id === sceneSetId) ?? (editing ? undefined : sceneSets?.at(0));
 
@@ -455,19 +454,26 @@ export const EvaluationSetup = () => {
                         }}
                         description='Every trial is recorded as one episode, with its prompt as the task.'
                     />
-                    <Disclosure isQuiet>
-                        <DisclosureTitle>Run settings</DisclosureTitle>
-                        <DisclosurePanel>
-                            <Flex direction='column' gap='size-150'>
-                                <Text UNSAFE_className={classes.hint}>
-                                    {`From Inference: ${mode === 'sync' ? 'synchronous' : 'asynchronous'} execution`}
-                                    {` · ${hz} Hz · next chunk at ${Math.round(threshold * 100)}% · 3 s ease-in`}
-                                </Text>
-                                <TextField label='Operator' width='100%' value={operator} onChange={setOperator} />
-                                <TextArea label='Setup notes' width='100%' value={notes} onChange={setNotes} />
-                            </Flex>
-                        </DisclosurePanel>
-                    </Disclosure>
+                    <Flex>
+                        <ActionButton
+                            isQuiet
+                            aria-expanded={showRunSettings}
+                            onPress={() => setShowRunSettings(!showRunSettings)}
+                        >
+                            {showRunSettings ? <ChevronDownLight /> : <ChevronRightSmallLight />}
+                            <Text>Run settings</Text>
+                        </ActionButton>
+                    </Flex>
+                    {showRunSettings && (
+                        <Flex direction='column' gap='size-150'>
+                            <Text UNSAFE_className={classes.hint}>
+                                {`From Inference: ${mode === 'sync' ? 'synchronous' : 'asynchronous'} execution`}
+                                {` · ${hz} Hz · next chunk at ${Math.round(threshold * 100)}% · 3 s ease-in`}
+                            </Text>
+                            <TextField label='Operator' width='100%' value={operator} onChange={setOperator} />
+                            <TextArea label='Setup notes' width='100%' value={notes} onChange={setNotes} />
+                        </Flex>
+                    )}
                 </Flex>
             </Section>
             <RecentEvaluations project_id={project_id} />

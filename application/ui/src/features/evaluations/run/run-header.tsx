@@ -1,3 +1,5 @@
+import { Suspense } from 'react';
+
 import { ActionButton, Button, Item, Menu, MenuTrigger, ProgressBar, toast } from '@geti-ui/ui';
 import { MoreMenu } from '@geti-ui/ui/icons';
 
@@ -5,12 +7,22 @@ import { $api } from '../../../api/client';
 import { SchemaEvaluation } from '../../../api/openapi-spec';
 import { useProjectId } from '../../projects/use-project';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
+import { useRobotSimulationLaunch } from '../../simulation/robot-simulation';
 import { errorMessage, evaluationInvalidates } from '../api';
 import { useEvaluationContext } from '../evaluation-context';
 import { focusTrial, trialNumber } from './trial-phase';
 
 import shared from '../evaluations.module.css';
 import classes from './run.module.css';
+
+/** Whether the follower is a simulated one: real and simulated arms run the same manual workflow. */
+const RealOrSim = ({ robot_id }: { robot_id: string }) => {
+    const { project_id } = useProjectId();
+    const { data: robot } = $api.useQuery('get', '/api/projects/{project_id}/robots/{robot_id}', {
+        params: { path: { project_id, robot_id } },
+    });
+    return <>{useRobotSimulationLaunch(robot?.type ?? '') !== null ? 'Sim' : 'Real'}</>;
+};
 
 /** Which evaluation, on what, which trial of how many, and how many are saved (progress moves on save). */
 export const RunHeader = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
@@ -24,7 +36,6 @@ export const RunHeader = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const isFinished = evaluation.status === 'finished';
     const isRunning = (evaluation.trials ?? []).some((trial) => trial.status === 'running');
     const where = state?.environment?.name ?? 'No environment';
-    const real = state?.environment?.autopilot ? 'Sim' : 'Real';
 
     const onAction = async (key: string) => {
         if (key === 'results') {
@@ -50,7 +61,12 @@ export const RunHeader = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
             <div className={classes.headerTop}>
                 <h2 className={classes.headerTitle}>{evaluation.name}</h2>
                 <span className={classes.headerWhere}>
-                    {real} · {where}
+                    {state?.environment && (
+                        <Suspense fallback={null}>
+                            <RealOrSim robot_id={state.environment.robot_id} /> ·{' '}
+                        </Suspense>
+                    )}
+                    {where}
                 </span>
                 <Button variant='secondary' isQuiet onPress={() => setResultsOpen(!isResultsOpen)}>
                     {isResultsOpen ? 'Back to live view' : 'Results'}
