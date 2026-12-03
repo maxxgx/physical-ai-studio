@@ -216,6 +216,23 @@ async def test_hil_keys_follow_the_control_phases() -> None:
     assert controller.context.corrections == 1
 
 
+async def test_hil_setup_drives_with_the_leader_to_reset_between_rollouts() -> None:
+    session = FakeSession()
+    controller = await controller_on(make_state(MODEL_CONTROL), session, mode="hil")
+    await controller.on_state(make_state(None))  # HOLD ended the rollout
+    assert controller.keys()[logic.SETUP_KEY].label == "TELEOP\nRESET"
+    await controller.press(logic.SETUP_KEY)
+    assert session.sent[-1] == {"command": "set_control", "control": logic.TELEOP_CONTROL}
+    await controller.on_state(make_state(logic.TELEOP_CONTROL))  # resetting: nothing records
+    assert controller.keys()[logic.SETUP_KEY].steps is None
+    assert controller.keys()[0].label == "RUN HiL"  # the next rollout starts from GO
+    await controller.press(0)
+    assert session.sent[-1]["control"]["type"] == "hil"
+    running = {"type": "hil", "model": MODEL_CONTROL, "leader_align_s": 2, "takeover_grace_s": 1, "phase": "inference"}
+    await controller.on_state(make_state(running))
+    assert controller.keys()[logic.SETUP_KEY].steps is None  # never mid-rollout
+
+
 def test_an_unknown_hil_phase_offers_nothing() -> None:
     hil = {"type": "hil", "model": MODEL_CONTROL, "phase": "aligning"}
     keys = logic.all_keys("hil", make_state(hil), {}, logic.Context(model_control=MODEL_CONTROL))

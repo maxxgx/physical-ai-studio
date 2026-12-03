@@ -12,8 +12,9 @@ top row keeps one meaning in every mode, so a hand finds it without looking twic
     [ SETUP] [DAGGER] [   HiL   ] [ RECORD ]   DISCARD: hold the key to throw it away
     (touch: previous mode)  screen  (touch: next mode)
 
-SETUP is the one extra each mode needs: the leader on in RECORD, the model back on after a HiL
-interruption. The screen says who drives and what records; the touch keys light in the driver's colour.
+SETUP is the one extra each mode needs: the leader on in RECORD; in HiL, the model back on after an
+interruption, or, while nothing runs (after HOLD), TELEOP RESET: the leader drives, nothing records, to
+reset the scene before RUN HiL starts the next rollout. The screen says who drives and what records; the touch keys light in the driver's colour.
 
 A fourth mode, ARMS, has no tab: the touch keys reach it. It moves the follower home and releases an
 arm for posing by hand (an arm stuck in an awkward pose):
@@ -444,9 +445,20 @@ def setup_key(mode: Mode, state: State | None) -> Key:  # noqa: PLR0911 - one an
             return _off("TELEOP\nON", "No leader", "headset")
         return Key("TELEOP\nON", HOLDING, ({"command": "set_control", "control": TELEOP_CONTROL},), icon="headset")
     if mode == "hil":
-        if hil_phase(state) == "interrupted":
+        phase = hil_phase(state)
+        if phase == "interrupted":
             return Key("RESUME", POLICY, ({"command": "resume"},), icon="play")
-        return _off("RESUME", "Only after an interruption", "play")
+        if phase is not None:
+            return _off("RESUME", "Only after an interruption", "play")
+        # Nothing runs (HOLD ended the rollout): drive with the leader, recording nothing, to reset the scene.
+        environment = state.get("environment")
+        if environment is None:
+            return _off("TELEOP\nRESET", "Load an environment", "headset")
+        if control == "teleop":
+            return _off("TELEOP\nRESET", "The leader drives", "headset")
+        if environment.get("leader_id") is None:
+            return _off("TELEOP\nRESET", "No leader", "headset")
+        return Key("TELEOP\nRESET", HOLDING, ({"command": "set_control", "control": TELEOP_CONTROL},), icon="headset")
     return Key("", DISABLED)
 
 
