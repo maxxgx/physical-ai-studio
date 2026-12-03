@@ -17,6 +17,11 @@ class ResourceType(StrEnum):
     JOB_FILE = "JOB_FILE"
     PLUGIN = "Plugin"
     RUNTIME_SESSION = "Runtime session"
+    SCENE_SET = "Scene set"
+    SCENE = "Scene"
+    SCENE_PHOTO = "Scene photo"
+    EVALUATION = "Evaluation"
+    EVALUATION_TRIAL = "Evaluation trial"
 
 
 class BaseException(Exception):
@@ -708,3 +713,10 @@ class SimulationNotRunningError(BaseException):
             http_status=http.HTTPStatus.SERVICE_UNAVAILABLE,
             details={"robot_name": robot_name} if robot_name else None,
         )
+
+
+class EvaluationError(BaseException):
+    """An evaluation request that does not fit the evaluation's state (409) or its definition (400)."""
+
+    def __init__(self, message: str, *, error_code: str, http_status: int = http.HTTPStatus.CONFLICT) -> None:
+        super().__init__(message=message, error_code=error_code, http_status=http_status)

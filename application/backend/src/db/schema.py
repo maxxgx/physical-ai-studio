@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -256,3 +256,82 @@ class JobDB(Base):
         uselist=False,
         lazy="selectin",
     )
+
+
+class SceneSetDB(Base):
+    """A project's reusable scenes for evaluations (see ``schemas/evaluation.py``)."""
+
+    __tablename__ = "scene_sets"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True, default=lambda: str(uuid4()))
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    scenes: Mapped[list] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.current_timestamp())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.current_timestamp())
+
+
+class EvaluationDB(Base):
+    """An evaluation of models on a scene set, with its schedule of trials."""
+
+    __tablename__ = "evaluations"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True, default=lambda: str(uuid4()))
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    scene_set_id: Mapped[str | None] = mapped_column(ForeignKey("scene_sets.id", ondelete="SET NULL"), nullable=True)
+    scenes: Mapped[list] = mapped_column(JSON, nullable=False)
+    """The scene set's scenes when the evaluation was created; later edits to the set do not change it."""
+    models: Mapped[list] = mapped_column(JSON, nullable=False)
+    trials_per_scene: Mapped[int] = mapped_column(Integer, nullable=False)
+    trial_order: Mapped[str] = mapped_column(String(16), nullable=False)
+    time_limit_s: Mapped[float | None] = mapped_column(Float, nullable=True)
+    outcomes: Mapped[list] = mapped_column(JSON, nullable=False)
+    control: Mapped[dict] = mapped_column(JSON, nullable=False)
+    after_trial: Mapped[str] = mapped_column(String(16), nullable=False)
+    environment_id: Mapped[str | None] = mapped_column(
+        ForeignKey("project_environments.id", ondelete="SET NULL"), nullable=True
+    )
+    dataset_id: Mapped[str | None] = mapped_column(ForeignKey("datasets.id", ondelete="SET NULL"), nullable=True)
+    operator: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.current_timestamp())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    trials: Mapped[list["EvaluationTrialDB"]] = relationship(
+        "EvaluationTrialDB",
+        back_populates="evaluation",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="EvaluationTrialDB.position",
+    )
+
+
+class EvaluationTrialDB(Base):
+    """One trial of an evaluation: a model on a scene, recorded as one episode, scored by the operator."""
+
+    __tablename__ = "evaluation_trials"
+
+    evaluation_id: Mapped[str] = mapped_column(ForeignKey("evaluations.id", ondelete="CASCADE"), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    """The trial's index in the schedule."""
+    model_id: Mapped[str] = mapped_column(Text, nullable=False)
+    """No foreign key: the trial keeps its model's id after the model is deleted."""
+    scene_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    repeat: Mapped[int] = mapped_column(Integer, nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    outcome: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    grasp_attempts: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    time_to_release_s: Mapped[float | None] = mapped_column(Float, nullable=True)
+    human_touch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    episode_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ended_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    evaluation: Mapped["EvaluationDB"] = relationship("EvaluationDB", back_populates="trials")
