@@ -1,0 +1,199 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
+import { beforeEach, describe, expect, it, rs } from '@rstest/core';
+import { screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { HttpResponse } from 'msw';
+
+import { SchemaSceneSet, SchemaSessionState } from '../../../api/openapi-spec';
+import { http } from '../../../api/utils';
+import { server } from '../../../msw-node-setup';
+import { getMockedSceneSet } from '../../../test-utils/mocks/mock-evaluation';
+import { getMockedModel } from '../../../test-utils/mocks/mock-model';
+import { render } from '../../../test-utils/render';
+import { Statuses } from '../../runtime-session/runtime-session-provider';
+import { EvaluationProvider } from '../evaluation-context';
+import { EvaluationSetup, whyNotPreparable } from './evaluation-setup';
+import { SceneSetDraft, whyNotSavable } from './scene-set-editor';
+
+const PROJECT_ID = 'project-1';
+
+const STATE: SchemaSessionState = {
+    session_id: 'session-1',
+    environment: {
+        environment_id: 'environment-1',
+        name: 'reBot desk',
+        robot_id: 'robot-1',
+        leader_id: null,
+        autopilot: false,
+        joint_names: [],
+        cameras: [{ camera_id: 'camera-1', name: 'Overview', key: 'overview', width: 640, height: 480 }],
+    },
+    control: null,
+};
+
+const session: { state: SchemaSessionState | null; statuses: Statuses } = { state: STATE, statuses: {} };
+
+rs.mock('../../runtime-session/runtime-session-provider', () => ({
+    failureOf: (statuses: Statuses, component: string) =>
+        statuses[component]?.state === 'failed' ? (statuses[component].error ?? 'Failed') : null,
+    useRuntimeSession: () => ({ state: session.state, statuses: session.statuses, send: rs.fn() }),
+}));
+
+rs.mock('../../runtime-session/workspace/inference-settings', () => ({
+    useInferenceSettings: () => ({ mode: 'sync', hz: 30, threshold: 0.5 }),
+}));
+
+const MODELS = [
+    getMockedModel({ id: 'model-a', name: 'F2', version: 2, available_backends: ['openvino', 'torch'] }),
+    getMockedModel({ id: 'model-b', name: 'H2', available_backends: ['openvino'] }),
+    getMockedModel({ id: 'model-c', name: 'No export', available_backends: [] }),
+];
+
+const created: { evaluation: unknown; dataset: unknown } = { evaluation: null, dataset: null };
+
+const useBackend = (sceneSets: SchemaSceneSet[]) =>
+    server.use(
+        http.get('/api/projects/{project_id}/scene-sets', () => HttpResponse.json(sceneSets)),
+        http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json([])),
+        http.get('/api/projects/{project_id}/models', () => HttpResponse.json(MODELS)),
+        http.get('/api/system/devices/inference', () => HttpResponse.json([])),
+        http.post('/api/dataset', async ({ request }) => {
+            created.dataset = await request.json();
+            return HttpResponse.json({ ...(created.dataset as object), id: 'dataset-eval' } as never, { status: 201 });
+        }),
+        http.post('/api/projects/{project_id}/evaluations', async ({ request }) => {
+            created.evaluation = await request.json();
+            return HttpResponse.json({ id: 'evaluation-1' } as never, { status: 201 });
+        })
+    );
+
+const renderSetup = (query = '') =>
+    render(
+        <EvaluationProvider isActive>
+            <EvaluationSetup />
+        </EvaluationProvider>,
+        { route: `/projects/${PROJECT_ID}/evaluate${query}`, path: '/projects/:project_id/evaluate' }
+    );
+
+beforeEach(() => {
+    session.state = STATE;
+    session.statuses = {};
+    created.evaluation = null;
+    created.dataset = null;
+});
+
+describe('EvaluationSetup', () => {
+    it('offers to create a scene set on the first visit', async () => {
+        useBackend([]);
+        renderSetup();
+
+        expect(await screen.findByText('No scene sets yet')).toBeInTheDocument();
+        await userEvent.click(screen.getByRole('button', { name: 'Create scene set' }));
+        expect(await screen.findByLabelText(/scene set name/i)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Save scene set' })).toBeDisabled();
+        expect(screen.getByText('Name the scene set.')).toBeInTheDocument();
+    });
+
+    it('keeps Prepare off until a model is chosen, then creates the dataset and the evaluation', async () => {
+        useBackend([getMockedSceneSet()]);
+        renderSetup('?model_id=model-a');
+
+        // The model from the Models page is selected; preparing needs nothing more.
+        expect(await screen.findByText('F2 v2')).toBeInTheDocument();
+        expect(screen.getByText(/1 model × 1 scene × 1 repeat =/)).toBeInTheDocument();
+        const prepare = screen.getByRole('button', { name: 'Prepare evaluation' });
+        await waitFor(() => expect(prepare).toBeEnabled());
+
+        await userEvent.click(prepare);
+        await waitFor(() => expect(created.evaluation).not.toBeNull());
+        expect(created.dataset).toEqual(
+            expect.objectContaining({
+                environment_id: 'environment-1',
+                default_task: 'Put the battery in the blue box',
+            })
+        );
+        expect(created.evaluation).toEqual(
+            expect.objectContaining({
+                scene_set_id: 'set-1',
+                dataset_id: 'dataset-eval',
+                environment_id: 'environment-1',
+                trials_per_scene: 1,
+                order: 'blocked',
+                time_limit_s: 60,
+                models: [expect.objectContaining({ model_id: 'model-a', backend: 'openvino', device: 'auto' })],
+            })
+        );
+    });
+
+    it('says why Prepare is off without a model', async () => {
+        useBackend([getMockedSceneSet()]);
+        renderSetup();
+
+        expect(await screen.findByText('Add the models to compare.')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Prepare evaluation' })).toBeDisabled();
+    });
+});
+
+describe('whyNotPreparable', () => {
+    const ready = {
+        state: STATE,
+        environmentFailure: null,
+        sceneSet: getMockedSceneSet(),
+        models: [{ model_id: 'model-a', backend: 'openvino', device: 'auto' }],
+        datasetName: 'Eval',
+        timeLimit: 60,
+        isEditing: false,
+    };
+
+    it('is ready with a scene set, a model, a dataset name and a time limit', () => {
+        expect(whyNotPreparable(ready)).toBeNull();
+    });
+
+    it('needs a connected, saved environment', () => {
+        expect(whyNotPreparable({ ...ready, state: null })).toMatch(/connecting/i);
+        expect(whyNotPreparable({ ...ready, state: { ...STATE, environment: null } })).toMatch(/environment/i);
+        expect(whyNotPreparable({ ...ready, environmentFailure: 'Port busy' })).toMatch(/Port busy/);
+    });
+
+    it('needs the scene set saved, with scenes', () => {
+        expect(whyNotPreparable({ ...ready, isEditing: true })).toMatch(/save the scene set/i);
+        expect(whyNotPreparable({ ...ready, sceneSet: undefined })).toMatch(/scene set/i);
+        expect(whyNotPreparable({ ...ready, sceneSet: getMockedSceneSet({ scenes: [] }) })).toMatch(/no scenes/i);
+    });
+
+    it('takes one to four models', () => {
+        expect(whyNotPreparable({ ...ready, models: [] })).toMatch(/models/i);
+        const five = Array.from({ length: 5 }, (_, index) => ({
+            model_id: `m${index}`,
+            backend: 'openvino',
+            device: 'auto',
+        }));
+        expect(whyNotPreparable({ ...ready, models: five })).toMatch(/at most 4/i);
+    });
+
+    it('needs a time limit and a dataset name', () => {
+        expect(whyNotPreparable({ ...ready, timeLimit: Number.NaN })).toMatch(/time limit/i);
+        expect(whyNotPreparable({ ...ready, datasetName: '  ' })).toMatch(/dataset/i);
+    });
+});
+
+describe('whyNotSavable', () => {
+    const scene = { id: 'a', name: 'S1', prompt: 'Put it in', expected: '', objects: '', photo: null };
+    const draft = (overrides: Partial<SceneSetDraft>): SceneSetDraft => ({
+        id: null,
+        name: 'Set',
+        scenes: [scene],
+        ...overrides,
+    });
+
+    it('needs a name and a spot label and prompt for every scene', () => {
+        expect(whyNotSavable(draft({}))).toBeNull();
+        expect(whyNotSavable(draft({ name: '' }))).toMatch(/name/i);
+        expect(whyNotSavable(draft({ scenes: [] }))).toMatch(/add a scene/i);
+        expect(whyNotSavable(draft({ scenes: [scene, { ...scene, id: 'b', prompt: ' ' }] }))).toBe(
+            'Scene 2 needs a spot label and a prompt.'
+        );
+    });
+});

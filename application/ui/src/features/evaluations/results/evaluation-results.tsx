@@ -360,7 +360,7 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
                     {highest.map(modelName).join(', ')}. No model is ahead on this schedule.
                 </Text>
             )}
-            {highest.length === 0 && evaluation.n_scored < evaluation.n_trials && (
+            {highest.length === 0 && results.models.some((stats) => stats.n < stats.planned) && (
                 <Text UNSAFE_className={classes.muted}>
                     The highest observed rate is named once every planned trial is scored.
                 </Text>
