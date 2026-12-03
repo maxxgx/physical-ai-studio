@@ -266,11 +266,11 @@ class RobotWorker(ProcessWorker["Robot"]):
         return release
 
     def _reseeded(self, driver: Robot, side: str | None) -> np.ndarray:
-        """The command to send once ``side`` is held again: its arm joints where they are now, the rest as sent.
+        """The command to send once ``side`` is held again: its joints, gripper included, where they are now.
 
-        Every other joint and each gripper keep what was last sent before the release, so whatever ``action``
-        held meanwhile (a HOLD written while the arm was moved by hand, say) does not pull an arm back,
-        retarget the other arm, or change a gripper's squeeze.
+        A release frees the gripper too (OpenArm plugin 8e17e78), so it is held where it was left by hand. The
+        other arm's joints keep what was last sent before the release, so whatever ``action`` held meanwhile (a
+        HOLD written while the arm was moved by hand, say) does not pull an arm back or retarget the other arm.
         """
         measured = np.asarray(driver.get_observation().joint_positions, dtype=np.float64)
         if not np.isfinite(measured).all():
@@ -281,6 +281,6 @@ class RobotWorker(ProcessWorker["Robot"]):
             sent = np.array(last.value if last is not None else measured, dtype=np.float64, copy=True)
         held = np.array(sent, dtype=np.float64, copy=True)
         for index, name in enumerate(self.spec.joint_names):
-            if "gripper" not in name and (side is None or name.startswith(f"{side}_")):
+            if side is None or name.startswith(f"{side}_"):
                 held[index] = measured[index]
         return held

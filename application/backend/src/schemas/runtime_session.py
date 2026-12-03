@@ -300,7 +300,7 @@ class ReleaseFollowerCommand(BaseModel):
     """Release a follower arm for posing by hand, or hold it again where it is now (the Stream Deck's).
 
     Only while nothing drives the follower and no episode records. A released arm keeps its damping
-    and its gripper keeps holding; it is not gravity compensated, so it sinks unless supported.
+    and so does its gripper, which lets go; it is not gravity compensated, so it sinks unless supported.
     Holding again is refused while the arm still moves. Served on the session's bus, not the socket.
     """
 

@@ -83,6 +83,7 @@ async def test_a_released_arm_is_left_alone_and_held_again_where_it_was_posed(ne
         await _until(lambda: len(sent_actions(log)) > sent)
         first = sent_actions(log)[sent]["action"]
         assert first[0] == pytest.approx(40.0)  # held where it was posed, not pulled back to 1
+        assert first[1] == pytest.approx(2.0)  # the gripper too: held where it was left by hand
         assert session.store.read(ACTION).value.tolist()[0] == pytest.approx(40.0)
     finally:
         await session.stop()
