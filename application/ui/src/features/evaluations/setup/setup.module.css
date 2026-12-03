@@ -1,0 +1,199 @@
+.setup {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-200);
+}
+
+.section {
+    display: flex;
+    flex-direction: column;
+}
+
+.sectionTitle {
+    font-size: var(--spectrum-global-dimension-font-size-100);
+}
+
+.hint {
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.ellipsis {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.empty {
+    padding: var(--spectrum-global-dimension-size-300) var(--spectrum-global-dimension-size-250);
+    border-radius: var(--spectrum-global-dimension-size-100);
+    background: var(--spectrum-global-color-gray-200);
+}
+
+.sceneCard,
+.modelRow {
+    padding: var(--spectrum-global-dimension-size-150);
+    border-radius: var(--spectrum-global-dimension-size-75);
+    background: var(--spectrum-global-color-gray-200);
+}
+
+.sceneNumber {
+    font-weight: 600;
+    color: var(--spectrum-global-color-gray-800);
+}
+
+.sceneList {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-75);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.sceneListItem {
+    display: flex;
+    gap: var(--spectrum-global-dimension-size-150);
+    align-items: center;
+}
+
+.sceneThumb {
+    flex: none;
+    width: 56px;
+}
+
+.sceneThumb span {
+    display: none;
+}
+
+.sceneListText {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 2px;
+}
+
+.sceneListName {
+    font-weight: 600;
+}
+
+.sceneListPrompt {
+    color: var(--spectrum-global-color-gray-800);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.modelLetter,
+.previewChip {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    font-weight: 700;
+    color: var(--spectrum-global-color-gray-50);
+    background: var(--spectrum-global-color-gray-700);
+}
+
+.modelName {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.modelRow:nth-child(1) .modelLetter,
+.model0 {
+    background: var(--spectrum-global-color-static-blue-400);
+}
+
+.modelRow:nth-child(2) .modelLetter,
+.model1 {
+    background: var(--spectrum-global-color-static-purple-400);
+}
+
+.modelRow:nth-child(3) .modelLetter,
+.model2 {
+    background: var(--spectrum-global-color-static-seafoam-400);
+}
+
+.modelRow:nth-child(4) .modelLetter,
+.model3 {
+    background: var(--spectrum-global-color-static-fuchsia-400);
+}
+
+.preview {
+    padding: var(--spectrum-global-dimension-size-125) var(--spectrum-global-dimension-size-150);
+    border-radius: var(--spectrum-global-dimension-size-75);
+    background: var(--spectrum-global-color-gray-75);
+}
+
+.previewRow {
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.previewScene {
+    flex: none;
+    width: 96px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-800);
+}
+
+.previewSequence {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+}
+
+.previewChip {
+    width: 18px;
+    height: 18px;
+    font-size: 11px;
+}
+
+.previewSummary {
+    margin-top: var(--spectrum-global-dimension-size-50);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.rule {
+    padding: var(--spectrum-global-dimension-size-100) var(--spectrum-global-dimension-size-150);
+    border-left: 3px solid var(--spectrum-global-color-gray-500);
+    color: var(--spectrum-global-color-gray-800);
+    font-style: italic;
+}
+
+.outcomeChips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--spectrum-global-dimension-size-75);
+}
+
+/* Stays at the bottom of the side bar while the setup scrolls under it. */
+.footer {
+    position: sticky;
+    bottom: calc(-1 * var(--spectrum-global-dimension-size-200));
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-100);
+    margin: 0 calc(-1 * var(--spectrum-global-dimension-size-200)) calc(-1 * var(--spectrum-global-dimension-size-200));
+    padding: var(--spectrum-global-dimension-size-150) var(--spectrum-global-dimension-size-200);
+    border-top: 1px solid var(--spectrum-global-color-gray-300);
+    background: var(--spectrum-global-color-gray-100);
+}
+
+.footerCount {
+    font-variant-numeric: tabular-nums;
+    color: var(--spectrum-global-color-gray-800);
+}

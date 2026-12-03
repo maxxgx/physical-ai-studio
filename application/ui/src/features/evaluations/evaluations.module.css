@@ -1,0 +1,62 @@
+/* Shared by setup, the run screen and results. Colour always comes with an icon or a label. */
+
+.success {
+    --tone: var(--spectrum-global-color-static-green-500);
+    --tone-strong: var(--spectrum-global-color-static-green-400);
+}
+
+.failure {
+    --tone: var(--spectrum-global-color-static-orange-400);
+    --tone-strong: var(--spectrum-global-color-static-orange-300);
+}
+
+.intervention {
+    --tone: var(--spectrum-global-color-static-red-500);
+    --tone-strong: var(--spectrum-global-color-static-red-400);
+}
+
+.tonePill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-50);
+    padding: 2px var(--spectrum-global-dimension-size-100);
+    border-radius: 999px;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    font-weight: 600;
+    color: var(--tone-strong, var(--spectrum-global-color-gray-800));
+    background: color-mix(in srgb, var(--tone, var(--spectrum-global-color-gray-500)) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--tone, var(--spectrum-global-color-gray-500)) 45%, transparent);
+    white-space: nowrap;
+}
+
+.photo,
+.photoPlaceholder {
+    display: block;
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    border-radius: var(--spectrum-global-dimension-size-50);
+    background: var(--spectrum-global-color-gray-200);
+    object-fit: cover;
+}
+
+.photoPlaceholder {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spectrum-global-dimension-size-50);
+    box-sizing: border-box;
+    border: 1px dashed var(--spectrum-global-color-gray-400);
+    color: var(--spectrum-global-color-gray-700);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.photoPlaceholder svg {
+    width: 20px;
+    height: 20px;
+    fill: currentColor;
+}
+
+.tabular {
+    font-variant-numeric: tabular-nums;
+}

@@ -63,6 +63,7 @@ export const paths = {
             datasets: environment.path('/datasets'),
             models: environment.path('/models'),
         },
+        evaluate: project.path('/evaluate'),
         models: {
             index: models,
             inference: models.path('/:model_id/inference/:backend'),

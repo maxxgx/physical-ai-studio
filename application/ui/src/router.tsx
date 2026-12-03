@@ -21,6 +21,7 @@ import { Edit as EnvironmentEdit } from './routes/environments/edit';
 import { Layout as EnvironmentsLayout } from './routes/environments/layout';
 import { New as EnvironmentNew } from './routes/environments/new';
 import { EnvironmentShow } from './routes/environments/show';
+import { Index as EvaluatePage } from './routes/evaluate/index';
 import { Index as Models } from './routes/models/index';
 import { Index as Inference } from './routes/models/inference/index';
 import { OpenApi } from './routes/openapi';
@@ -105,6 +106,10 @@ export const router = createBrowserRouter([
             {
                 path: paths.project.models.inference.pattern,
                 element: <Inference />,
+            },
+            {
+                path: paths.project.evaluate.pattern,
+                element: <EvaluatePage />,
             },
             {
                 path: paths.project.index.pattern,
