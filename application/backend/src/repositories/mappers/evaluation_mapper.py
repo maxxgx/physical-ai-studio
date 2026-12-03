@@ -1,0 +1,99 @@
+from db.schema import EvaluationDB, EvaluationTrialDB, SceneSetDB
+from repositories.mappers.base_mapper_interface import IBaseMapper
+from schemas.evaluation import Evaluation, EvaluationTrial, SceneSet
+
+
+class SceneSetMapper(IBaseMapper):
+    @staticmethod
+    def to_schema(db_schema: SceneSet) -> SceneSetDB:
+        return SceneSetDB(
+            id=str(db_schema.id),
+            project_id=str(db_schema.project_id),
+            name=db_schema.name,
+            scenes=[scene.model_dump(mode="json") for scene in db_schema.scenes],
+            created_at=db_schema.created_at,
+            updated_at=db_schema.updated_at,
+        )
+
+    @staticmethod
+    def from_schema(model: SceneSetDB) -> SceneSet:
+        return SceneSet.model_validate(
+            {
+                "id": model.id,
+                "project_id": model.project_id,
+                "name": model.name,
+                "scenes": model.scenes,
+                "created_at": model.created_at,
+                "updated_at": model.updated_at,
+            }
+        )
+
+
+class EvaluationTrialMapper(IBaseMapper):
+    @staticmethod
+    def to_schema(db_schema: EvaluationTrial) -> EvaluationTrialDB:
+        fields = db_schema.model_dump(mode="python", exclude={"index"})
+        fields["model_id"] = str(db_schema.model_id)
+        return EvaluationTrialDB(position=db_schema.index, **fields)
+
+    @staticmethod
+    def from_schema(model: EvaluationTrialDB) -> EvaluationTrial:
+        fields = {name: getattr(model, name) for name in EvaluationTrial.model_fields if name != "index"}
+        return EvaluationTrial.model_validate({"index": model.position, **fields})
+
+
+class EvaluationMapper(IBaseMapper):
+    @staticmethod
+    def to_schema(db_schema: Evaluation) -> EvaluationDB:
+        data = db_schema.model_dump(mode="json")
+        return EvaluationDB(
+            id=str(db_schema.id),
+            project_id=str(db_schema.project_id),
+            name=db_schema.name,
+            scene_set_id=data["scene_set_id"],
+            scenes=data["scenes"],
+            models=data["models"],
+            trials_per_scene=db_schema.trials_per_scene,
+            trial_order=db_schema.order,
+            time_limit_s=db_schema.time_limit_s,
+            outcomes=data["outcomes"],
+            control=data["control"],
+            after_trial=db_schema.after_trial,
+            environment_id=data["environment_id"],
+            dataset_id=data["dataset_id"],
+            operator=db_schema.operator,
+            notes=db_schema.notes,
+            status=db_schema.status,
+            created_at=db_schema.created_at,
+            started_at=db_schema.started_at,
+            finished_at=db_schema.finished_at,
+            trials=[EvaluationTrialMapper.to_schema(trial) for trial in db_schema.trials],
+        )
+
+    @staticmethod
+    def from_schema(model: EvaluationDB) -> Evaluation:
+        return Evaluation.model_validate(
+            {
+                "id": model.id,
+                "project_id": model.project_id,
+                "name": model.name,
+                "scene_set_id": model.scene_set_id,
+                "scenes": model.scenes,
+                "models": model.models,
+                "trials_per_scene": model.trials_per_scene,
+                "order": model.trial_order,
+                "time_limit_s": model.time_limit_s,
+                "outcomes": model.outcomes,
+                "control": model.control,
+                "after_trial": model.after_trial,
+                "environment_id": model.environment_id,
+                "dataset_id": model.dataset_id,
+                "operator": model.operator,
+                "notes": model.notes,
+                "status": model.status,
+                "created_at": model.created_at,
+                "started_at": model.started_at,
+                "finished_at": model.finished_at,
+                "trials": [EvaluationTrialMapper.from_schema(trial) for trial in model.trials],
+            }
+        )

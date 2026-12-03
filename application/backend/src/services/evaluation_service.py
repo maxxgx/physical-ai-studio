@@ -1,0 +1,396 @@
+"""Scene sets, evaluations and the state of their trials, in the database; scene photos on disk.
+
+Nothing here touches a runtime session: ``services/evaluation_runner.py`` runs trials and calls the trial
+transitions below (``trial_started``, ``trial_stopped``, ...) as the session does its part.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+from sqlalchemy import select
+
+from db.schema import ProjectEnvironmentDB
+from exceptions import EvaluationError, ResourceNotFoundError, ResourceType
+from repositories.evaluation_repo import EvaluationRepository, SceneSetRepository
+from schemas.evaluation import (
+    Evaluation,
+    EvaluationCreate,
+    EvaluationModel,
+    EvaluationResults,
+    EvaluationSummary,
+    EvaluationTrial,
+    EvaluationUpdate,
+    Scene,
+    SceneSet,
+    SceneSetWrite,
+    TrialEndedBy,
+    TrialOutcome,
+)
+from services.evaluation_results import evaluation_results
+from services.evaluation_schedule import build_schedule
+from settings import get_settings
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from services.dataset_service import DatasetService
+    from services.model_service import ModelService
+
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+_PHOTO_FORMATS = {"JPEG": "jpg", "PNG": "png"}
+
+
+def now() -> datetime:
+    """The time trials and evaluations are stamped with."""
+    return datetime.now(UTC)
+
+
+def scene_photo_dir(project_id: UUID) -> Path:
+    """Where the project's scene photos are stored, each under a new name."""
+    return get_settings().storage_dir / "scene_photos" / str(project_id)
+
+
+class EvaluationService:
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    def _scene_sets(self, project_id: UUID) -> SceneSetRepository:
+        return SceneSetRepository(self.session, project_id)
+
+    def _evaluations(self, project_id: UUID) -> EvaluationRepository:
+        return EvaluationRepository(self.session, project_id)
+
+    # Scene sets
+
+    async def list_scene_sets(self, project_id: UUID) -> list[SceneSet]:
+        return await self._scene_sets(project_id).get_all()
+
+    async def get_scene_set(self, project_id: UUID, scene_set_id: UUID) -> SceneSet:
+        scene_set = await self._scene_sets(project_id).get_by_id(scene_set_id)
+        if scene_set is None:
+            raise ResourceNotFoundError(ResourceType.SCENE_SET, scene_set_id)
+        return scene_set
+
+    async def create_scene_set(self, project_id: UUID, write: SceneSetWrite) -> SceneSet:
+        scenes = [scene.model_copy(update={"photo": None}) for scene in write.scenes]  # photos come from uploads
+        stamp = now()
+        scene_set = SceneSet(
+            id=uuid4(), project_id=project_id, name=write.name, scenes=scenes, created_at=stamp, updated_at=stamp
+        )
+        await self._scene_sets(project_id).save(scene_set)
+        return await self.get_scene_set(project_id, scene_set.id)
+
+    async def update_scene_set(self, project_id: UUID, scene_set_id: UUID, write: SceneSetWrite) -> SceneSet:
+        """Replace the name and scenes; each scene keeps the photo stored for its id."""
+        existing = await self.get_scene_set(project_id, scene_set_id)
+        photos = {scene.id: scene.photo for scene in existing.scenes}
+        scenes = [scene.model_copy(update={"photo": photos.get(scene.id)}) for scene in write.scenes]
+        await self._save_scenes(project_id, existing, scenes, name=write.name)
+        await self._collect_photos(project_id)
+        return await self.get_scene_set(project_id, scene_set_id)
+
+    async def _save_scenes(self, project_id: UUID, scene_set: SceneSet, scenes: list[Scene], name: str) -> None:
+        await self._scene_sets(project_id).replace(
+            scene_set.model_copy(update={"name": name, "scenes": scenes, "updated_at": now()})
+        )
+
+    async def delete_scene_set(self, project_id: UUID, scene_set_id: UUID) -> None:
+        await self.get_scene_set(project_id, scene_set_id)
+        await self._scene_sets(project_id).delete_by_id(scene_set_id)
+        await self._collect_photos(project_id)
+
+    # Scene photos
+
+    async def set_scene_photo(self, project_id: UUID, scene_set_id: UUID, scene_id: str, image: bytes) -> SceneSet:
+        """Store ``image`` (JPEG or PNG) as the scene's photo, replacing the one it had.
+
+        Raises:
+            EvaluationError: Not a JPEG or PNG image, or too big (400).
+        """
+        scene_set = await self.get_scene_set(project_id, scene_set_id)
+        scene = _scene(scene_set, scene_id)
+        photo = _store_photo(project_id, image)
+        scenes = [s.model_copy(update={"photo": photo}) if s.id == scene.id else s for s in scene_set.scenes]
+        await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
+        await self._collect_photos(project_id)
+        return await self.get_scene_set(project_id, scene_set_id)
+
+    async def clear_scene_photo(self, project_id: UUID, scene_set_id: UUID, scene_id: str) -> SceneSet:
+        scene_set = await self.get_scene_set(project_id, scene_set_id)
+        scene = _scene(scene_set, scene_id)
+        scenes = [s.model_copy(update={"photo": None}) if s.id == scene.id else s for s in scene_set.scenes]
+        await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
+        await self._collect_photos(project_id)
+        return await self.get_scene_set(project_id, scene_set_id)
+
+    @staticmethod
+    def photo_path(project_id: UUID, photo: str) -> Path:
+        """The stored photo's file.
+
+        Raises:
+            ResourceNotFoundError: No such photo in the project.
+        """
+        if not _is_photo_id(photo):
+            raise ResourceNotFoundError(ResourceType.SCENE_PHOTO, photo)
+        path = scene_photo_dir(project_id) / photo
+        if not path.is_file():
+            raise ResourceNotFoundError(ResourceType.SCENE_PHOTO, photo)
+        return path
+
+    async def _collect_photos(self, project_id: UUID) -> None:
+        """Remove the project's photos no scene set or evaluation shows any more.
+
+        An evaluation keeps the scenes it was created with, so a photo replaced in the scene set stays as long as
+        an evaluation shows it.
+        """
+        directory = scene_photo_dir(project_id)
+        if not directory.is_dir():
+            return
+        used = {scene.photo for scene_set in await self.list_scene_sets(project_id) for scene in scene_set.scenes}
+        used |= {
+            scene.photo for evaluation in await self._evaluations(project_id).get_all() for scene in evaluation.scenes
+        }
+        for path in directory.iterdir():
+            if path.name not in used and _is_photo_id(path.name):
+                path.unlink(missing_ok=True)
+
+    # Evaluations
+
+    async def list_evaluations(self, project_id: UUID) -> list[EvaluationSummary]:
+        evaluations = await self._evaluations(project_id).get_all()
+        return [EvaluationSummary.model_validate(evaluation.model_dump()) for evaluation in evaluations]
+
+    async def get_evaluation(self, project_id: UUID, evaluation_id: UUID) -> Evaluation:
+        evaluation = await self._evaluations(project_id).get_by_id(evaluation_id)
+        if evaluation is None:
+            raise ResourceNotFoundError(ResourceType.EVALUATION, evaluation_id)
+        return evaluation
+
+    async def create_evaluation(
+        self,
+        project_id: UUID,
+        create: EvaluationCreate,
+        models: ModelService,
+        datasets: DatasetService,
+    ) -> Evaluation:
+        """Check what the evaluation names, and fix its schedule.
+
+        Raises:
+            ResourceNotFoundError: The scene set, a model, the dataset or the environment is not in the project.
+            EvaluationError: The scene set has no scenes, or a model has no such export (400).
+        """
+        scene_set = await self.get_scene_set(project_id, create.scene_set_id)
+        if not scene_set.scenes:
+            raise EvaluationError(
+                f"Scene set {scene_set.name!r} has no scenes.", error_code="no_scenes", http_status=400
+            )
+        named: list[EvaluationModel] = []
+        for entry in create.models:
+            model = await models.get_model_by_id(entry.model_id)
+            if model.project_id != project_id:
+                raise ResourceNotFoundError(ResourceType.MODEL, entry.model_id)
+            if entry.backend not in model.available_backends:
+                raise EvaluationError(
+                    f"Model {model.name!r} has no {entry.backend!r} export "
+                    f"(it has: {', '.join(model.available_backends) or 'none'}).",
+                    error_code="model_export_missing",
+                    http_status=400,
+                )
+            named.append(entry.model_copy(update={"name": model.name}))
+        dataset = await datasets.get_dataset_by_id(create.dataset_id)
+        if dataset.project_id != project_id:
+            raise ResourceNotFoundError(ResourceType.DATASET, create.dataset_id)
+        if create.environment_id is not None and not await self._environment_exists(project_id, create.environment_id):
+            raise ResourceNotFoundError(ResourceType.ENVIRONMENT, create.environment_id)
+
+        evaluation = Evaluation(
+            id=uuid4(),
+            project_id=project_id,
+            name=create.name,
+            scene_set_id=scene_set.id,
+            scenes=scene_set.scenes,
+            models=named,
+            trials_per_scene=create.trials_per_scene,
+            order=create.order,
+            time_limit_s=create.time_limit_s,
+            outcomes=create.outcomes,
+            control=create.control,
+            after_trial=create.after_trial,
+            environment_id=create.environment_id,
+            dataset_id=create.dataset_id,
+            operator=create.operator,
+            notes=create.notes,
+            status="planned",
+            created_at=now(),
+            trials=build_schedule(
+                scene_set.scenes, [model.model_id for model in named], create.trials_per_scene, create.order
+            ),
+        )
+        await self._evaluations(project_id).save(evaluation)
+        return await self.get_evaluation(project_id, evaluation.id)
+
+    async def _environment_exists(self, project_id: UUID, environment_id: UUID) -> bool:
+        row = await self.session.execute(
+            select(ProjectEnvironmentDB.id).where(
+                ProjectEnvironmentDB.id == str(environment_id), ProjectEnvironmentDB.project_id == str(project_id)
+            )
+        )
+        return row.first() is not None
+
+    async def update_evaluation(self, project_id: UUID, evaluation_id: UUID, update: EvaluationUpdate) -> Evaluation:
+        evaluation = await self.get_evaluation(project_id, evaluation_id)
+        fields = update.model_dump(exclude_none=True, exclude={"status"})
+        if update.status == "finished" and evaluation.status != "finished":
+            if (current := evaluation.current_trial) is not None and current.status == "running":
+                raise EvaluationError(f"Trial {current.index} is running; stop it first.", error_code="trial_running")
+            fields.update(status="finished", finished_at=now())
+        if fields:
+            await self._evaluations(project_id).set_fields(evaluation_id, **fields)
+        return await self.get_evaluation(project_id, evaluation_id)
+
+    async def delete_evaluation(self, project_id: UUID, evaluation_id: UUID) -> None:
+        """Delete the evaluation and its trials; their episodes stay in the dataset."""
+        evaluation = await self.get_evaluation(project_id, evaluation_id)
+        if any(trial.status == "running" for trial in evaluation.trials):
+            raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
+        await self._evaluations(project_id).delete_by_id(evaluation_id)
+        await self._collect_photos(project_id)
+
+    async def results(self, project_id: UUID, evaluation_id: UUID) -> EvaluationResults:
+        return evaluation_results(await self.get_evaluation(project_id, evaluation_id))
+
+    # Trial transitions, as the runner drives them
+
+    async def trial(self, project_id: UUID, evaluation_id: UUID, index: int) -> tuple[Evaluation, EvaluationTrial]:
+        evaluation = await self.get_evaluation(project_id, evaluation_id)
+        if not 0 <= index < len(evaluation.trials):
+            raise ResourceNotFoundError(ResourceType.EVALUATION_TRIAL, f"{evaluation_id}/{index}")
+        return evaluation, evaluation.trials[index]
+
+    async def trial_started(self, project_id: UUID, evaluation: Evaluation, trial: EvaluationTrial) -> EvaluationTrial:
+        started = trial.model_copy(
+            update={
+                "status": "running",
+                "started_at": now(),
+                "ended_at": None,
+                "ended_by": None,
+                "error": None,
+                "episode_index": None,
+            }
+        )
+        repo = self._evaluations(project_id)
+        await repo.save_trial(evaluation.id, started)
+        if evaluation.status == "planned":
+            await repo.set_fields(evaluation.id, status="running", started_at=now())
+        return started
+
+    async def trial_stopped(
+        self,
+        project_id: UUID,
+        evaluation_id: UUID,
+        trial: EvaluationTrial,
+        *,
+        ended_by: TrialEndedBy,
+        episode_index: int | None,
+        error: str | None,
+    ) -> EvaluationTrial:
+        stopped = trial.model_copy(
+            update={
+                "status": "stopped",
+                "ended_at": now(),
+                "ended_by": ended_by,
+                "episode_index": episode_index,
+                "error": error,
+            }
+        )
+        await self._evaluations(project_id).save_trial(evaluation_id, stopped)
+        return stopped
+
+    async def trial_scored(
+        self, project_id: UUID, evaluation: Evaluation, trial: EvaluationTrial, outcome: TrialOutcome
+    ) -> EvaluationTrial:
+        """Record the operator's score of a stopped (or already scored) trial.
+
+        Raises:
+            EvaluationError: Not one of the evaluation's outcomes (400), or the trial has not run.
+        """
+        names = [o.name for o in evaluation.outcomes]
+        if outcome.outcome not in names:
+            raise EvaluationError(
+                f"{outcome.outcome!r} is not an outcome of this evaluation ({', '.join(names)}).",
+                error_code="unknown_outcome",
+                http_status=400,
+            )
+        if trial.status not in {"stopped", "scored"}:
+            raise EvaluationError(f"Trial {trial.index} has not run yet.", error_code="trial_not_run")
+        scored = trial.model_copy(update={"status": "scored", **outcome.model_dump()})
+        repo = self._evaluations(project_id)
+        await repo.save_trial(evaluation.id, scored)
+        others_done = all(t.status == "scored" for t in evaluation.trials if t.index != trial.index)
+        if others_done and evaluation.status != "finished":
+            await repo.set_fields(evaluation.id, status="finished", finished_at=now())
+        return scored
+
+    async def trial_reset(self, project_id: UUID, evaluation_id: UUID, trial: EvaluationTrial) -> EvaluationTrial:
+        """Back to pending, to run again; an episode it recorded stays in the dataset, no longer linked."""
+        pending = EvaluationTrial(
+            index=trial.index,
+            model_id=trial.model_id,
+            scene_id=trial.scene_id,
+            repeat=trial.repeat,
+            prompt=trial.prompt,
+        )
+        await self._evaluations(project_id).save_trial(evaluation_id, pending)
+        return pending
+
+
+def _scene(scene_set: SceneSet, scene_id: str) -> Scene:
+    scene = next((scene for scene in scene_set.scenes if scene.id == scene_id), None)
+    if scene is None:
+        raise ResourceNotFoundError(ResourceType.SCENE, scene_id)
+    return scene
+
+
+def _is_photo_id(name: str) -> bool:
+    stem, _, extension = name.partition(".")
+    return len(stem) == 32 and all(c in "0123456789abcdef" for c in stem) and extension in _PHOTO_FORMATS.values()
+
+
+def _store_photo(project_id: UUID, image: bytes) -> str:
+    """Write a JPEG or PNG under a new name; the name.
+
+    Raises:
+        EvaluationError: Too big, or not a JPEG or PNG image (400).
+    """
+    from PIL import Image, UnidentifiedImageError
+
+    if len(image) > MAX_PHOTO_BYTES:
+        raise EvaluationError(
+            f"The photo is larger than {MAX_PHOTO_BYTES // (1024 * 1024)} MB.",
+            error_code="photo_too_large",
+            http_status=400,
+        )
+    try:
+        with Image.open(io.BytesIO(image)) as opened:
+            kind = opened.format
+            opened.verify()
+    except (UnidentifiedImageError, OSError, SyntaxError) as error:
+        raise EvaluationError("The photo is not an image.", error_code="photo_invalid", http_status=400) from error
+    if kind not in _PHOTO_FORMATS:
+        raise EvaluationError(
+            f"The photo must be a JPEG or PNG, not {kind}.", error_code="photo_invalid", http_status=400
+        )
+    directory = scene_photo_dir(project_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    name = f"{uuid4().hex}.{_PHOTO_FORMATS[kind]}"
+    temporary = directory / f".{name}.tmp"
+    temporary.write_bytes(image)
+    os.replace(temporary, directory / name)
+    return name
