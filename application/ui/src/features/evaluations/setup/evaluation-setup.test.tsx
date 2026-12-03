@@ -179,8 +179,48 @@ describe('whyNotPreparable', () => {
     });
 });
 
+describe('SceneSetEditor', () => {
+    it('keeps a photo in the draft until Save, then saves it with its start pose', async () => {
+        useBackend([]);
+        const requests: { path: string; body: unknown }[] = [];
+        const START = { joints: { 'shoulder_pan.pos': 12.5 }, sim_seed: 900004, sim_objects: null };
+        server.use(
+            http.post('/api/projects/{project_id}/scene-photos/capture', async ({ request }) => {
+                requests.push({ path: 'capture', body: await request.json() });
+                return HttpResponse.json({ photo: `${'a'.repeat(32)}.jpg`, start: START }, { status: 201 });
+            }),
+            http.post('/api/projects/{project_id}/scene-sets', async ({ request }) => {
+                const body = (await request.json()) as SchemaSceneSet;
+                requests.push({ path: 'create', body });
+                return HttpResponse.json({ ...body, id: 'set-1', project_id: PROJECT_ID }, { status: 201 });
+            })
+        );
+        renderSetup();
+
+        expect(await screen.findByText('No scene sets yet')).toBeInTheDocument();
+        await userEvent.click(screen.getByRole('button', { name: 'Create scene set' }));
+        await userEvent.type(await screen.findByLabelText(/scene set name/i), 'Desk');
+        await userEvent.type(screen.getByLabelText(/spot label/i), 'S1 · CPU');
+        await userEvent.type(screen.getByLabelText(/^prompt/i), 'Put the CPU in the red bucket');
+        await userEvent.click(screen.getByRole('button', { name: 'Take photo' }));
+
+        expect(await screen.findByText('Not saved yet')).toBeInTheDocument();
+        expect(screen.getByText('1 new photo · kept when you save')).toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'New scene set' })).toBeInTheDocument();
+        expect(requests.map(({ path }) => path)).toEqual(['capture']);
+        expect(requests[0].body).toEqual({ session_id: 'session-1', camera_key: 'overview' });
+
+        await userEvent.click(screen.getByRole('button', { name: 'Save scene set' }));
+        await waitFor(() => expect(requests.map(({ path }) => path)).toEqual(['capture', 'create']));
+        const saved = requests[1].body as SchemaSceneSet;
+        expect(saved.scenes[0]).toEqual(
+            expect.objectContaining({ photo: `${'a'.repeat(32)}.jpg`, start: START, name: 'S1 · CPU' })
+        );
+    });
+});
+
 describe('whyNotSavable', () => {
-    const scene = { id: 'a', name: 'S1', prompt: 'Put it in', expected: '', objects: '', photo: null };
+    const scene = { id: 'a', name: 'S1', prompt: 'Put it in', expected: '', objects: '', photo: null, start: null };
     const draft = (overrides: Partial<SceneSetDraft>): SceneSetDraft => ({
         id: null,
         name: 'Set',

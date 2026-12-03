@@ -19,7 +19,7 @@ import { Add, DeleteOutline } from '@geti-ui/ui/icons';
 import { v4 as uuidv4 } from 'uuid';
 
 import { $api } from '../../../api/client';
-import { SchemaSceneSet, SchemaSceneSetWrite } from '../../../api/openapi-spec';
+import { SchemaSceneSet, SchemaSceneSetWrite, SchemaSceneStart } from '../../../api/openapi-spec';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { errorMessage, sceneSetInvalidates } from '../api';
 import { ScenePhoto } from '../scene-photo';
@@ -34,6 +34,8 @@ export interface SceneDraft {
     /** Comma separated, as typed. */
     objects: string;
     photo: string | null;
+    /** How the scene starts (the arm's pose, a simulation's objects), taken with the photo. */
+    start: SchemaSceneStart | null;
 }
 
 export interface SceneSetDraft {
@@ -51,6 +53,7 @@ export const emptyScene = (): SceneDraft => ({
     expected: '',
     objects: '',
     photo: null,
+    start: null,
 });
 
 export const toDraft = (sceneSet: SchemaSceneSet | null): SceneSetDraft =>
@@ -66,6 +69,7 @@ export const toDraft = (sceneSet: SchemaSceneSet | null): SceneSetDraft =>
                   expected: scene.expected,
                   objects: (scene.objects ?? []).join(', '),
                   photo: scene.photo ?? null,
+                  start: scene.start ?? null,
               })),
           };
 
@@ -80,6 +84,9 @@ const toWrite = (draft: SceneSetDraft): SchemaSceneSetWrite => ({
             .split(',')
             .map((object) => object.trim())
             .filter((object) => object !== ''),
+        // Left out, a stored scene keeps its own; a photo taken in the editor is saved with the set.
+        ...(scene.photo !== null ? { photo: scene.photo } : {}),
+        ...(scene.start !== null ? { start: scene.start } : {}),
     })),
 });
 
@@ -100,20 +107,6 @@ export const whyNotSavable = (draft: SceneSetDraft): string | null => {
     return null;
 };
 
-/** Why a scene's photo cannot be taken yet: the photo belongs to a stored scene, so the set is saved first. */
-const whyNoPhoto = (draft: SceneSetDraft, scene: SceneDraft): string | null => {
-    if (draft.name.trim() === '') {
-        return 'Name the scene set first.';
-    }
-    return isComplete(scene) ? null : 'Enter the spot label and the prompt first.';
-};
-
-/** What a photo saves: the complete scenes; the others stay in the draft until the set is saved. */
-const savableForPhoto = (draft: SceneSetDraft): SceneSetDraft => ({
-    ...draft,
-    scenes: draft.scenes.filter(isComplete),
-});
-
 /** Pick the camera a photo is taken from; the overview camera if there is one. */
 const useCameras = () => {
     const { state } = useRuntimeSession();
@@ -131,6 +124,7 @@ const SceneEditor = ({
     onTakePhoto,
     isCapturing,
     canCapture,
+    isUnsaved,
 }: {
     project_id: string;
     number: number;
@@ -140,6 +134,8 @@ const SceneEditor = ({
     onTakePhoto: (camera_key: string) => void;
     isCapturing: boolean;
     canCapture: string | null;
+    /** The photo was taken since the set was saved: it is kept on Save, dropped on Cancel. */
+    isUnsaved: boolean;
 }) => {
     const { cameras, preferred } = useCameras();
     const [cameraKey, setCameraKey] = useState<string | null>(preferred?.key ?? null);
@@ -162,11 +158,14 @@ const SceneEditor = ({
                 </Flex>
                 <Flex gap='size-150' alignItems='start'>
                     <Flex direction='column' gap='size-100' width='size-2000' flexShrink={0}>
-                        <ScenePhoto
-                            project_id={project_id}
-                            photo={scene.photo}
-                            alt={`Reference photo of ${scene.name}`}
-                        />
+                        <div className={classes.photoFrame}>
+                            <ScenePhoto
+                                project_id={project_id}
+                                photo={scene.photo}
+                                alt={`Reference photo of ${scene.name}`}
+                            />
+                            {isUnsaved && <span className={classes.unsavedBadge}>Not saved yet</span>}
+                        </div>
                         <Picker
                             aria-label='Camera'
                             width='100%'
@@ -231,8 +230,8 @@ const SceneEditor = ({
 
 /**
  * Create or edit a scene set inline: its name, and per scene a spot label, the objects, the exact prompt, the
- * expected box and a reference photo taken from a live camera. Taking a photo saves the set first, as the photo
- * belongs to a stored scene.
+ * expected box and a reference photo taken from a live camera. Everything, photos included, stays a draft until
+ * Save: a photo is stored on its own and the scene takes it when the set is saved.
  */
 export const SceneSetEditor = ({
     project_id,
@@ -247,25 +246,25 @@ export const SceneSetEditor = ({
 }) => {
     const [draft, setDraft] = useState<SceneSetDraft>(() => toDraft(initial));
     const [capturing, setCapturing] = useState<string | null>(null);
+    /** Scenes whose photo was taken since the set was last saved. */
+    const [unsavedPhotos, setUnsavedPhotos] = useState<Set<string>>(() => new Set());
     const { session_id } = useCameras();
     const meta = { invalidates: sceneSetInvalidates(project_id) };
     const create = $api.useMutation('post', '/api/projects/{project_id}/scene-sets', { meta });
     const update = $api.useMutation('put', '/api/projects/{project_id}/scene-sets/{scene_set_id}', { meta });
-    const capture = $api.useMutation(
-        'post',
-        '/api/projects/{project_id}/scene-sets/{scene_set_id}/scenes/{scene_id}/photo/capture',
-        { meta }
-    );
+    const capture = $api.useMutation('post', '/api/projects/{project_id}/scene-photos/capture');
     const notSavable = whyNotSavable(draft);
     const isSaving = create.isPending || update.isPending;
+    const unsaved = draft.scenes.filter((scene) => unsavedPhotos.has(scene.id)).length;
 
-    const save = async (toSave: SceneSetDraft = draft): Promise<SchemaSceneSet> => {
-        const body = toWrite(toSave);
+    const save = async (): Promise<SchemaSceneSet> => {
+        const body = toWrite(draft);
         const saved =
             draft.id === null
                 ? await create.mutateAsync({ params: { path: { project_id } }, body })
                 : await update.mutateAsync({ params: { path: { project_id, scene_set_id: draft.id } }, body });
         setDraft((previous) => ({ ...previous, id: saved.id ?? previous.id }));
+        setUnsavedPhotos(new Set());
         return saved;
     };
 
@@ -283,16 +282,15 @@ export const SceneSetEditor = ({
         }
         setCapturing(scene_id);
         try {
-            const saved = await save(savableForPhoto(draft));
-            const updated = await capture.mutateAsync({
-                params: { path: { project_id, scene_set_id: saved.id ?? '', scene_id } },
+            const { photo, start } = await capture.mutateAsync({
+                params: { path: { project_id } },
                 body: { session_id, camera_key },
             });
-            const photo = updated.scenes.find((scene) => scene.id === scene_id)?.photo ?? null;
             setDraft((previous) => ({
                 ...previous,
-                scenes: previous.scenes.map((scene) => (scene.id === scene_id ? { ...scene, photo } : scene)),
+                scenes: previous.scenes.map((scene) => (scene.id === scene_id ? { ...scene, photo, start } : scene)),
             }));
+            setUnsavedPhotos((previous) => new Set(previous).add(scene_id));
         } catch (error) {
             toast.negative(errorMessage(error, 'Could not take the photo.'));
         } finally {
@@ -341,8 +339,9 @@ export const SceneSetEditor = ({
                             ? 'Connect to the robot to take a photo.'
                             : capturing !== null
                               ? 'Taking a photo…'
-                              : whyNoPhoto(draft, scene)
+                              : null
                     }
+                    isUnsaved={unsavedPhotos.has(scene.id)}
                 />
             ))}
             <Flex>
@@ -356,7 +355,15 @@ export const SceneSetEditor = ({
                 </ActionButton>
             </Flex>
             <Flex gap='size-100' justifyContent='end' alignItems='center'>
-                {notSavable !== null && <Text UNSAFE_className={classes.hint}>{notSavable}</Text>}
+                {notSavable !== null ? (
+                    <Text UNSAFE_className={classes.hint}>{notSavable}</Text>
+                ) : (
+                    unsaved > 0 && (
+                        <Text UNSAFE_className={classes.hint}>
+                            {unsaved === 1 ? '1 new photo' : `${unsaved} new photos`} · kept when you save
+                        </Text>
+                    )
+                )}
                 <Button variant='secondary' onPress={onCancel}>
                     Cancel
                 </Button>
