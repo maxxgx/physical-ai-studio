@@ -217,17 +217,18 @@ class EvaluationSummary(BaseIDModel):
 
 class Evaluation(EvaluationSummary):
     trials: list[EvaluationTrial] = Field(default_factory=list)
+    current_trial: int | None = Field(None, description="The trial running, or else the first waiting for its score")
+    next_trial: int | None = Field(None, description="The first pending trial")
 
     @model_validator(mode="after")
     def _count(self) -> Evaluation:
         self.n_trials = len(self.trials)
         self.n_scored = sum(trial.status == "scored" for trial in self.trials)
+        current = [trial.index for trial in self.trials if trial.status == "running"]
+        current += [trial.index for trial in self.trials if trial.status == "stopped"]
+        self.current_trial = current[0] if current else None
+        self.next_trial = next((trial.index for trial in self.trials if trial.status == "pending"), None)
         return self
-
-    @property
-    def current_trial(self) -> EvaluationTrial | None:
-        """The trial running or waiting for its outcome, if any."""
-        return next((trial for trial in self.trials if trial.status in {"running", "stopped"}), None)
 
 
 class TrialStart(BaseModel):

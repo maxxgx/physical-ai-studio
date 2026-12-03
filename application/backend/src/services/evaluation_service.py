@@ -165,7 +165,10 @@ class EvaluationService:
 
     async def list_evaluations(self, project_id: UUID) -> list[EvaluationSummary]:
         evaluations = await self._evaluations(project_id).get_all()
-        return [EvaluationSummary.model_validate(evaluation.model_dump()) for evaluation in evaluations]
+        return [
+            EvaluationSummary.model_validate(evaluation.model_dump(exclude={"trials", "current_trial", "next_trial"}))
+            for evaluation in evaluations
+        ]
 
     async def get_evaluation(self, project_id: UUID, evaluation_id: UUID) -> Evaluation:
         evaluation = await self._evaluations(project_id).get_by_id(evaluation_id)
@@ -248,8 +251,8 @@ class EvaluationService:
         evaluation = await self.get_evaluation(project_id, evaluation_id)
         fields = update.model_dump(exclude_none=True, exclude={"status"})
         if update.status == "finished" and evaluation.status != "finished":
-            if (current := evaluation.current_trial) is not None and current.status == "running":
-                raise EvaluationError(f"Trial {current.index} is running; stop it first.", error_code="trial_running")
+            if any(trial.status == "running" for trial in evaluation.trials):
+                raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
             fields.update(status="finished", finished_at=now())
         if fields:
             await self._evaluations(project_id).set_fields(evaluation_id, **fields)

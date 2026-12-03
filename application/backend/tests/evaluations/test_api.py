@@ -151,6 +151,7 @@ def test_create_an_evaluation_with_its_schedule_and_read_it_back(client: TestCli
     ]
     assert trials[4]["prompt"] == "Put the CPU in the green box"
     assert (evaluation["n_trials"], evaluation["n_scored"]) == (8, 0)
+    assert (evaluation["current_trial"], evaluation["next_trial"]) == (None, 0)
 
     base = f"/api/projects/{seeded.project_id}/evaluations"
     listed = client.get(base).json()

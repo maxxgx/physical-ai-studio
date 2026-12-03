@@ -131,6 +131,8 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
     assert state.dataset.dataset_id == seeded.dataset_id
     await _until(lambda: session.state().dataset.is_recording)
     assert runner.running_trial(evaluation.id) == 0
+    live = await _read(db_factory, seeded, evaluation)
+    assert (live.status, live.current_trial, live.next_trial) == ("running", 0, 1)
     # The model drives: the oracle climbs.
     start = session.store.read("state").value[0]
     await _until(lambda: session.store.read("state").value[0] > start + 3)

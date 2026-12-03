@@ -17,6 +17,17 @@ until the episode is saved, for the same reason. A failed save is kept as the tr
 
 The runner holds which trial runs in which session in memory, as the session itself lives in memory: after a
 restart a trial still marked running is stopped as lost the next time its evaluation is touched.
+
+What the session API makes awkward (prototype notes):
+
+- ``set_control`` discards an open episode, so an episode cannot span "model starts" or "hand back": the model
+  starts unrecorded, and keeps driving while the episode is saved (a video encode can take seconds). A session
+  command that saves and switches in one step, or holds before it saves, would fix both.
+- ``save_episode`` does not say which episode it saved. The index is worked out from the dataset on disk plus the
+  episodes the session has saved since it loaded it; the episode shows in the dataset only once the session
+  unloads the dataset (copies it back).
+- The session belongs to its websocket, so a trial needs a live session the UI opened (``session_id`` from its
+  ``state`` message) and dies with it.
 """
 
 from __future__ import annotations
