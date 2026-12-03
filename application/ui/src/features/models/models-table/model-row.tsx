@@ -14,9 +14,11 @@ import {
     View,
 } from '@geti-ui/ui';
 import { MoreMenu } from '@geti-ui/ui/icons';
+import { createSearchParams, useNavigate } from 'react-router';
 
 import { SchemaModel, SchemaTrainJob } from '../../../api/openapi-spec';
 import { Table } from '../../../components/table/table';
+import { paths } from '../../../paths';
 import { useDatasetQuery, useEnvironmentQuery } from '../api/queries';
 import { durationBetween } from '../shared/duration';
 import { PeftBadge } from '../shared/peft-badge';
@@ -48,6 +50,7 @@ export const ModelRow = ({
     const { data: environment } = useEnvironmentQuery(model.project_id, dataset?.environment_id);
 
     const trainer = getTrainerLabel(trainingJob?.payload);
+    const navigate = useNavigate();
 
     const onAction = (key: Key) => {
         const action = key.toString();
@@ -66,6 +69,13 @@ export const ModelRow = ({
         if (action === 'rename') {
             setRenameDialogOpen(true);
         }
+        if (action === 'evaluate') {
+            // The Evaluate workspace, with this model selected in its setup.
+            navigate({
+                pathname: paths.project.evaluate({ project_id: model.project_id }),
+                search: createSearchParams({ model_id: model.id ?? '' }).toString(),
+            });
+        }
     };
 
     const duration =
@@ -73,8 +83,11 @@ export const ModelRow = ({
             ? durationBetween(trainingJob.start_time, trainingJob.end_time)
             : null;
 
-    // Disable logs if we don't know the training job
-    const disabledKeys = !model.train_job_id ? ['logs'] : [];
+    // Disable logs if we don't know the training job; a model without an export cannot be evaluated.
+    const disabledKeys = [
+        ...(!model.train_job_id ? ['logs'] : []),
+        ...(model.available_backends.length === 0 ? ['evaluate'] : []),
+    ];
 
     const version = model.version ?? 1;
 
@@ -104,6 +117,7 @@ export const ModelRow = ({
                         <MoreMenu />
                     </ActionButton>
                     <Menu onAction={onAction} disabledKeys={disabledKeys}>
+                        <Item key='evaluate'>Evaluate…</Item>
                         <Item key='logs'>Logs</Item>
                         <Item key='download'>Download</Item>
                         <Item key='retrain'>Retrain</Item>
