@@ -14,12 +14,25 @@ const socket = {
     receive: (_message: object) => {},
 };
 
+/** The query of each socket the provider opened, in order. */
+const opened: string[] = [];
+
 rs.mock('react-use-websocket', () => ({
-    default: (_url: string, options: { onMessage: (event: MessageEvent) => void }) => {
+    default: (
+        _url: string,
+        options: { onMessage: (event: MessageEvent) => void; queryParams?: Record<string, unknown> }
+    ) => {
+        const query = JSON.stringify(options.queryParams ?? {});
+        if (opened.at(-1) !== query) {
+            opened.push(query);
+        }
         socket.receive = (message) => options.onMessage({ data: JSON.stringify(message) } as MessageEvent);
-        return { sendJsonMessage: (message: (typeof socket.sent)[number]) => socket.sent.push(message) };
+        return { sendJsonMessage };
     },
 }));
+
+// Stable, as the library's is: the provider's load effect depends on it.
+const sendJsonMessage = (message: (typeof socket.sent)[number]) => socket.sent.push(message);
 
 const draft = (name: string) => ({ name, robots: [{ robot_id: name, tele_operator: { type: 'none' as const } }] });
 
@@ -91,5 +104,51 @@ describe('RuntimeSessionProvider environment loads', () => {
 
         act(() => socket.receive({ type: 'ack', request_id: socket.sent[1].request_id, ok: true }));
         expect(session.environmentLoad).toEqual({ draft: draft('A'), error: null });
+    });
+});
+
+describe('RuntimeSessionProvider first answer', () => {
+    it('settles once the session answered and the page’s environment was loaded into it', async () => {
+        socket.sent = [];
+        render(
+            <RuntimeSessionProvider project_id='project-1' environment={draft('A')}>
+                <Probe
+                    onSession={(value) => {
+                        session = value;
+                    }}
+                />
+            </RuntimeSessionProvider>
+        );
+        // No session yet: what it lacks is not known.
+        expect(session.isSettling).toBe(true);
+
+        act(() => socket.receive({ type: 'state', data: { session_id: 'session-1' } }));
+        // The session answered without an environment; the page's is on its way, not missing.
+        expect(session.isSettling).toBe(true);
+        await act(async () => {});
+        // The load of the latest render: an earlier one may have been superseded.
+        const unload = socket.sent.findLast(({ command }) => command === 'unload_environment');
+        await act(async () => socket.receive({ type: 'ack', request_id: unload?.request_id ?? '', ok: true }));
+        const load = socket.sent.findLast(({ command }) => command === 'load_environment');
+        expect(session.isSettling).toBe(true);
+        await act(async () => socket.receive({ type: 'ack', request_id: load?.request_id ?? '', ok: true }));
+        expect(session.isSettling).toBe(false);
+    });
+
+    it('opens a new socket on retry once the session is gone', () => {
+        opened.length = 0;
+        render(
+            <RuntimeSessionProvider project_id='project-1' environment={null}>
+                <Probe
+                    onSession={(value) => {
+                        session = value;
+                    }}
+                />
+            </RuntimeSessionProvider>
+        );
+        expect(opened).toHaveLength(1);
+        act(() => session.retry());
+        expect(opened).toHaveLength(2);
+        expect(opened[1]).toContain('"attempt":1');
     });
 });

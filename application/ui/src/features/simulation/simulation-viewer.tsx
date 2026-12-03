@@ -23,6 +23,7 @@ export const SimulationViewer = ({
     actions,
     children,
     compact = false,
+    view,
 }: {
     robot: { id: string; name: string; type: string };
     /** Controls of the surrounding view, shown at the end of the bar. */
@@ -31,6 +32,8 @@ export const SimulationViewer = ({
     children?: ReactNode;
     /** A smaller bar, for panels. */
     compact?: boolean;
+    /** Shown instead of the simulation's own viewer while it runs (Studio's robot model, say). */
+    view?: ReactNode;
 }) => {
     const { project_id } = useProjectId();
     const { data: simulation, isPending } = useRobotSimulation(project_id, robot.id);
@@ -52,7 +55,7 @@ export const SimulationViewer = ({
         content = <SimulationNotRunning robot={robot} isStarting={isStarting} onStart={simulationDialog.open} />;
     } else {
         content = (
-            <RunningSimulation robot={robot} simulation={simulation} actions={actions} compact={compact}>
+            <RunningSimulation robot={robot} simulation={simulation} actions={actions} compact={compact} view={view}>
                 {children}
             </RunningSimulation>
         );
@@ -72,12 +75,14 @@ const RunningSimulation = ({
     actions,
     children,
     compact,
+    view,
 }: {
     robot: { name: string };
     simulation: RobotSimulation;
     actions?: ReactNode;
     children?: ReactNode;
     compact: boolean;
+    view?: ReactNode;
 }) => {
     const { project_id } = useProjectId();
     const stopMutation = useStopSimulation(project_id);
@@ -89,7 +94,7 @@ const RunningSimulation = ({
             <View UNSAFE_className={classes.viewerBar} paddingX='size-150' paddingY='size-75'>
                 <Flex alignItems='center' gap='size-150' wrap>
                     <StatusLight variant='positive' UNSAFE_className={classes.viewerStatus}>
-                        Simulation running
+                        {compact ? 'Running' : 'Simulation running'}
                     </StatusLight>
                     {compact || startedByStudio ? null : (
                         <Text UNSAFE_className={classes.detail}>started by someone else (CLI)</Text>
@@ -125,7 +130,11 @@ const RunningSimulation = ({
                 </Flex>
             </View>
             {/* Through Studio's own address: the simulation's ports may be out of the browser's reach (Docker). */}
-            {simulation.viewer_proxy_url != null ? (
+            {view !== undefined ? (
+                <View flex minHeight={0}>
+                    {view}
+                </View>
+            ) : simulation.viewer_proxy_url != null ? (
                 <iframe
                     className={classes.viewer}
                     src={simulation.viewer_proxy_url}

@@ -147,10 +147,18 @@ interface RuntimeSessionContextValue {
     /** What the provider is loading for the page: the environment, then the dataset and model it was given. */
     loading: SessionPartName | null;
     isLoading: boolean;
+    /**
+     * Until the session has answered and the page's environment has been loaded into it once (or failed to): what
+     * the session lacks is not known yet, so a page shows a neutral placeholder rather than "needs an environment".
+     */
+    isSettling: boolean;
     observations: Channel<SchemaObservationMessage>;
     frame: (key: string) => Channel<Blob>;
     send: (command: Command) => Promise<SchemaAckMessage>;
-    /** Load what the page asked for again, after it was refused (a device a closing session still held, say). */
+    /**
+     * Load what the page asked for again, after it was refused (a device a closing session still held, say). Without a
+     * session (the connection dropped and gave up), open a new one.
+     */
     retry: () => void;
 }
 
@@ -226,7 +234,9 @@ const ProjectRuntimeSession = ({
     const [environmentLoad, setEnvironmentLoad] = useState<EnvironmentLoad | null>(null);
     const latestLoad = useRef<string | null>(null);
     const [attempt, setAttempt] = useState(0);
-    const retry = useCallback(() => setAttempt((previous) => previous + 1), []);
+    const [socketAttempt, setSocketAttempt] = useState(0);
+    /** The session the page's environment was last loaded into (or failed to load into). */
+    const [settledFor, setSettledFor] = useState<string | null>(null);
     const observations = useRef(new Channel<SchemaObservationMessage>()).current;
     const frames = useRef(new Map<string, Channel<Blob>>()).current;
     const pending = useRef(new Map<string, (ack: SchemaAckMessage) => void>()).current;
@@ -246,7 +256,8 @@ const ProjectRuntimeSession = ({
     );
 
     const { sendJsonMessage } = useWebSocket(sessionSocketUrl(project_id), {
-        queryParams: { hz: SESSION_HZ },
+        // A new attempt is a new address, so a socket that gave up reconnecting opens again.
+        queryParams: socketAttempt === 0 ? { hz: SESSION_HZ } : { hz: SESSION_HZ, attempt: socketAttempt },
         // A new socket is a new session; the load effect below loads it again.
         shouldReconnect: () => !sessionClosed.current,
         reconnectAttempts: 5,
@@ -371,6 +382,7 @@ const ProjectRuntimeSession = ({
             }
             if (!cancelled) {
                 setLoading(null);
+                setSettledFor(latestState.current?.session_id ?? null);
             }
         };
         void reload();
@@ -378,6 +390,16 @@ const ProjectRuntimeSession = ({
             cancelled = true;
         };
     }, [environmentKey, dataset_id, modelKey, hasSession, send, attempt]);
+
+    const retry = useCallback(() => {
+        if (latestState.current === null) {
+            sessionClosed.current = false;
+            setSocketAttempt((previous) => previous + 1);
+        } else {
+            setAttempt((previous) => previous + 1);
+        }
+    }, []);
+    const isSettling = state === null || settledFor !== state.session_id;
 
     const draft = useMemo(() => JSON.parse(environmentKey) as SchemaEnvironmentDraft | null, [environmentKey]);
     const value = useMemo(
@@ -389,12 +411,13 @@ const ProjectRuntimeSession = ({
             statuses,
             loading,
             isLoading: loading !== null,
+            isSettling,
             observations,
             frame,
             send,
             retry,
         }),
-        [draft, environmentLoad, state, error, statuses, loading, observations, frame, send, retry]
+        [draft, environmentLoad, state, error, statuses, loading, isSettling, observations, frame, send, retry]
     );
 
     return <RuntimeSessionContext.Provider value={value}>{children}</RuntimeSessionContext.Provider>;

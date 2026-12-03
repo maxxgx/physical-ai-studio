@@ -27,54 +27,125 @@ import { usePartControls } from './workspace/part-controls';
 
 const components = {
     // The workspace's side bar has the Teleoperate switch.
-    follower: (props: IDockviewPanelProps<{ robot_id: string }>) => (
-        <RobotCell follower_id={props.params.robot_id} showTeleop={false} />
+    follower: (props: IDockviewPanelProps<{ robot_id: string; preferModel?: boolean }>) => (
+        <RobotCell
+            follower_id={props.params.robot_id}
+            showTeleop={false}
+            preferModel={props.params.preferModel ?? false}
+        />
     ),
     camera: (props: IDockviewPanelProps<{ camera_id: string }>) => <CameraCell camera_id={props.params.camera_id} />,
 } satisfies IDockviewReactProps['components'];
 
-/** One panel per camera and one for the follower, keeping panels that are still part of the environment. */
-const buildPanels = (api: DockviewApi, environment: SchemaSessionEnvironment) => {
-    const panels = new Set<string>();
+/**
+ * How the dock arranges its panels. ``row``: every panel side by side. ``focus`` (Evaluate): the overview camera
+ * large on the left, the other cameras and the follower stacked on the right, and a simulated follower shown as
+ * Studio's own robot model rather than the simulation's viewer.
+ */
+export type DockLayout = 'row' | 'focus';
 
-    environment.cameras.forEach((camera) => {
-        panels.add(camera.camera_id);
-        if (!api.panels.some((panel) => panel.id === camera.camera_id)) {
-            api.addPanel({
+/** The camera the focus layout makes large: an overview camera if there is one. */
+const mainCamera = (environment: SchemaSessionEnvironment) =>
+    environment.cameras.find((camera) => /overview|top|overhead|scene/i.test(camera.name)) ?? environment.cameras[0];
+
+/** Share of the dock's width the focus layout gives its main camera. */
+const FOCUS_MAIN_SHARE = 0.62;
+
+/** One panel per camera and one for the follower, keeping panels that are still part of the environment. */
+const buildPanels = (api: DockviewApi, environment: SchemaSessionEnvironment, layout: DockLayout) => {
+    const panels = new Set<string>();
+    const has = (id: string) => api.panels.some((panel) => panel.id === id);
+    const isFirstBuild = api.panels.length === 0;
+
+    if (layout === 'focus') {
+        const main = mainCamera(environment);
+        const side = environment.cameras.filter((camera) => camera !== main);
+        let previous: string | null = null;
+        if (main !== undefined) {
+            panels.add(main.camera_id);
+            if (!has(main.camera_id)) {
+                api.addPanel({
+                    id: main.camera_id,
+                    title: main.name,
+                    component: 'camera',
+                    params: { camera_id: main.camera_id },
+                });
+            }
+        }
+        const stack = [
+            ...side.map((camera) => ({
                 id: camera.camera_id,
                 title: camera.name,
                 component: 'camera',
-                params: { camera_id: camera.camera_id },
-                position: { direction: 'left', referencePanel: '' },
+                params: { camera_id: camera.camera_id } as Record<string, unknown>,
+            })),
+            {
+                id: environment.robot_id,
+                title: 'Follower',
+                component: 'follower',
+                params: { robot_id: environment.robot_id, preferModel: true } as Record<string, unknown>,
+            },
+        ];
+        stack.forEach((panel) => {
+            panels.add(panel.id);
+            if (!has(panel.id)) {
+                api.addPanel({
+                    ...panel,
+                    position:
+                        previous !== null
+                            ? { direction: 'below', referencePanel: previous }
+                            : main !== undefined
+                              ? { direction: 'right', referencePanel: main.camera_id }
+                              : undefined,
+                });
+            }
+            previous = panel.id;
+        });
+        if (isFirstBuild && main !== undefined && stack.length > 0 && api.width > 0) {
+            api.getPanel(main.camera_id)?.api.setSize({ width: Math.round(api.width * FOCUS_MAIN_SHARE) });
+        }
+    } else {
+        environment.cameras.forEach((camera) => {
+            panels.add(camera.camera_id);
+            if (!has(camera.camera_id)) {
+                api.addPanel({
+                    id: camera.camera_id,
+                    title: camera.name,
+                    component: 'camera',
+                    params: { camera_id: camera.camera_id },
+                    position: { direction: 'left', referencePanel: '' },
+                });
+            }
+        });
+
+        panels.add(environment.robot_id);
+        if (!has(environment.robot_id)) {
+            api.addPanel({
+                id: environment.robot_id,
+                title: 'Follower',
+                component: 'follower',
+                params: { robot_id: environment.robot_id },
+                position: { direction: 'right', referencePanel: '' },
             });
         }
-    });
-
-    panels.add(environment.robot_id);
-    if (!api.panels.some((panel) => panel.id === environment.robot_id)) {
-        api.addPanel({
-            id: environment.robot_id,
-            title: 'Follower',
-            component: 'follower',
-            params: { robot_id: environment.robot_id },
-            position: { direction: 'right', referencePanel: '' },
-        });
     }
 
     api.panels.filter((panel) => !panels.has(panel.id)).forEach((panel) => api.removePanel(panel));
 };
 
-const SessionDock = ({ environment }: { environment: SchemaSessionEnvironment }) => {
+const SessionDock = ({ environment, layout }: { environment: SchemaSessionEnvironment; layout: DockLayout }) => {
     const api = useRef<DockviewApi>(null);
+    // The layout the dock was built with; a mode switch afterwards keeps the panels where the operator left them.
+    const builtWith = useRef(layout);
 
     const onReady = (event: DockviewReadyEvent) => {
         api.current = event.api;
-        buildPanels(event.api, environment);
+        buildPanels(event.api, environment, builtWith.current);
     };
 
     useEffect(() => {
         if (api.current) {
-            buildPanels(api.current, environment);
+            buildPanels(api.current, environment, builtWith.current);
         }
     }, [environment]);
 
@@ -234,10 +305,12 @@ const FailedSimulationBar = () => {
 
 /** What the environment is doing, or a way to load one when the session has none. */
 const InitializingStatus = ({ cancelHref }: { cancelHref: string }) => {
-    const { state, error, statuses, loading, retry } = useRuntimeSession();
+    const { state, error, statuses, loading, isSettling, retry } = useRuntimeSession();
     const { pendingPart, act } = usePartControls();
     const failure = failureOf(statuses, 'environment');
-    const isIdle = state !== null && state.environment == null && loading === null && pendingPart === null;
+    // Not before the page's environment was loaded once: "no environment" would flash while it loads.
+    const isIdle =
+        state !== null && state.environment == null && loading === null && pendingPart === null && !isSettling;
 
     return (
         <Flex width='100%' height={'100%'} alignItems={'center'} justifyContent={'center'} direction={'column'}>
@@ -326,7 +399,16 @@ const UntilSimulatedFollower = ({
  * waiting for instead; what a mode needs besides is the side bar's to say. Once it has shown
  * the dock, it keeps showing it while the environment fails or reloads.
  */
-export const SessionViewer = ({ toolbar, cancelHref }: { toolbar?: ReactNode; cancelHref: string }) => {
+export const SessionViewer = ({
+    toolbar,
+    cancelHref,
+    layout = 'row',
+}: {
+    toolbar?: ReactNode;
+    cancelHref: string;
+    /** How the dock arranges its panels when it is first built. */
+    layout?: DockLayout;
+}) => {
     const { state, statuses } = useRuntimeSession();
     const environment = state?.environment;
 
@@ -357,7 +439,7 @@ export const SessionViewer = ({ toolbar, cancelHref }: { toolbar?: ReactNode; ca
                     </Suspense>
                     {/* The cells suspend while they load; this keeps that inside the viewer. */}
                     <Suspense fallback={<Loading mode='inline' />}>
-                        <SessionDock environment={environment} />
+                        <SessionDock environment={environment} layout={layout} />
                     </Suspense>
                 </Flex>
             </UntilSimulatedFollower>
