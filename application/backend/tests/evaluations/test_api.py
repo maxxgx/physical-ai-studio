@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from .conftest import Seeded
 
 SCENES: list[dict[str, Any]] = [
-    {"id": "S1", "name": "Near left", "prompt": "Put the battery in the blue box", "expected": "blue box"},
+    {"id": "S1", "name": "Near left", "prompt": "Put the battery in the blue box"},
     {"id": "S2", "name": "Far right", "prompt": "Put the CPU in the green box", "objects": ["CPU"]},
 ]
 
@@ -131,13 +131,9 @@ def test_create_an_evaluation_with_its_schedule_and_read_it_back(client: TestCli
     f, h = (str(model_id) for model_id in seeded.model_ids)
     assert [model["name"] for model in evaluation["models"]] == ["F", "H"]
     assert evaluation["status"] == "planned"
-    assert [o["name"] for o in evaluation["outcomes"]] == [
-        "success",
-        "wrong box",
-        "wrong object",
-        "dropped",
-        "timeout",
-        "human touch",
+    # Without labels, an evaluation still has Timeout: the time limit ends a trial as Fail with it.
+    assert [(label["name"], label["builtin"], label["key"]) for label in evaluation["labels"]] == [
+        ("Timeout", "timeout", None)
     ]
     execution = {"mode": "sync", "request_threshold": 0.5}
     assert evaluation["control"] == {"hz": 30.0, "execution": execution, "grace_s": 3.0}
@@ -182,22 +178,90 @@ def test_an_evaluation_needs_valid_models_dataset_and_scenes(client: TestClient,
     assert missing_export.json()["error_code"] == "model_export_missing"
     twice = [{"model_id": str(seeded.model_ids[0]), "backend": "torch"}] * 2
     assert _evaluation(client, seeded, scene_set, models=twice).status_code == 400
-    assert _evaluation(client, seeded, scene_set, outcomes=[{"name": "meh"}]).status_code == 400
+    for labels in (
+        [{"name": "Slip"}, {"name": "slip"}],  # names are unique, case aside
+        [{"name": "Slip", "key": "d"}, {"name": "Regrasp", "key": "D"}],  # so are keys
+        [{"name": "Slip", "key": "s"}],  # S and F score the trial
+        [{"name": "Slip", "key": "F"}],
+        [{"name": "Slip", "key": "Space"}],
+        [{"name": "  "}],  # a name is required
+    ):
+        assert _evaluation(client, seeded, scene_set, labels=labels).status_code == 400, labels
     assert _evaluation(client, seeded, scene_set, dataset_id=str(seeded.model_ids[0])).status_code == 404
     assert _evaluation(client, seeded, scene_set, environment_id=str(seeded.model_ids[0])).status_code == 404
     empty = client.post(f"/api/projects/{seeded.project_id}/scene-sets", json={"name": "Empty"}).json()
     assert _evaluation(client, seeded, empty).json()["error_code"] == "no_scenes"
 
 
-def test_scoring_needs_a_trial_that_ran_and_one_of_the_outcomes(client: TestClient, seeded: Seeded) -> None:
+def test_scoring_needs_a_trial_that_ran_and_the_evaluations_own_labels(client: TestClient, seeded: Seeded) -> None:
     evaluation = _evaluation(client, seeded, _scene_set(client, seeded)).json()
     trials = f"/api/projects/{seeded.project_id}/evaluations/{evaluation['id']}/trials"
-    assert client.post(f"{trials}/0/outcome", json={"outcome": "success"}).json()["error_code"] == "trial_not_run"
-    assert client.post(f"{trials}/0/outcome", json={"outcome": "great"}).status_code == 400
-    assert client.post(f"{trials}/99/outcome", json={"outcome": "success"}).status_code == 404
+    assert client.post(f"{trials}/0/result", json={"result": "success"}).json()["error_code"] == "trial_not_run"
+    assert client.post(f"{trials}/0/result", json={"result": "great"}).status_code == 400
+    assert client.post(f"{trials}/0/result", json={"result": "aborted"}).status_code == 400
+    other = "00000000-0000-0000-0000-000000000001"
+    unknown = client.post(f"{trials}/0/result", json={"result": "fail", "label_ids": [other]})
+    assert unknown.json()["error_code"] == "unknown_label"
+    assert client.post(f"{trials}/99/result", json={"result": "success"}).status_code == 404
+    assert client.patch(f"{trials}/0", json={"notes": "early"}).json()["error_code"] == "trial_not_run"
     assert client.post(f"{trials}/0/stop").json()["error_code"] == "trial_not_running"
     started = client.post(f"{trials}/0/start", json={"session_id": "gone"})
     assert started.status_code == 404
+
+
+def test_labels_belong_to_each_evaluation_and_are_suggested_from_earlier_ones(
+    client: TestClient, seeded: Seeded
+) -> None:
+    scene_set = _scene_set(client, seeded)
+    base = f"/api/projects/{seeded.project_id}/evaluations"
+    assert client.get(f"{base}/label-suggestions").json() == []
+
+    first = _evaluation(
+        client, seeded, scene_set, labels=[{"name": "Slip", "key": "D"}, {"name": "Regrasp", "color": "teal"}]
+    ).json()
+    slip, regrasp, timeout = first["labels"]
+    assert (slip["name"], slip["key"], slip["color"]) == ("Slip", "d", "blue")  # keys read lowercase
+    assert (regrasp["color"], regrasp["key"]) == ("teal", None)
+    assert (timeout["name"], timeout["builtin"]) == ("Timeout", "timeout")
+
+    # A second evaluation takes copies: renaming its Slip leaves the first evaluation's alone.
+    second = _evaluation(client, seeded, scene_set, labels=[{"name": "Slip"}, {"name": "timeout"}]).json()
+    assert [(label["name"], label["builtin"]) for label in second["labels"]] == [
+        ("Slip", None),
+        ("timeout", "timeout"),  # named like Timeout: it is the evaluation's Timeout, not a second one
+    ]
+    assert second["labels"][0]["id"] != slip["id"]
+    renamed = client.patch(f"{base}/{second['id']}/labels/{second['labels'][0]['id']}", json={"name": "Slipped"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["name"] == "Slipped"
+    assert client.get(f"{base}/{first['id']}").json()["labels"][0]["name"] == "Slip"
+
+    # Suggestions: one per name, case aside, as the latest evaluation has it; how many evaluations use it.
+    suggestions = client.get(f"{base}/label-suggestions").json()
+    assert [(s["name"], s["evaluations"]) for s in suggestions] == [
+        ("Slipped", 1),
+        ("timeout", 2),
+        ("Slip", 1),
+        ("Regrasp", 1),
+    ]
+    assert client.get(f"/api/projects/{seeded.other_project_id}/evaluations/label-suggestions").json() == []
+
+    # Labels added later, and what an evaluation refuses.
+    added = client.post(f"{base}/{first['id']}/labels", json={"name": "Collision", "key": "c"})
+    assert added.status_code == 201, added.text
+    assert added.json()["builtin"] is None
+    assert client.post(f"{base}/{first['id']}/labels", json={"name": "slip"}).json()["error_code"] == "label_exists"
+    taken = client.post(f"{base}/{first['id']}/labels", json={"name": "Bump", "key": "D"})
+    assert taken.json()["error_code"] == "label_key_taken"
+    cleared = client.patch(f"{base}/{first['id']}/labels/{slip['id']}", json={"key": None})
+    assert cleared.json()["key"] is None
+    assert client.patch(f"{base}/{first['id']}/labels/{second['labels'][0]['id']}", json={}).status_code == 404
+    assert [label["name"] for label in client.get(f"{base}/{first['id']}").json()["labels"]] == [
+        "Slip",
+        "Regrasp",
+        "Timeout",
+        "Collision",
+    ]
 
 
 def test_results_of_a_fresh_evaluation_are_empty_cells(client: TestClient, seeded: Seeded) -> None:

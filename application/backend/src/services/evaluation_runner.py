@@ -11,7 +11,7 @@ session's bus, in this order:
 The control starts before the episode because ``set_control`` discards an open episode (an episode records one
 way of driving), so the first moment of the run, before the episode opens, is not recorded.
 
-Stopping (the operator, the time limit, or the outcome of a running trial) sends ``save_episode`` and then
+Stopping (the operator, the time limit, or the result of a running trial) sends ``save_episode`` and then
 ``set_control`` back to teleoperation (or to hold), and records the episode's index on the trial. The model drives
 until the episode is saved, for the same reason. A failed save is kept as the trial's ``error``.
 
@@ -43,7 +43,7 @@ from db.engine import get_async_db_session_ctx
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType, RuntimeSessionCommandError
 from runtime_session.bus import BusRequestError, NoResponderError, command_key
 from runtime_session.dataset import dataset_episodes
-from schemas.evaluation import SceneResetDone, SceneStart
+from schemas.evaluation import SceneResetDone, SceneStart, TrialScore
 from schemas.runtime_session import (
     DiscardEpisodeCommand,
     LoadDatasetCommand,
@@ -54,7 +54,7 @@ from schemas.runtime_session import (
     TeleopControlConfig,
 )
 from services.dataset_service import DatasetService
-from services.evaluation_service import EvaluationService
+from services.evaluation_service import EvaluationService, check_label_ids, timeout_label
 from services.scene_reset import capture_start, follower_joints, move_follower, reset_simulation_objects
 from workers.dataset_worker import RecordingStatus
 
@@ -69,15 +69,7 @@ if TYPE_CHECKING:
 
     from runtime_session.registry import RuntimeSessionRegistry
     from runtime_session.session import RuntimeSession
-    from schemas.evaluation import (
-        Evaluation,
-        EvaluationModel,
-        EvaluationTrial,
-        ObjectsReset,
-        SceneReset,
-        TrialEndedBy,
-        TrialOutcome,
-    )
+    from schemas.evaluation import Evaluation, EvaluationModel, EvaluationTrial, ObjectsReset, SceneReset, TrialEndedBy
     from schemas.runtime_session import SessionModel
 
 _COMMAND_S = 600.0
@@ -414,7 +406,17 @@ class EvaluationRunner:
                 if self._running.get(running.evaluation_id) is not running:
                     return
                 evaluation, trial = await self._read(running.project_id, running.evaluation_id, running.index)
-                await self._stop(evaluation, trial, "time_limit")
+                stopped = await self._stop(evaluation, trial, "time_limit")
+                # Fail + Timeout, at once: the operator corrects it afterwards if need be; ``ended_by`` stays.
+                timeout = timeout_label(evaluation)
+                async with self._db() as db:
+                    await EvaluationService(db).trial_scored(
+                        running.project_id,
+                        evaluation,
+                        stopped,
+                        TrialScore(result="fail"),
+                        add_label_ids=[timeout.id] if timeout is not None else None,
+                    )
         except Exception:
             logger.exception(
                 "Evaluation {} trial {}: stopping at the time limit failed", running.evaluation_id, running.index
@@ -538,26 +540,20 @@ class EvaluationRunner:
             return SceneResetDone(arm=arm, objects=objects, moved_s=round(moved_s, 2))
 
     async def score_trial(
-        self, project_id: UUID, evaluation_id: UUID, index: int, outcome: TrialOutcome
+        self, project_id: UUID, evaluation_id: UUID, index: int, score: TrialScore
     ) -> EvaluationTrial:
-        """Record the operator's score; a running trial is stopped first, its episode saved.
+        """Record the trial's result; a running trial is stopped first, its episode saved.
 
         Raises:
-            EvaluationError: Not one of the evaluation's outcomes (400), or the trial has not run.
+            EvaluationError: A label is not one of the evaluation's (400), or the trial has not run.
         """
         async with self._locks[evaluation_id]:
             evaluation, trial = await self._read(project_id, evaluation_id, index)
-            if outcome.outcome not in {o.name for o in evaluation.outcomes}:
-                names = ", ".join(o.name for o in evaluation.outcomes)
-                raise EvaluationError(
-                    f"{outcome.outcome!r} is not an outcome of this evaluation ({names}).",
-                    error_code="unknown_outcome",
-                    http_status=400,
-                )
+            check_label_ids(evaluation, score.label_ids)
             if trial.status == "running":
                 trial = await self._stop(evaluation, trial, "operator")
             async with self._db() as db:
-                return await EvaluationService(db).trial_scored(project_id, evaluation, trial, outcome)
+                return await EvaluationService(db).trial_scored(project_id, evaluation, trial, score)
 
     async def reset_trial(self, project_id: UUID, evaluation_id: UUID, index: int) -> EvaluationTrial:
         """Back to pending, to run again. A running trial's episode is discarded and the follower handed back."""

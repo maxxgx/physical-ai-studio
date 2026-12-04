@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, ForeignKeyConstraint, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -286,7 +286,6 @@ class EvaluationDB(Base):
     trials_per_scene: Mapped[int] = mapped_column(Integer, nullable=False)
     trial_order: Mapped[str] = mapped_column(String(16), nullable=False)
     time_limit_s: Mapped[float | None] = mapped_column(Float, nullable=True)
-    outcomes: Mapped[list] = mapped_column(JSON, nullable=False)
     control: Mapped[dict] = mapped_column(JSON, nullable=False)
     after_trial: Mapped[str] = mapped_column(String(16), nullable=False)
     environment_id: Mapped[str | None] = mapped_column(
@@ -307,6 +306,28 @@ class EvaluationDB(Base):
         lazy="selectin",
         order_by="EvaluationTrialDB.position",
     )
+    labels: Mapped[list["EvaluationLabelDB"]] = relationship(
+        "EvaluationLabelDB",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="EvaluationLabelDB.position",
+    )
+
+
+class EvaluationLabelDB(Base):
+    """A label of one evaluation; trials carry any number of them. Another evaluation's labels are its own rows."""
+
+    __tablename__ = "evaluation_labels"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True, default=lambda: str(uuid4()))
+    evaluation_id: Mapped[str] = mapped_column(ForeignKey("evaluations.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    """Where the label shows among the evaluation's labels."""
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    color: Mapped[str] = mapped_column(String(16), nullable=False)
+    key: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    builtin: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    """``timeout`` for the label the time limit adds; ``None`` for the operator's own."""
 
 
 class EvaluationTrialDB(Base):
@@ -323,10 +344,10 @@ class EvaluationTrialDB(Base):
     repeat: Mapped[int] = mapped_column(Integer, nullable=False)
     prompt: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
-    outcome: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    grasp_attempts: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    time_to_release_s: Mapped[float | None] = mapped_column(Float, nullable=True)
-    human_touch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    result: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    """``success`` or ``fail`` once scored; an aborted attempt has none (see ``aborts``)."""
+    aborts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    """Attempts of this trial aborted (not scored) before the one it has now."""
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     episode_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ended_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -335,3 +356,25 @@ class EvaluationTrialDB(Base):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     evaluation: Mapped["EvaluationDB"] = relationship("EvaluationDB", back_populates="trials")
+    label_links: Mapped[list["EvaluationTrialLabelDB"]] = relationship(
+        "EvaluationTrialLabelDB", cascade="all, delete-orphan", lazy="selectin"
+    )
+
+
+class EvaluationTrialLabelDB(Base):
+    """A label a trial carries."""
+
+    __tablename__ = "evaluation_trial_labels"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["evaluation_id", "position"],
+            ["evaluation_trials.evaluation_id", "evaluation_trials.position"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    evaluation_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    label_id: Mapped[str] = mapped_column(
+        ForeignKey("evaluation_labels.id", ondelete="CASCADE"), primary_key=True, index=True
+    )

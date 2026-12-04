@@ -19,25 +19,34 @@ from db.schema import ProjectEnvironmentDB
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType
 from repositories.evaluation_repo import EvaluationRepository, SceneSetRepository
 from schemas.evaluation import (
+    LABEL_COLORS,
+    TIMEOUT_LABEL,
     Evaluation,
     EvaluationCreate,
+    EvaluationLabel,
     EvaluationModel,
     EvaluationResults,
     EvaluationSummary,
     EvaluationTrial,
     EvaluationUpdate,
+    LabelColor,
+    LabelSuggestion,
+    LabelUpdate,
+    LabelWrite,
     Scene,
     SceneSet,
     SceneSetWrite,
     SceneStart,
+    TrialAnnotation,
     TrialEndedBy,
-    TrialOutcome,
+    TrialScore,
 )
 from services.evaluation_results import evaluation_results
 from services.evaluation_schedule import build_schedule
 from settings import get_settings
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -254,7 +263,7 @@ class EvaluationService:
             trials_per_scene=create.trials_per_scene,
             order=create.order,
             time_limit_s=create.time_limit_s,
-            outcomes=create.outcomes,
+            labels=evaluation_labels(create.labels),
             control=create.control,
             after_trial=create.after_trial,
             environment_id=create.environment_id,
@@ -354,41 +363,180 @@ class EvaluationService:
         return stopped
 
     async def trial_scored(
-        self, project_id: UUID, evaluation: Evaluation, trial: EvaluationTrial, outcome: TrialOutcome
+        self,
+        project_id: UUID,
+        evaluation: Evaluation,
+        trial: EvaluationTrial,
+        score: TrialScore,
+        *,
+        add_label_ids: list[UUID] | None = None,
     ) -> EvaluationTrial:
-        """Record the operator's score of a stopped (or already scored) trial.
+        """Record the result of a stopped (or already scored) trial, and its labels and note if sent.
+
+        ``add_label_ids`` are added to the labels the trial has (the time limit adds Timeout).
 
         Raises:
-            EvaluationError: Not one of the evaluation's outcomes (400), or the trial has not run.
+            EvaluationError: A label is not one of the evaluation's (400), or the trial has not run.
         """
-        names = [o.name for o in evaluation.outcomes]
-        if outcome.outcome not in names:
-            raise EvaluationError(
-                f"{outcome.outcome!r} is not an outcome of this evaluation ({', '.join(names)}).",
-                error_code="unknown_outcome",
-                http_status=400,
-            )
+        check_label_ids(evaluation, score.label_ids)
         if trial.status not in {"stopped", "scored"}:
             raise EvaluationError(f"Trial {trial.index} has not run yet.", error_code="trial_not_run")
-        scored = trial.model_copy(update={"status": "scored", **outcome.model_dump()})
         repo = self._evaluations(project_id)
-        await repo.save_trial(evaluation.id, scored)
+        await repo.save_trial(evaluation.id, trial.model_copy(update={"status": "scored", "result": score.result}))
+        await repo.set_annotations(
+            evaluation.id, trial.index, label_ids=score.label_ids, add_label_ids=add_label_ids, notes=score.notes
+        )
         others_done = all(t.status == "scored" for t in evaluation.trials if t.index != trial.index)
         if others_done and evaluation.status != "finished":
             await repo.set_fields(evaluation.id, status="finished", finished_at=now())
-        return scored
+        return await self._read_trial(project_id, evaluation.id, trial.index)
+
+    async def annotate_trial(
+        self, project_id: UUID, evaluation_id: UUID, index: int, annotation: TrialAnnotation
+    ) -> EvaluationTrial:
+        """Set the labels or note of a trial that runs or ran; it keeps running, and keeps its result.
+
+        Raises:
+            EvaluationError: A label is not one of the evaluation's (400), or the trial has not started.
+        """
+        evaluation, trial = await self.trial(project_id, evaluation_id, index)
+        check_label_ids(evaluation, annotation.label_ids)
+        if trial.status == "pending":
+            raise EvaluationError(f"Trial {index} has not started.", error_code="trial_not_run")
+        await self._evaluations(project_id).set_annotations(
+            evaluation_id, index, label_ids=annotation.label_ids, notes=annotation.notes
+        )
+        return await self._read_trial(project_id, evaluation_id, index)
+
+    async def _read_trial(self, project_id: UUID, evaluation_id: UUID, index: int) -> EvaluationTrial:
+        return (await self.trial(project_id, evaluation_id, index))[1]
+
+    # Labels
+
+    async def add_label(self, project_id: UUID, evaluation_id: UUID, write: LabelWrite) -> EvaluationLabel:
+        """Add a label to one evaluation.
+
+        Raises:
+            EvaluationError: Its name or key is taken in the evaluation (400).
+        """
+        evaluation = await self.get_evaluation(project_id, evaluation_id)
+        label = evaluation_labels([write], taken=evaluation.labels, with_timeout=False)[0]
+        if timeout_label(evaluation) is not None:
+            label = label.model_copy(update={"builtin": None})
+        _check_unique(evaluation.labels, label)
+        await self._evaluations(project_id).add_label(evaluation_id, label)
+        return label
+
+    async def update_label(
+        self, project_id: UUID, evaluation_id: UUID, label_id: UUID, update: LabelUpdate
+    ) -> EvaluationLabel:
+        """Rename one evaluation's label, or change its colour or key; other evaluations' labels never change.
+
+        Raises:
+            ResourceNotFoundError: The evaluation has no such label.
+            EvaluationError: The new name or key is taken in the evaluation (400).
+        """
+        evaluation = await self.get_evaluation(project_id, evaluation_id)
+        label = next((label for label in evaluation.labels if label.id == label_id), None)
+        if label is None:
+            raise ResourceNotFoundError(ResourceType.EVALUATION_LABEL, label_id)
+        changes = update.model_dump(include=update.model_fields_set)
+        if changes.get("name") is None:
+            changes.pop("name", None)
+        if changes.get("color") is None:
+            changes.pop("color", None)
+        updated = label.model_copy(update=changes)
+        _check_unique([other for other in evaluation.labels if other.id != label_id], updated)
+        await self._evaluations(project_id).update_label(evaluation_id, updated)
+        return updated
+
+    async def label_suggestions(self, project_id: UUID) -> list[LabelSuggestion]:
+        """The labels of the project's evaluations, one per name (case aside), as the latest evaluation had it."""
+        suggestions: dict[str, LabelSuggestion] = {}
+        seen: dict[str, set[str]] = {}
+        for label, evaluation_id in await self._evaluations(project_id).project_labels():
+            name = label.name.casefold()
+            if name not in suggestions:
+                suggestions[name] = LabelSuggestion(name=label.name, color=label.color, key=label.key, evaluations=0)
+            seen.setdefault(name, set()).add(evaluation_id)
+            suggestions[name].evaluations = len(seen[name])
+        return list(suggestions.values())
 
     async def trial_reset(self, project_id: UUID, evaluation_id: UUID, trial: EvaluationTrial) -> EvaluationTrial:
-        """Back to pending, to run again; an episode it recorded stays in the dataset, no longer linked."""
+        """Back to pending, to run again; an episode it recorded stays in the dataset, no longer linked.
+
+        An attempt that ran and was not scored (aborted, or interrupted when its session closed) counts in
+        ``aborts``; its labels and note go with it.
+        """
+        aborted = trial.status in {"running", "stopped"} and trial.result is None
         pending = EvaluationTrial(
             index=trial.index,
             model_id=trial.model_id,
             scene_id=trial.scene_id,
             repeat=trial.repeat,
             prompt=trial.prompt,
+            aborts=trial.aborts + aborted,
         )
-        await self._evaluations(project_id).save_trial(evaluation_id, pending)
+        repo = self._evaluations(project_id)
+        await repo.save_trial(evaluation_id, pending)
+        await repo.set_annotations(evaluation_id, trial.index, label_ids=[], notes="")
         return pending
+
+
+def evaluation_labels(
+    writes: list[LabelWrite], *, taken: Sequence[EvaluationLabel] = (), with_timeout: bool = True
+) -> list[EvaluationLabel]:
+    """New labels for an evaluation: the next free colours where none is given, and Timeout if none has its name."""
+    used: list[LabelColor] = [label.color for label in taken]
+    labels: list[EvaluationLabel] = []
+    for write in writes:
+        color = write.color or _next_color(used)
+        used.append(color)
+        timeout = write.name.casefold() == TIMEOUT_LABEL.casefold()
+        labels.append(
+            EvaluationLabel(
+                id=uuid4(), name=write.name, color=color, key=write.key, builtin="timeout" if timeout else None
+            )
+        )
+    if with_timeout and not any(label.builtin == "timeout" for label in labels):
+        labels.append(EvaluationLabel(id=uuid4(), name=TIMEOUT_LABEL, color="gray", builtin="timeout"))
+    return labels
+
+
+def _next_color(used: list[LabelColor]) -> LabelColor:
+    """The palette's least used colour, the first of those."""
+    return min(LABEL_COLORS, key=lambda color: (used.count(color), LABEL_COLORS.index(color)))
+
+
+def timeout_label(evaluation: Evaluation) -> EvaluationLabel | None:
+    """The label the time limit adds, if the evaluation has one."""
+    return next((label for label in evaluation.labels if label.builtin == "timeout"), None)
+
+
+def check_label_ids(evaluation: Evaluation, label_ids: list[UUID] | None) -> None:
+    """Raises:
+    EvaluationError: A label is not one of the evaluation's (400).
+    """
+    unknown = set(label_ids or []) - {label.id for label in evaluation.labels}
+    if unknown:
+        raise EvaluationError(
+            f"Not labels of this evaluation: {', '.join(sorted(map(str, unknown)))}.",
+            error_code="unknown_label",
+            http_status=400,
+        )
+
+
+def _check_unique(others: list[EvaluationLabel], label: EvaluationLabel) -> None:
+    if any(other.name.casefold() == label.name.casefold() for other in others):
+        raise EvaluationError(
+            f"This evaluation has a label {label.name!r} already.", error_code="label_exists", http_status=400
+        )
+    if label.key is not None and any(other.key == label.key for other in others):
+        raise EvaluationError(
+            f"Key {label.key.upper()} toggles another label of this evaluation.",
+            error_code="label_key_taken",
+            http_status=400,
+        )
 
 
 def _photos(scenes: list[Scene]) -> set[str]:

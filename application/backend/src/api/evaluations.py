@@ -24,16 +24,21 @@ from schemas.evaluation import (
     CapturePhoto,
     Evaluation,
     EvaluationCreate,
+    EvaluationLabel,
     EvaluationResults,
     EvaluationSummary,
     EvaluationTrial,
     EvaluationUpdate,
+    LabelSuggestion,
+    LabelUpdate,
+    LabelWrite,
     SceneReset,
     SceneResetDone,
     SceneSet,
     SceneSetWrite,
     SceneStart,
-    TrialOutcome,
+    TrialAnnotation,
+    TrialScore,
     TrialStart,
 )
 from services.evaluation_runner import EvaluationRunner
@@ -181,6 +186,15 @@ async def create_evaluation(
     return await service.create_evaluation(project_id, evaluation, models, datasets)
 
 
+@evaluations.get("/label-suggestions")
+async def get_label_suggestions(project_id: UUID, service: EvaluationServiceDep) -> list[LabelSuggestion]:
+    """The labels the project's evaluations have, one per name, the latest evaluation's first: setup offers them.
+
+    Each evaluation keeps its own copy of the labels it takes; there is no project list of labels to manage.
+    """
+    return await service.label_suggestions(project_id)
+
+
 @evaluations.get("/{evaluation_id}")
 async def get_evaluation(
     project_id: UUID, evaluation_id: UUID, service: EvaluationServiceDep, runner: EvaluationRunnerDep
@@ -235,12 +249,39 @@ async def stop_trial(project_id: UUID, evaluation_id: UUID, index: int, runner: 
     return await runner.stop_trial(project_id, evaluation_id, index)
 
 
-@evaluations.post("/{evaluation_id}/trials/{index}/outcome")
+@evaluations.post("/{evaluation_id}/trials/{index}/result")
 async def score_trial(
-    project_id: UUID, evaluation_id: UUID, index: int, outcome: TrialOutcome, runner: EvaluationRunnerDep
+    project_id: UUID, evaluation_id: UUID, index: int, score: TrialScore, runner: EvaluationRunnerDep
 ) -> EvaluationTrial:
-    """Score the trial; a running one is stopped first. Scoring again replaces the score."""
-    return await runner.score_trial(project_id, evaluation_id, index, outcome)
+    """Score the trial Success or Fail, with its labels and note if sent; a running one is stopped first.
+
+    Scoring again replaces the result, so a trial's result, labels and note can be corrected afterwards.
+    """
+    return await runner.score_trial(project_id, evaluation_id, index, score)
+
+
+@evaluations.patch("/{evaluation_id}/trials/{index}")
+async def annotate_trial(
+    project_id: UUID, evaluation_id: UUID, index: int, annotation: TrialAnnotation, service: EvaluationServiceDep
+) -> EvaluationTrial:
+    """Set the labels or note of a trial that runs or ran. A running trial keeps running; a result stays."""
+    return await service.annotate_trial(project_id, evaluation_id, index, annotation)
+
+
+@evaluations.post("/{evaluation_id}/labels", status_code=status.HTTP_201_CREATED)
+async def add_label(
+    project_id: UUID, evaluation_id: UUID, label: LabelWrite, service: EvaluationServiceDep
+) -> EvaluationLabel:
+    """Add a label to this evaluation."""
+    return await service.add_label(project_id, evaluation_id, label)
+
+
+@evaluations.patch("/{evaluation_id}/labels/{label_id}")
+async def update_label(
+    project_id: UUID, evaluation_id: UUID, label_id: UUID, update: LabelUpdate, service: EvaluationServiceDep
+) -> EvaluationLabel:
+    """Rename this evaluation's label, or change its colour or key. Other evaluations keep their own labels."""
+    return await service.update_label(project_id, evaluation_id, label_id, update)
 
 
 @evaluations.post("/{evaluation_id}/trials/{index}/reset")

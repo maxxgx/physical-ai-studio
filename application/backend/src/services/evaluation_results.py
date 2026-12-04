@@ -1,6 +1,9 @@
-"""Success per model and scene, and per model, with a Wilson score interval.
+"""Success per model and scene, and per model, with a Wilson score interval; and the trials carrying each label.
 
-Only scored trials count. With a handful of trials per cell a normal-approximation interval is useless (it
+Only scored trials count: an aborted attempt is not a test of the model, so it is counted apart (``aborted``) and
+never in the denominator ("8/10 succeeded · 2 aborted").
+
+With a handful of trials per cell a normal-approximation interval is useless (it
 collapses to a point at 0/5 or 5/5); the Wilson interval stays inside [0, 1] and is honest about small n.
 """
 
@@ -35,12 +38,17 @@ def wilson_interval(successes: int, n: int, z: float = Z_95) -> tuple[float, flo
     return max(0.0, centre - half), min(1.0, centre + half)
 
 
-def _stats(trials: Iterable[EvaluationTrial], successful: set[str]) -> SuccessStats:
+def _aborted(trial: EvaluationTrial) -> int:
+    """Attempts of the trial aborted: run again after an abort, or stopped by a closed session and not scored."""
+    interrupted = trial.status == "stopped" and trial.ended_by == "session_closed" and trial.result is None
+    return trial.aborts + interrupted
+
+
+def _stats(trials: Iterable[EvaluationTrial]) -> SuccessStats:
     trials = list(trials)
-    scored = [trial for trial in trials if trial.status == "scored" and trial.outcome is not None]
-    successes = sum(trial.outcome in successful for trial in scored)
+    scored = [trial for trial in trials if trial.status == "scored" and trial.result is not None]
+    successes = sum(trial.result == "success" for trial in scored)
     interval = wilson_interval(successes, len(scored))
-    times = [trial.time_to_release_s for trial in scored if trial.time_to_release_s is not None]
     return SuccessStats(
         n=len(scored),
         successes=successes,
@@ -48,20 +56,19 @@ def _stats(trials: Iterable[EvaluationTrial], successful: set[str]) -> SuccessSt
         ci_low=interval[0] if interval else None,
         ci_high=interval[1] if interval else None,
         planned=len(trials),
-        outcomes=dict(Counter(trial.outcome for trial in scored if trial.outcome is not None)),
-        mean_time_to_release_s=sum(times) / len(times) if times else None,
+        aborted=sum(_aborted(trial) for trial in trials),
+        labels=dict(Counter(str(label_id) for trial in scored for label_id in set(trial.label_ids))),
     )
 
 
 def evaluation_results(evaluation: Evaluation) -> EvaluationResults:
     """Success per model and scene, and per model over every scene."""
-    successful = {outcome.name for outcome in evaluation.outcomes if outcome.success}
     cells = [
         ModelSceneResult(
             model_id=model.model_id,
             scene_id=scene.id,
             **_stats(
-                (t for t in evaluation.trials if t.model_id == model.model_id and t.scene_id == scene.id), successful
+                t for t in evaluation.trials if t.model_id == model.model_id and t.scene_id == scene.id
             ).model_dump(),
         )
         for model in evaluation.models
@@ -71,7 +78,7 @@ def evaluation_results(evaluation: Evaluation) -> EvaluationResults:
         ModelResult(
             model_id=model.model_id,
             name=model.name,
-            **_stats((t for t in evaluation.trials if t.model_id == model.model_id), successful).model_dump(),
+            **_stats(t for t in evaluation.trials if t.model_id == model.model_id).model_dump(),
         )
         for model in evaluation.models
     ]

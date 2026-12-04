@@ -23,12 +23,14 @@ from schemas.dataset import Dataset
 from schemas.evaluation import (
     EvaluationCreate,
     EvaluationModel,
+    LabelWrite,
     Scene,
     SceneReset,
     SceneSetWrite,
     SceneStart,
     SimObjectPose,
-    TrialOutcome,
+    TrialAnnotation,
+    TrialScore,
 )
 from schemas.runtime_session import DiscardEpisodeCommand, ModelControlConfig, StartEpisodeCommand, TeleopControlConfig
 from services.dataset_service import DatasetService
@@ -131,7 +133,10 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
     session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
 ) -> None:
     await session.load_environment(make_environment())
-    evaluation = await _evaluation(db_factory, seeded)
+    evaluation = await _evaluation(
+        db_factory, seeded, labels=[LabelWrite(name="Slip", key="d"), LabelWrite(name="Regrasp")]
+    )
+    slip, regrasp, timeout = (label.id for label in evaluation.labels)
     f, h = seeded.model_ids
 
     started = await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
@@ -149,11 +154,18 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
     start = session.store.read("state").value[0]
     await _until(lambda: session.store.read("state").value[0] > start + 3)
 
-    scored = await runner.score_trial(
-        seeded.project_id, evaluation.id, 0, TrialOutcome(outcome="success", grasp_attempts=1, time_to_release_s=4.5)
-    )
-    assert (scored.status, scored.outcome, scored.grasp_attempts) == ("scored", "success", 1)
-    assert scored.time_to_release_s == 4.5
+    # A label tapped while the model drives: the trial keeps running and recording.
+    async with db_factory() as db:
+        tapped = await EvaluationService(db).annotate_trial(
+            seeded.project_id, evaluation.id, 0, TrialAnnotation(label_ids=[slip])
+        )
+    assert (tapped.status, tapped.label_ids, tapped.result) == ("running", [slip], None)
+    assert runner.running_trial(evaluation.id) == 0
+    assert session.state().dataset.is_recording
+
+    # S: Success ends model control at once and saves; the label stays.
+    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success"))
+    assert (scored.status, scored.result, scored.label_ids) == ("scored", "success", [slip])
     assert (scored.episode_index, scored.ended_by, scored.error) == (0, "operator", None)
     assert session.state().control == TeleopControlConfig()
     await _until(lambda: not session.state().dataset.is_recording)
@@ -165,9 +177,14 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
     assert session.state().model.model_id == h
     await asyncio.sleep(0.3)
     stopped = await runner.stop_trial(seeded.project_id, evaluation.id, 1)
-    assert (stopped.status, stopped.episode_index, stopped.outcome) == ("stopped", 1, None)
+    assert (stopped.status, stopped.episode_index, stopped.result) == ("stopped", 1, None)
     assert session.state().control == TeleopControlConfig()
-    await runner.score_trial(seeded.project_id, evaluation.id, 1, TrialOutcome(outcome="wrong box", human_touch=True))
+    await runner.score_trial(
+        seeded.project_id,
+        evaluation.id,
+        1,
+        TrialScore(result="fail", label_ids=[regrasp, slip], notes="Bumped the box"),
+    )
 
     events = _log(seeded)
     assert [event["task"] for event in events if event["event"] == "first_frame"] == [PROMPT, PROMPT]
@@ -176,10 +193,28 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
     done = await _read(db_factory, seeded, evaluation)
     assert (done.status, done.n_scored) == ("finished", 2)
     assert done.started_at is not None and done.finished_at is not None
-    assert done.trials[1].human_touch
+    # Labels read in the evaluation's order, whatever order they were sent in.
+    assert (done.trials[1].result, done.trials[1].label_ids, done.trials[1].notes) == (
+        "fail",
+        [slip, regrasp],
+        "Bumped the box",
+    )
+    # The editor corrects a trial by its index: result, labels and note at once.
+    async with db_factory() as db:
+        corrected = await EvaluationService(db).trial_scored(
+            seeded.project_id, done, done.trials[0], TrialScore(result="fail", label_ids=[], notes="Fell out after")
+        )
+    assert (corrected.result, corrected.label_ids, corrected.notes, corrected.episode_index) == (
+        "fail",
+        [],
+        "Fell out after",
+        0,
+    )
     async with db_factory() as db:
         results = await EvaluationService(db).results(seeded.project_id, evaluation.id)
-    assert [(m.name, m.n, m.successes) for m in results.models] == [("F", 1, 1), ("H", 1, 0)]
+    assert [(m.name, m.n, m.successes) for m in results.models] == [("F", 1, 0), ("H", 1, 0)]
+    assert results.models[1].labels == {str(slip): 1, str(regrasp): 1}
+    assert str(timeout) not in results.models[1].labels
 
 
 async def test_the_time_limit_saves_the_episode_and_hands_back(
@@ -190,14 +225,18 @@ async def test_the_time_limit_saves_the_episode_and_hands_back(
     await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
     assert isinstance(session.state().control, ModelControlConfig)
 
+    timeout = evaluation.labels[-1]
+    assert (timeout.name, timeout.builtin) == ("Timeout", "timeout")
     await _until(lambda: runner.running_trial(evaluation.id) is None, within=15)
+    await asyncio.sleep(0.2)  # scored right after it stops
     trial = (await _read(db_factory, seeded, evaluation)).trials[0]
-    assert (trial.status, trial.ended_by, trial.episode_index) == ("stopped", "time_limit", 0)
+    assert (trial.status, trial.ended_by, trial.episode_index) == ("scored", "time_limit", 0)
+    assert (trial.result, trial.label_ids) == ("fail", [timeout.id])
     assert session.state().control is None
     assert (trial.ended_at - trial.started_at).total_seconds() >= 1.0
-    # The operator scores it afterwards.
-    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialOutcome(outcome="timeout"))
-    assert scored.outcome == "timeout"
+    # The operator corrects it afterwards; that the time ran out stays on the trial.
+    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", label_ids=[]))
+    assert (scored.result, scored.label_ids, scored.ended_by) == ("success", [], "time_limit")
 
 
 async def test_reset_discards_the_running_episode_and_the_trial_can_run_again(
@@ -206,9 +245,16 @@ async def test_reset_discards_the_running_episode_and_the_trial_can_run_again(
     await session.load_environment(make_environment())
     evaluation = await _evaluation(db_factory, seeded)
     await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    async with db_factory() as db:
+        await EvaluationService(db).annotate_trial(
+            seeded.project_id, evaluation.id, 0, TrialAnnotation(label_ids=[evaluation.labels[0].id], notes="x")
+        )
     await asyncio.sleep(0.2)
+    # Abort (Esc): not scored, counted apart, and run again; its labels and note go with the attempt.
     reset = await runner.reset_trial(seeded.project_id, evaluation.id, 0)
-    assert (reset.status, reset.started_at) == ("pending", None)
+    assert (reset.status, reset.started_at, reset.result, reset.aborts) == ("pending", None, None, 1)
+    read = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert (read.label_ids, read.notes, read.aborts) == ([], "", 1)
     assert session.state().control == TeleopControlConfig()
     await _until(lambda: not session.state().dataset.is_recording)
     assert session.state().dataset.episodes_recorded == 0
@@ -216,7 +262,12 @@ async def test_reset_discards_the_running_episode_and_the_trial_can_run_again(
 
     await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
     await asyncio.sleep(0.2)
-    assert (await runner.stop_trial(seeded.project_id, evaluation.id, 0)).episode_index == 0
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success"))
+    async with db_factory() as db:
+        results = await EvaluationService(db).results(seeded.project_id, evaluation.id)
+    # 1/1 succeeded · 1 aborted: the aborted attempt is not in the denominator.
+    assert (results.models[0].n, results.models[0].successes, results.models[0].aborted) == (1, 1, 1)
+    assert (await _read(db_factory, seeded, evaluation)).trials[0].episode_index == 0
 
 
 async def test_a_trial_refuses_to_start_where_it_would_lose_or_mix_work(
@@ -255,7 +306,9 @@ async def test_a_trial_refuses_to_start_where_it_would_lose_or_mix_work(
         await runner.start_trial(seeded.project_id, evaluation.id, 1, session.id)
     assert refused.value.error_code == "trial_running"
     with pytest.raises(EvaluationError) as refused:
-        await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialOutcome(outcome="nope"))
+        await runner.score_trial(
+            seeded.project_id, evaluation.id, 0, TrialScore(result="fail", label_ids=[seeded.other_project_id])
+        )
     assert refused.value.http_status == 400
     assert runner.running_trial(evaluation.id) == 0  # a bad score does not stop the trial
 
@@ -303,8 +356,12 @@ async def test_a_trial_whose_session_closes_is_stopped_as_interrupted_at_once(
     trial = read.trials[0]
     assert (trial.status, trial.ended_by, trial.episode_index) == ("stopped", "session_closed", None)
     assert "not saved" in trial.error
-    # Prepare retry: the trial runs again, unscored.
-    assert (await runner.reset_trial(seeded.project_id, evaluation.id, 0)).status == "pending"
+    async with db_factory() as db:
+        interrupted = await EvaluationService(db).results(seeded.project_id, evaluation.id)
+    assert (interrupted.models[0].n, interrupted.models[0].aborted) == (0, 1)
+    # Prepare retry: the trial runs again; the interrupted attempt counts as aborted.
+    retried = await runner.reset_trial(seeded.project_id, evaluation.id, 0)
+    assert (retried.status, retried.aborts) == ("pending", 1)
 
 
 async def test_the_first_trial_keeps_the_scene_start_pose_and_reset_scene_moves_the_arm_back(
@@ -321,7 +378,7 @@ async def test_the_first_trial_keeps_the_scene_start_pose_and_reset_scene_moves_
     # The model drives the arm away from where the trial started.
     first = next(iter(start))
     await _until(lambda: follower_joints(session.store)[first] > start[first] + 3)
-    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialOutcome(outcome="timeout"))
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail"))
     assert session.state().control is None
 
     calls: list[tuple[str, str, object]] = []

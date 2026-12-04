@@ -11,10 +11,10 @@ Field names follow the library's ``TaskResult`` where they fit, except that ``su
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from schemas.base import BaseIDModel, UTCDatetime
 from schemas.model_export import VariantId
@@ -24,22 +24,80 @@ SceneId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$", description="S
 PhotoId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}\.(jpg|png)$", description="A stored scene photo")]
 
 
-class Outcome(BaseModel):
-    """One way a trial can end, as the operator taps it."""
+LabelColor = Literal["blue", "orange", "purple", "teal", "red", "green", "yellow", "gray"]
+"""A label's colour, from the run screen's palette; the label always shows its name too."""
 
-    name: Annotated[str, Field(min_length=1, max_length=64)]
-    success: bool = False
-    """Whether this outcome counts as a success in the results."""
+LABEL_COLORS: tuple[LabelColor, ...] = get_args(LabelColor)
+
+RESERVED_LABEL_KEYS = frozenset({"s", "f"})
+"""The run screen scores with S (Success) and F (Fail); Space starts a trial and Esc aborts one."""
+
+TIMEOUT_LABEL = "Timeout"
+"""The label every evaluation has: the time limit ends a trial as Fail with it."""
+
+LabelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
 
-DEFAULT_OUTCOMES: list[Outcome] = [
-    Outcome(name="success", success=True),
-    Outcome(name="wrong box"),
-    Outcome(name="wrong object"),
-    Outcome(name="dropped"),
-    Outcome(name="timeout"),
-    Outcome(name="human touch"),
-]
+def _label_key(key: object) -> object:
+    """A label's key, lowercase; ``None`` for none."""
+    if key is None or key == "":
+        return None
+    if not isinstance(key, str) or len(key) != 1 or not key.isascii() or not key.isalnum():
+        raise ValueError("A label's key is one letter or digit")
+    if key.lower() in RESERVED_LABEL_KEYS:
+        raise ValueError(f"{key.upper()} scores the trial; pick another key")
+    return key.lower()
+
+
+class LabelWrite(BaseModel):
+    """A label for an evaluation, as setup sends it: only the name is required."""
+
+    name: LabelName
+    color: LabelColor | None = Field(None, description="Left out, the next colour of the palette")
+    key: str | None = Field(
+        None, description="A letter or digit that toggles the label on the running trial; not S or F"
+    )
+
+    _valid_key = field_validator("key", mode="before")(_label_key)
+
+
+class LabelUpdate(BaseModel):
+    """Rename a label of one evaluation, or change its colour or key; other evaluations keep theirs."""
+
+    name: LabelName | None = None
+    color: LabelColor | None = None
+    key: str | None = Field(None, description="Null or empty removes the key; left out, it is kept")
+
+    _valid_key = field_validator("key", mode="before")(_label_key)
+
+
+class EvaluationLabel(BaseModel):
+    id: UUID
+    name: str
+    color: LabelColor
+    key: str | None = None
+    builtin: Literal["timeout"] | None = None
+    """``timeout``: the label the time limit adds; it can be renamed like any other."""
+
+
+class LabelSuggestion(BaseModel):
+    """A label the project's earlier evaluations used, by name (case aside), as the latest of them had it."""
+
+    name: str
+    color: LabelColor
+    key: str | None = None
+    evaluations: int
+    """How many of the project's evaluations have a label of this name."""
+
+
+def _check_labels(labels: list[LabelWrite]) -> list[LabelWrite]:
+    names = [label.name.casefold() for label in labels]
+    if len(set(names)) != len(names):
+        raise ValueError("Label names must be unique within an evaluation")
+    keys = [label.key for label in labels if label.key is not None]
+    if len(set(keys)) != len(keys):
+        raise ValueError("Two labels have the same key")
+    return labels
 
 
 def _new_scene_id() -> str:
@@ -82,7 +140,6 @@ class Scene(BaseModel):
     id: SceneId = Field(default_factory=_new_scene_id)
     name: Annotated[str, Field(min_length=1, max_length=255)]
     prompt: Annotated[str, Field(min_length=1, max_length=1000, description="The task the model is given")]
-    expected: Annotated[str, Field(max_length=1000, description="What counts as done, e.g. the box")] = ""
     objects: list[Annotated[str, Field(max_length=255)]] = Field(default_factory=list)
     photo: PhotoId | None = Field(
         None,
@@ -186,9 +243,12 @@ EvaluationStatus = Literal["planned", "running", "finished"]
 
 TrialStatus = Literal["pending", "running", "stopped", "scored"]
 """``pending``; ``running`` (the model drives, the episode records); ``stopped`` (the episode was saved or lost,
-waiting for the outcome); ``scored``."""
+waiting for its result); ``scored`` (it has a result)."""
 
 TrialEndedBy = Literal["operator", "time_limit", "session_closed", "reset"]
+
+TrialResult = Literal["success", "fail"]
+"""What the operator scores a trial. Aborting a trial is not a result: an aborted attempt is not scored."""
 
 
 class EvaluationCreate(BaseModel):
@@ -198,8 +258,9 @@ class EvaluationCreate(BaseModel):
     trials_per_scene: Annotated[int, Field(ge=1, le=100, description="Trials of each model on each scene")] = 1
     order: ScheduleOrder = "blocked"
     time_limit_s: Annotated[float | None, Field(gt=0, le=3600)] = 60
-    outcomes: Annotated[list[Outcome], Field(min_length=1, max_length=32)] = Field(
-        default_factory=lambda: [outcome.model_copy() for outcome in DEFAULT_OUTCOMES]
+    labels: Annotated[list[LabelWrite], Field(max_length=32)] = Field(
+        default_factory=list,
+        description=f"The labels trials can carry; {TIMEOUT_LABEL!r} is added if no label has that name",
     )
     control: EvaluationControl = EvaluationControl()
     after_trial: AfterTrial = "teleop"
@@ -216,15 +277,10 @@ class EvaluationCreate(BaseModel):
             raise ValueError("A model can be evaluated only once per evaluation")
         return models
 
-    @field_validator("outcomes")
+    @field_validator("labels")
     @classmethod
-    def _valid_outcomes(cls, outcomes: list[Outcome]) -> list[Outcome]:
-        names = [outcome.name for outcome in outcomes]
-        if len(set(names)) != len(names):
-            raise ValueError("Outcome names must be unique")
-        if not any(outcome.success for outcome in outcomes):
-            raise ValueError("At least one outcome must count as a success")
-        return outcomes
+    def _valid_labels(cls, labels: list[LabelWrite]) -> list[LabelWrite]:
+        return _check_labels(labels)
 
 
 class EvaluationUpdate(BaseModel):
@@ -242,11 +298,13 @@ class EvaluationTrial(BaseModel):
     """Which trial of this model on this scene (0-based)."""
     prompt: str
     status: TrialStatus = "pending"
-    outcome: str | None = None
-    grasp_attempts: int | None = None
-    time_to_release_s: float | None = None
-    human_touch: bool = False
+    result: TrialResult | None = None
+    """Set when the trial is scored; an aborted attempt has none."""
+    label_ids: list[UUID] = Field(default_factory=list)
+    """The evaluation's labels this trial carries, in the evaluation's label order."""
     notes: str = ""
+    aborts: int = 0
+    """Attempts of this trial that were aborted (not scored) and run again."""
     episode_index: int | None = None
     """The episode in the evaluation's dataset. It shows in the dataset once the session unloads the dataset."""
     ended_by: TrialEndedBy | None = None
@@ -266,7 +324,7 @@ class EvaluationSummary(BaseIDModel):
     trials_per_scene: int
     order: ScheduleOrder
     time_limit_s: float | None
-    outcomes: list[Outcome]
+    labels: list[EvaluationLabel]
     control: EvaluationControl
     after_trial: AfterTrial
     environment_id: UUID | None
@@ -301,12 +359,19 @@ class TrialStart(BaseModel):
     session_id: str = Field(description="The live runtime session to run the trial in")
 
 
-class TrialOutcome(BaseModel):
-    outcome: str = Field(description="One of the evaluation's outcome names")
-    grasp_attempts: Annotated[int | None, Field(ge=0, le=1000)] = None
-    time_to_release_s: Annotated[float | None, Field(ge=0, le=36000)] = None
-    human_touch: bool = False
-    notes: str = ""
+class TrialScore(BaseModel):
+    """Score a trial: its result, and (if sent) its labels and note."""
+
+    result: TrialResult
+    label_ids: list[UUID] | None = Field(None, description="Left out, the trial keeps the labels it has")
+    notes: Annotated[str | None, Field(max_length=5000)] = Field(None, description="Left out, the note is kept")
+
+
+class TrialAnnotation(BaseModel):
+    """Labels and a note on a trial that runs or ran, without stopping or scoring it."""
+
+    label_ids: list[UUID] | None = Field(None, description="Every label the trial carries; left out, kept")
+    notes: Annotated[str | None, Field(max_length=5000)] = None
 
 
 class SuccessStats(BaseModel):
@@ -320,8 +385,10 @@ class SuccessStats(BaseModel):
     """The Wilson score interval at 95 %."""
     planned: int
     """Trials in the schedule, scored or not."""
-    outcomes: dict[str, int] = Field(default_factory=dict)
-    mean_time_to_release_s: float | None = None
+    aborted: int = 0
+    """Attempts aborted (not scored); never part of ``n``."""
+    labels: dict[str, int] = Field(default_factory=dict)
+    """Scored trials carrying each label, by label id (a trial counts once per label)."""
 
 
 class ModelSceneResult(SuccessStats):

@@ -44,7 +44,7 @@ def test_every_model_gets_the_same_trials_on_every_scene_and_the_scene_prompt() 
                 mine = [t for t in trials if t.scene_id == scene.id and t.model_id == model]
                 assert sorted(t.repeat for t in mine) == [0, 1, 2, 3]
                 assert {t.prompt for t in mine} == {scene.prompt}
-        assert all(trial.status == "pending" and trial.outcome is None for trial in trials)
+        assert all(trial.status == "pending" and trial.result is None and trial.label_ids == [] for trial in trials)
 
 
 def test_the_schedule_is_deterministic() -> None:

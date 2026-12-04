@@ -22,6 +22,7 @@ class ResourceType(StrEnum):
     SCENE_PHOTO = "Scene photo"
     EVALUATION = "Evaluation"
     EVALUATION_TRIAL = "Evaluation trial"
+    EVALUATION_LABEL = "Evaluation label"
 
 
 class BaseException(Exception):
