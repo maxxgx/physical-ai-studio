@@ -347,7 +347,7 @@ class EvaluationService:
             }
         )
         repo = self._evaluations(project_id)
-        await repo.save_trial(evaluation.id, started)
+        started.revision = await repo.save_trial(evaluation.id, started)
         if evaluation.status == "planned":
             await repo.set_fields(evaluation.id, status="running", started_at=now())
         return started
@@ -371,7 +371,7 @@ class EvaluationService:
                 "error": error,
             }
         )
-        await self._evaluations(project_id).save_trial(evaluation_id, stopped)
+        stopped.revision = await self._evaluations(project_id).save_trial(evaluation_id, stopped)
         return stopped
 
     async def trial_timed_out(
@@ -431,7 +431,10 @@ class EvaluationService:
             EvaluationError: A label is not one of the evaluation's (400), the trial has not run, was interrupted, or
                 has started again since.
         """
-        check_label_ids(evaluation, [*(score.label_ids or []), *(add_label_ids or [])])
+        check_label_ids(
+            evaluation,
+            [*(score.label_ids or []), *score.add_label_ids, *score.remove_label_ids, *(add_label_ids or [])],
+        )
         attempt = score.attempt
         written = await self._evaluations(project_id).write_trial(
             evaluation.id,
@@ -441,7 +444,8 @@ class EvaluationService:
                 attempt=attempt,
                 values={"status": "scored", "result": score.result},
                 label_ids=score.label_ids,
-                add_label_ids=add_label_ids or [],
+                add_label_ids=[*score.add_label_ids, *(add_label_ids or [])],
+                remove_label_ids=score.remove_label_ids,
                 notes=score.notes,
                 not_interrupted=True,
                 finish_when_scored=True,
@@ -588,7 +592,9 @@ class EvaluationService:
             aborts=trial.aborts + aborted,
             attempt=trial.attempt,
         )
-        await self._evaluations(project_id).save_trial(evaluation_id, pending, clear_annotations=True)
+        pending.revision = await self._evaluations(project_id).save_trial(
+            evaluation_id, pending, clear_annotations=True
+        )
         return pending
 
 

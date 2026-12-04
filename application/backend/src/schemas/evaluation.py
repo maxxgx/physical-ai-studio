@@ -392,7 +392,17 @@ class TrialScore(BaseModel):
         int, Field(ge=1, description="The attempt scored (``EvaluationTrial.attempt``); refused if another started")
     ]
     label_ids: list[UUID] | None = Field(None, description="Every label the trial carries; left out, kept")
+    add_label_ids: list[UUID] = Field(default_factory=list, description="Labels to put on (with no ``label_ids``)")
+    remove_label_ids: list[UUID] = Field(default_factory=list, description="Labels to take off (with no ``label_ids``)")
     notes: Annotated[str | None, Field(max_length=5000)] = Field(None, description="Left out, the note is kept")
+
+    @model_validator(mode="after")
+    def _one_way_to_set_labels(self) -> TrialScore:
+        if self.label_ids is not None and (self.add_label_ids or self.remove_label_ids):
+            raise ValueError("Send label_ids, or add_label_ids and remove_label_ids, not both")
+        if set(self.add_label_ids) & set(self.remove_label_ids):
+            raise ValueError("A label cannot be put on and taken off at once")
+        return self
 
 
 class TrialAttempt(BaseModel):

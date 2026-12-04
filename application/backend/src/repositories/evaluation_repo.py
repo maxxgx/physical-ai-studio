@@ -85,38 +85,44 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
         )
         await self.db.commit()
 
-    async def _trial_row(self, evaluation_id: UUID, index: int) -> EvaluationTrialDB:
-        row = (
-            await self.db.execute(
-                select(EvaluationTrialDB)
-                .join(EvaluationDB)
-                .where(
-                    EvaluationTrialDB.evaluation_id == str(evaluation_id),
-                    EvaluationTrialDB.position == index,
-                    EvaluationDB.project_id == self.project_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            raise ValueError(f"Evaluation {evaluation_id} has no trial {index}")
-        return row
-
-    async def save_trial(self, evaluation_id: UUID, trial: EvaluationTrial, *, clear_annotations: bool = False) -> None:
-        """Write the trial's state: every field but its labels and note, in one commit.
+    async def save_trial(self, evaluation_id: UUID, trial: EvaluationTrial, *, clear_annotations: bool = False) -> int:
+        """Write the trial's state: every field but its labels, note and revision, in one commit.
 
         Labels and the note change while the trial runs and stops (the operator taps a label as the episode saves), so
         only ``write_trial`` writes them, guarded by the attempt; ``clear_annotations`` drops them with this write (the
-        trial runs again).
+        trial runs again). The revision goes up in the ``UPDATE`` itself, past any write since ``trial`` was read.
+
+        Returns:
+            The revision the trial has now.
         """
+        fresh = EvaluationTrialMapper.to_schema(trial)
+        values: dict[str, Any] = {
+            column: getattr(fresh, column)
+            for column in (c.key for c in EvaluationTrialDB.__table__.columns)
+            if column not in {"evaluation_id", "position", "notes", "revision"}
+        }
+        values["revision"] = EvaluationTrialDB.revision + 1
+        if clear_annotations:
+            values["notes"] = ""
         try:
-            row = await self._trial_row(evaluation_id, trial.index)
-            fresh = EvaluationTrialMapper.to_schema(trial)
-            for column in (c.key for c in EvaluationTrialDB.__table__.columns):
-                if column not in {"evaluation_id", "position", "notes", "revision"}:
-                    setattr(row, column, getattr(fresh, column))
-            row.revision = row.revision + 1
+            revision = (
+                await self.db.execute(
+                    update(EvaluationTrialDB)
+                    .where(
+                        EvaluationTrialDB.evaluation_id == str(evaluation_id),
+                        EvaluationTrialDB.position == trial.index,
+                        EvaluationTrialDB.evaluation_id.in_(
+                            select(EvaluationDB.id).where(EvaluationDB.project_id == self.project_id)
+                        ),
+                    )
+                    .values(**values)
+                    .returning(EvaluationTrialDB.revision)
+                    .execution_options(synchronize_session=False)
+                )
+            ).scalar_one_or_none()
+            if revision is None:
+                raise ValueError(f"Evaluation {evaluation_id} has no trial {trial.index}")
             if clear_annotations:
-                row.notes = ""
                 await self.db.execute(
                     delete(EvaluationTrialLabelDB).where(
                         EvaluationTrialLabelDB.evaluation_id == str(evaluation_id),
@@ -127,6 +133,7 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
         except Exception:
             await self.db.rollback()
             raise
+        return revision
 
     async def write_trial(self, evaluation_id: UUID, index: int, write: TrialWrite) -> bool:
         """Write a trial's values, labels and note in one transaction, only if it still is what the caller saw.

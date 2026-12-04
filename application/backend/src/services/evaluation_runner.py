@@ -324,7 +324,8 @@ class EvaluationRunner:
 
         With ``score_timeout`` (the time limit), a trial whose episode was saved is written stopped and scored Fail +
         Timeout in one commit; one whose save failed or whose session closed is written stopped and unscored, for the
-        operator to score (``ended_by`` and ``error`` say why).
+        operator to score (``ended_by`` and ``error`` say why). If that commit fails, the trial is still written
+        stopped, unscored, with its saved episode: the operator scores it.
         """
         running = self._running.get(evaluation.id)
         if trial.status != "running" or running is None or running.index != trial.index:
@@ -336,11 +337,20 @@ class EvaluationRunner:
             episode_index, error, ended_by = await self._end(running, evaluation, trial, ended_by)
             async with self._db() as db:
                 service = EvaluationService(db)
+                stopped = None
                 if score_timeout and ended_by == "time_limit" and error is None:
-                    stopped = await service.trial_timed_out(
-                        running.project_id, evaluation, trial, episode_index=episode_index
-                    )
-                else:
+                    try:
+                        stopped = await service.trial_timed_out(
+                            running.project_id, evaluation, trial, episode_index=episode_index
+                        )
+                    except Exception:
+                        # The episode is saved: keep it, stopped and unscored, for the operator to score.
+                        logger.exception(
+                            "Evaluation {} trial {}: saving it as Fail + Timeout failed; left for the operator",
+                            evaluation.id,
+                            trial.index,
+                        )
+                if stopped is None:
                     stopped = await service.trial_stopped(
                         running.project_id,
                         evaluation.id,
@@ -562,7 +572,7 @@ class EvaluationRunner:
         """
         async with self._locks[evaluation_id]:
             evaluation, trial = await self._read(project_id, evaluation_id, index)
-            check_label_ids(evaluation, score.label_ids)
+            check_label_ids(evaluation, [*(score.label_ids or []), *score.add_label_ids, *score.remove_label_ids])
             if score.attempt != trial.attempt:
                 raise EvaluationService._refusal(trial, score.attempt)
             if trial.status == "running":

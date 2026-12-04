@@ -25,6 +25,7 @@ from runtime_session.session import Resolvers, RuntimeSession
 from schemas.dataset import Dataset
 from schemas.evaluation import (
     EvaluationCreate,
+    EvaluationLabel,
     EvaluationModel,
     LabelWrite,
     Scene,
@@ -698,3 +699,76 @@ async def test_every_write_raises_the_revision(
     scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1))
     read = (await _read(db_factory, seeded, evaluation)).trials[0]
     assert started.revision < tapped.revision < scored.revision == read.revision
+
+
+async def test_a_failed_timeout_score_keeps_the_saved_episode_for_the_operator(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=0.3)
+    # A Timeout label the database does not have: the label link breaks its foreign key and the score rolls back.
+    ghost = EvaluationLabel(id=uuid4(), name="Timeout", color="gray", builtin="timeout")
+    with patch("services.evaluation_service.timeout_label", return_value=ghost):
+        await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+        await _until(lambda: runner.running_trial(evaluation.id) is None, within=15)
+    trial = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert (trial.status, trial.ended_by, trial.episode_index, trial.error, trial.result) == (
+        "stopped",
+        "time_limit",
+        0,
+        None,
+        None,
+    )
+    refreshed = await runner.refresh(seeded.project_id, await _read(db_factory, seeded, evaluation))
+    assert refreshed.trials[0].status == "stopped"  # not taken for lost
+    timeout = evaluation.labels[-1].id
+    scored = await runner.score_trial(
+        seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1, add_label_ids=[timeout])
+    )
+    assert (scored.result, scored.label_ids, scored.episode_index) == ("fail", [timeout], 0)
+
+
+async def test_a_label_tap_during_a_stop_never_loses_its_revision(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    """The stop reads the trial, saves the episode, then writes: a tap in between must stay older than the stop."""
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip")])
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+
+    reached, go = asyncio.Event(), asyncio.Event()
+    end = EvaluationRunner._end
+
+    async def slow(self, *args, **kwargs):
+        reached.set()
+        await go.wait()
+        return await end(self, *args, **kwargs)
+
+    with patch.object(EvaluationRunner, "_end", slow):
+        stop = asyncio.create_task(runner.stop_trial(seeded.project_id, evaluation.id, 0))
+        await reached.wait()  # the stop has read the trial
+        tapped = await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[evaluation.labels[0].id])
+        go.set()
+        stopped = await stop
+    read = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert tapped.revision < stopped.revision == read.revision
+    assert read.label_ids == [evaluation.labels[0].id]
+
+
+async def test_one_result_request_carries_label_changes_and_the_note(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip"), LabelWrite(name="Regrasp")])
+    slip, regrasp, _ = (label.id for label in evaluation.labels)
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip])
+    scored = await runner.score_trial(
+        seeded.project_id,
+        evaluation.id,
+        0,
+        TrialScore(result="success", attempt=1, add_label_ids=[regrasp], remove_label_ids=[slip], notes="ok"),
+    )
+    assert (scored.result, scored.label_ids, scored.notes) == ("success", [regrasp], "ok")
+    with pytest.raises(ValueError):
+        TrialScore(result="fail", attempt=1, label_ids=[], add_label_ids=[slip])
