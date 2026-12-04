@@ -173,10 +173,37 @@
     font-style: italic;
 }
 
-.outcomeChips {
+.suggestions {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
     gap: var(--spectrum-global-dimension-size-75);
+    padding: var(--spectrum-global-dimension-size-100);
+    border: 1px dashed var(--spectrum-global-color-gray-400);
+    border-radius: var(--spectrum-global-dimension-size-75);
+}
+
+.labelList {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-75);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.labelRow {
+    display: flex;
+    align-items: start;
+    gap: var(--spectrum-global-dimension-size-75);
+}
+
+.labelRow > :last-child:not(button) {
+    align-self: center;
+}
+
+.bigSwatch {
+    width: 14px;
+    height: 14px;
 }
 
 /* Stays at the bottom of the side bar while the setup scrolls under it. */

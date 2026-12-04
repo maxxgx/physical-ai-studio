@@ -30,7 +30,6 @@ export interface SceneDraft {
     id: string;
     name: string;
     prompt: string;
-    expected: string;
     /** Comma separated, as typed. */
     objects: string;
     photo: string | null;
@@ -50,7 +49,6 @@ export const emptyScene = (): SceneDraft => ({
     id: newSceneId(),
     name: '',
     prompt: '',
-    expected: '',
     objects: '',
     photo: null,
     start: null,
@@ -66,7 +64,6 @@ export const toDraft = (sceneSet: SchemaSceneSet | null): SceneSetDraft =>
                   id: scene.id ?? newSceneId(),
                   name: scene.name,
                   prompt: scene.prompt,
-                  expected: scene.expected,
                   objects: (scene.objects ?? []).join(', '),
                   photo: scene.photo ?? null,
                   start: scene.start ?? null,
@@ -79,7 +76,6 @@ const toWrite = (draft: SceneSetDraft): SchemaSceneSetWrite => ({
         id: scene.id,
         name: scene.name.trim(),
         prompt: scene.prompt.trim(),
-        expected: scene.expected.trim(),
         objects: scene.objects
             .split(',')
             .map((object) => object.trim())
@@ -205,13 +201,6 @@ const SceneEditor = ({
                             onChange={(objects) => onChange({ ...scene, objects })}
                             placeholder='Battery, blue box'
                         />
-                        <TextField
-                            label='Expected box'
-                            width='100%'
-                            value={scene.expected}
-                            onChange={(expected) => onChange({ ...scene, expected })}
-                            placeholder='Blue box'
-                        />
                     </Flex>
                 </Flex>
                 <TextArea
@@ -229,8 +218,8 @@ const SceneEditor = ({
 };
 
 /**
- * Create or edit a scene set inline: its name, and per scene a spot label, the objects, the exact prompt, the
- * expected box and a reference photo taken from a live camera. Everything, photos included, stays a draft until
+ * Create or edit a scene set inline: its name, and per scene a spot label, the objects, the exact prompt and a
+ * reference photo taken from a live camera. Everything, photos included, stays a draft until
  * Save: a photo is stored on its own and the scene takes it when the set is saved.
  */
 export const SceneSetEditor = ({

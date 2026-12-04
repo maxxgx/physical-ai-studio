@@ -3,6 +3,7 @@
 
 import {
     SchemaEvaluation,
+    SchemaEvaluationLabel,
     SchemaEvaluationTrial,
     SchemaModelSceneResult,
     SchemaScene,
@@ -13,7 +14,6 @@ export const getMockedScene = (overrides: Partial<SchemaScene> = {}): SchemaScen
     id: 's1',
     name: 'S1 · battery',
     prompt: 'Put the battery in the blue box',
-    expected: 'Blue box',
     objects: ['Battery', 'Blue box'],
     photo: null,
     ...overrides,
@@ -34,11 +34,10 @@ export const getMockedEvaluationTrial = (overrides: Partial<SchemaEvaluationTria
     repeat: 0,
     prompt: 'Put the battery in the blue box',
     status: 'pending',
-    outcome: null,
-    grasp_attempts: null,
-    time_to_release_s: null,
-    human_touch: false,
+    result: null,
+    label_ids: [],
     notes: '',
+    aborts: 0,
     episode_index: null,
     ended_by: null,
     error: null,
@@ -47,13 +46,11 @@ export const getMockedEvaluationTrial = (overrides: Partial<SchemaEvaluationTria
     ...overrides,
 });
 
-const DEFAULT_OUTCOMES = [
-    { name: 'success', success: true },
-    { name: 'wrong box', success: false },
-    { name: 'wrong object', success: false },
-    { name: 'dropped', success: false },
-    { name: 'timeout', success: false },
-    { name: 'human touch', success: false },
+/** Slip (key D), Regrasp (no key) and the Timeout every evaluation has. */
+export const MOCK_LABELS: SchemaEvaluationLabel[] = [
+    { id: 'label-slip', name: 'Slip', color: 'blue', key: 'd', builtin: null },
+    { id: 'label-regrasp', name: 'Regrasp', color: 'orange', key: null, builtin: null },
+    { id: 'label-timeout', name: 'Timeout', color: 'gray', key: null, builtin: 'timeout' },
 ];
 
 /** An evaluation whose counts and current / next trial follow its trials, as the backend computes them. */
@@ -79,7 +76,7 @@ export const getMockedEvaluation = (overrides: Partial<SchemaEvaluation> = {}): 
         trials_per_scene: 1,
         order: 'blocked',
         time_limit_s: 60,
-        outcomes: DEFAULT_OUTCOMES,
+        labels: MOCK_LABELS,
         control: { hz: 30, execution: { mode: 'sync', request_threshold: 0.5 }, grace_s: 3 },
         after_trial: 'teleop',
         environment_id: 'environment-1',
@@ -105,7 +102,7 @@ export const getMockedCellResult = (overrides: Partial<SchemaModelSceneResult> =
     ci_low: null,
     ci_high: null,
     planned: 0,
-    outcomes: {},
-    mean_time_to_release_s: null,
+    aborted: 0,
+    labels: {},
     ...overrides,
 });

@@ -4,7 +4,8 @@ export type HotkeyActionId =
     | 'recording.discard_episode'
     | 'evaluation.start_trial'
     | 'evaluation.abort_trial'
-    | 'evaluation.mark_release';
+    | 'evaluation.score_success'
+    | 'evaluation.score_fail';
 
 type HotkeyActionDefinition = {
     label: string;
@@ -28,7 +29,7 @@ export const HOTKEY_ACTIONS: Record<HotkeyActionId, HotkeyActionDefinition> = {
         scope: 'Recording',
         defaultCombo: 'ArrowLeft',
     },
-    // A USB foot pedal types a space. Outcomes are scored with 1-6 and grasps counted with + and -.
+    // A USB foot pedal types a space: it only ever starts a ready trial. An evaluation's labels take their own keys.
     'evaluation.start_trial': {
         label: 'Start trial',
         scope: 'Evaluation',
@@ -39,10 +40,15 @@ export const HOTKEY_ACTIONS: Record<HotkeyActionId, HotkeyActionDefinition> = {
         scope: 'Evaluation',
         defaultCombo: 'Escape',
     },
-    'evaluation.mark_release': {
-        label: 'Mark release',
+    'evaluation.score_success': {
+        label: 'Score trial Success',
         scope: 'Evaluation',
-        defaultCombo: 'R',
+        defaultCombo: 'S',
+    },
+    'evaluation.score_fail': {
+        label: 'Score trial Fail',
+        scope: 'Evaluation',
+        defaultCombo: 'F',
     },
 };
 

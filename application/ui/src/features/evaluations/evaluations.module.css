@@ -60,3 +60,162 @@
 .tabular {
     font-variant-numeric: tabular-nums;
 }
+
+/* Label colours: a swatch and a border, never the only cue (a label always shows its name, and a check when on). */
+.label_blue {
+    --tone: var(--spectrum-global-color-static-blue-500);
+    --tone-strong: var(--spectrum-global-color-static-blue-400);
+}
+
+.label_orange {
+    --tone: var(--spectrum-global-color-static-orange-400);
+    --tone-strong: var(--spectrum-global-color-static-orange-300);
+}
+
+.label_purple {
+    --tone: var(--spectrum-global-color-static-purple-500);
+    --tone-strong: var(--spectrum-global-color-static-purple-400);
+}
+
+.label_teal {
+    --tone: var(--spectrum-global-color-static-seafoam-500);
+    --tone-strong: var(--spectrum-global-color-static-seafoam-400);
+}
+
+.label_red {
+    --tone: var(--spectrum-global-color-static-red-500);
+    --tone-strong: var(--spectrum-global-color-static-red-400);
+}
+
+.label_green {
+    --tone: var(--spectrum-global-color-static-green-500);
+    --tone-strong: var(--spectrum-global-color-static-green-400);
+}
+
+.label_yellow {
+    --tone: var(--spectrum-global-color-static-yellow-400);
+    --tone-strong: var(--spectrum-global-color-static-yellow-300);
+}
+
+.label_gray {
+    --tone: var(--spectrum-global-color-static-gray-500);
+    --tone-strong: var(--spectrum-global-color-static-gray-400);
+}
+
+.swatch {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--tone, var(--spectrum-global-color-gray-500));
+}
+
+/* A label as a toggle: 36 px tall, the name always, a check when the trial carries it. */
+.labelChip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-75);
+    min-height: 36px;
+    max-width: 100%;
+    padding: 0 var(--spectrum-global-dimension-size-125);
+    border: 1px solid color-mix(in srgb, var(--tone) 45%, var(--spectrum-global-color-gray-400));
+    border-radius: 999px;
+    background: var(--spectrum-global-color-gray-200);
+    color: var(--spectrum-global-color-gray-900);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.labelChip[aria-pressed='true'] {
+    border-color: var(--tone);
+    background: color-mix(in srgb, var(--tone) 26%, var(--spectrum-global-color-gray-200));
+}
+
+.labelChip:hover:not(:disabled) {
+    border-color: var(--tone);
+}
+
+.labelChip:focus-visible {
+    outline: 2px solid var(--spectrum-global-color-static-blue-400);
+    outline-offset: 2px;
+}
+
+.labelChip:disabled {
+    cursor: default;
+    opacity: 0.45;
+}
+
+.labelCheck {
+    display: inline-flex;
+    flex: none;
+    width: 14px;
+    color: var(--tone-strong);
+}
+
+.labelCheck svg {
+    width: 14px;
+    height: 14px;
+    fill: currentColor;
+}
+
+.labelName {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.labelKey {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    min-width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    background: rgb(0 0 0 / 30%);
+    font-family: inherit;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--spectrum-global-dimension-size-75);
+}
+
+/* A label a trial carries, in a table or a list: not a toggle. */
+.labelTag {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-50);
+    padding: 1px var(--spectrum-global-dimension-size-75);
+    border: 1px solid color-mix(in srgb, var(--tone) 45%, transparent);
+    border-radius: 999px;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    white-space: nowrap;
+}
+
+.editorSection {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-75);
+    margin: var(--spectrum-global-dimension-size-200) 0;
+}
+
+.editorLabel {
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.editorHint {
+    display: block;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.editorError {
+    display: block;
+    margin-top: var(--spectrum-global-dimension-size-100);
+    color: var(--spectrum-global-color-static-red-400);
+}

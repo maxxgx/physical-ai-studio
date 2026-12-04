@@ -3,7 +3,7 @@
 
 import { toast } from '@geti-ui/ui';
 import { beforeEach, describe, expect, it, rs } from '@rstest/core';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
@@ -87,14 +87,23 @@ const useBackend = (trials: SchemaEvaluationTrial[]) => {
             setTrial(Number(params.index), { status: 'running', started_at: new Date().toISOString() });
             return HttpResponse.json(trialAt(Number(params.index)));
         }),
-        http.post(`${TRIAL}/outcome`, async ({ params, request }) => {
-            const body = (await request.json()) as { outcome: string };
-            requests.push({ path: `outcome ${params.index}`, body });
+        http.post(`${TRIAL}/result`, async ({ params, request }) => {
+            const body = (await request.json()) as { result: 'success' | 'fail'; label_ids?: string[]; notes?: string };
+            requests.push({ path: `result ${params.index}`, body });
+            const trial = trialAt(Number(params.index));
             setTrial(Number(params.index), {
                 status: 'scored',
-                outcome: body.outcome,
-                ended_at: new Date().toISOString(),
+                result: body.result,
+                label_ids: body.label_ids ?? trial.label_ids,
+                notes: body.notes ?? trial.notes,
+                ended_at: trial.ended_at ?? new Date().toISOString(),
             });
+            return HttpResponse.json(trialAt(Number(params.index)));
+        }),
+        http.patch(TRIAL, async ({ params, request }) => {
+            const body = (await request.json()) as { label_ids?: string[]; notes?: string };
+            requests.push({ path: `annotate ${params.index}`, body });
+            setTrial(Number(params.index), body);
             return HttpResponse.json(trialAt(Number(params.index)));
         }),
         http.post(`${TRIAL}/reset`, ({ params }) => {
@@ -135,7 +144,7 @@ beforeEach(() => {
 });
 
 describe('TrialRunPanel', () => {
-    it('starts a ready trial with Space, scores it with a digit and moves on to the next', async () => {
+    it('starts a ready trial with Space, labels it without stopping it, and ends it with S', async () => {
         useBackend([
             getMockedEvaluationTrial({ index: 0, model_id: 'model-a' }),
             getMockedEvaluationTrial({ index: 1, model_id: 'model-a' }),
@@ -146,34 +155,88 @@ describe('TrialRunPanel', () => {
         expect(start).toBeEnabled();
         expect(screen.getByText('Match the reference photo')).toBeInTheDocument();
         expect(screen.getByRole('button', { name: /success/i })).toBeDisabled();
+        // Abort is always on screen, and only works while a trial runs.
+        expect(screen.getByRole('button', { name: /abort · not scored/i })).toBeDisabled();
 
         await userEvent.keyboard(' ');
         expect(await screen.findByText('Recording episode')).toBeInTheDocument();
         expect(requests[0]).toEqual({ path: 'start 0', body: { session_id: 'session-1' } });
         expect(screen.getByText(/0[01]:\d\d left/)).toBeInTheDocument();
 
-        await userEvent.keyboard('++');
+        // The prototype's outcome digits are gone.
         await userEvent.keyboard('1');
+        // D toggles Slip on the running trial: it saves, and the trial keeps running.
+        await userEvent.keyboard('d');
+        await waitFor(() => expect(requests[1]).toEqual({ path: 'annotate 0', body: { label_ids: ['label-slip'] } }));
+        const slip = screen.getByRole('button', { name: /slip/i });
+        await waitFor(() => expect(slip).toHaveAttribute('aria-pressed', 'true'));
+        expect(screen.getByText('Recording episode')).toBeInTheDocument();
+        expect(requests).toHaveLength(2);
+
+        await userEvent.keyboard('s');
         expect(await screen.findByRole('button', { name: /start trial 02/i })).toBeInTheDocument();
-        expect(requests[1]).toEqual({
-            path: 'outcome 0',
-            body: expect.objectContaining({ outcome: 'success', grasp_attempts: 2, human_touch: false }),
-        });
-        expect(screen.getByText('Trial 01 · Success saved')).toBeInTheDocument();
+        expect(requests[2]).toEqual({ path: 'result 0', body: { result: 'success', label_ids: ['label-slip'] } });
+        expect(screen.getByText('#01 saved · Success · Slip')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Edit / note: trial 01' })).toBeInTheDocument();
         expect(sentControls()).toHaveLength(0);
     });
 
-    it('scores a human touch as a failure with human_touch set', async () => {
+    it('ends a trial as Fail with the button, carrying the labels tapped with the mouse', async () => {
         useBackend([getMockedEvaluationTrial({ index: 0, status: 'running', started_at: new Date().toISOString() })]);
         renderRun();
 
-        await userEvent.click(await screen.findByRole('button', { name: /human touch/i }));
+        const regrasp = await screen.findByRole('button', { name: /regrasp/i });
+        expect(regrasp).toHaveAttribute('aria-pressed', 'false');
+        await userEvent.click(regrasp);
+        await waitFor(() => expect(regrasp).toHaveAttribute('aria-pressed', 'true'));
+        await userEvent.click(screen.getByRole('button', { name: /^F\s*Fail$/ }));
         await waitFor(() =>
-            expect(requests[0]).toEqual({
-                path: 'outcome 0',
-                body: expect.objectContaining({ outcome: 'human touch', human_touch: true }),
+            expect(requests.at(-1)).toEqual({
+                path: 'result 0',
+                body: { result: 'fail', label_ids: ['label-regrasp'] },
             })
         );
+    });
+
+    it('edits the result, labels and note of the trial it was opened for, and Esc there never aborts', async () => {
+        useBackend([
+            getMockedEvaluationTrial({
+                index: 0,
+                status: 'scored',
+                result: 'fail',
+                label_ids: ['label-slip'],
+                ended_at: new Date().toISOString(),
+            }),
+            getMockedEvaluationTrial({ index: 1, status: 'running', started_at: new Date().toISOString() }),
+        ]);
+        renderRun();
+
+        expect(await screen.findByText('#01 saved · Fail · Slip')).toBeInTheDocument();
+        await userEvent.click(screen.getByRole('button', { name: 'Edit / note: trial 01' }));
+        const dialog = await screen.findByRole('dialog');
+        await userEvent.click(within(dialog).getByRole('radio', { name: 'Success' }));
+        await userEvent.click(within(dialog).getByRole('button', { name: /regrasp/i }));
+        await userEvent.type(within(dialog).getByRole('textbox', { name: 'Note' }), 'Recovered after the slip');
+        await userEvent.keyboard('{Escape}');
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+        expect(requests).toHaveLength(0); // closing the editor neither saved nor aborted the running trial
+
+        await userEvent.click(screen.getByRole('button', { name: 'Edit / note: trial 01' }));
+        const again = await screen.findByRole('dialog');
+        await userEvent.click(within(again).getByRole('radio', { name: 'Success' }));
+        await userEvent.click(within(again).getByRole('button', { name: /regrasp/i }));
+        await userEvent.type(within(again).getByRole('textbox', { name: 'Note' }), 'Recovered');
+        await userEvent.click(within(again).getByRole('button', { name: 'Save' }));
+        await waitFor(() =>
+            expect(requests).toEqual([
+                {
+                    path: 'result 0',
+                    body: { result: 'success', label_ids: ['label-slip', 'label-regrasp'], notes: 'Recovered' },
+                },
+            ])
+        );
+        expect(await screen.findByText('#01 saved · Success · Slip, Regrasp · note')).toBeInTheDocument();
+        expect(screen.getByText('Recording episode')).toBeInTheDocument();
     });
 
     it('ignores held keys and typing in fields', async () => {
@@ -205,7 +268,7 @@ describe('TrialRunPanel', () => {
         expect(requests).toHaveLength(0);
     });
 
-    it('suggests Timeout when the time limit ended the trial; Enter saves it', async () => {
+    it('shows a trial the time limit stopped being saved as Fail · Timeout, then saved', async () => {
         useBackend([
             getMockedEvaluationTrial({
                 index: 0,
@@ -218,14 +281,16 @@ describe('TrialRunPanel', () => {
         renderRun();
 
         expect(await screen.findByText('Time limit reached.')).toBeInTheDocument();
-        const timeout = screen.getByRole('button', { name: /timeout/i });
-        expect(timeout).toHaveAttribute('aria-describedby', 'preselected-outcome');
-
-        await userEvent.keyboard('{Enter}');
-        await waitFor(() =>
-            expect(requests[0]).toEqual({ path: 'outcome 0', body: expect.objectContaining({ outcome: 'timeout' }) })
-        );
-        expect(await screen.findByText('Trial 01 · Timeout recorded · 60 s')).toBeInTheDocument();
+        expect(screen.getByText(/Saving it as Fail · Timeout/)).toBeInTheDocument();
+        // The backend scores it; the screen reads it again while it waits.
+        setTrial(0, {
+            status: 'scored',
+            result: 'fail',
+            label_ids: ['label-timeout'],
+            ended_at: new Date().toISOString(),
+        });
+        expect(await screen.findByText('#01 saved · Fail · Timeout', {}, { timeout: 3000 })).toBeInTheDocument();
+        expect(requests).toHaveLength(0);
     });
 
     it('aborts a running trial with Esc through the reset endpoint, never by switching the control', async () => {
@@ -247,7 +312,7 @@ describe('TrialRunPanel', () => {
         renderRun();
 
         await userEvent.click(await screen.findByRole('button', { name: 'Pause next' }));
-        await userEvent.keyboard('2');
+        await userEvent.keyboard('f');
         expect(await screen.findByText('Evaluation paused.')).toBeInTheDocument();
         await userEvent.keyboard(' ');
         expect(requests.filter(({ path }) => path.startsWith('start'))).toHaveLength(0);
@@ -257,7 +322,7 @@ describe('TrialRunPanel', () => {
     });
 
     it('says the evaluation is complete with the saved count', async () => {
-        useBackend([getMockedEvaluationTrial({ index: 0, status: 'scored', outcome: 'success' })]);
+        useBackend([getMockedEvaluationTrial({ index: 0, status: 'scored', result: 'success' })]);
         evaluation = getMockedEvaluation({ ...evaluation, status: 'finished' });
         renderRun();
 
@@ -284,7 +349,7 @@ describe('TrialRunPanel interruptions and resets', () => {
         expect(await screen.findByText('Trial interrupted.')).toBeInTheDocument();
         expect(screen.getByText(/its episode was not saved/)).toBeInTheDocument();
         expect(screen.getByRole('button', { name: /success/i })).toBeDisabled();
-        await userEvent.keyboard('1');
+        await userEvent.keyboard('s');
         expect(requests).toHaveLength(0);
 
         await userEvent.click(screen.getByRole('button', { name: 'Prepare retry' }));

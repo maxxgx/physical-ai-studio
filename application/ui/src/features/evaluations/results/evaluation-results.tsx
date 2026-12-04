@@ -16,14 +16,16 @@ import { INFERENCE_BACKENDS } from '../../models/inference-backends';
 import { useProjectId } from '../../projects/use-project';
 import { useOptionalRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { useEvaluationResults } from '../api';
-import { HUMAN_TOUCH_OUTCOME, outcomeLabel, outcomeTone, TIMEOUT_OUTCOME } from '../outcomes';
+import { LabelChip, LabelTag } from '../label-chip';
+import { labelsOf, resultLabel } from '../labels';
 import { trialNumber } from '../run/trial-phase';
 import { ScenePhoto } from '../scene-photo';
+import { EditTrialButton } from '../trial-editor';
 
 import shared from '../evaluations.module.css';
 import classes from './results.module.css';
 
-/** What a cell and an overall share: scored, successes, the rate and its interval, outcome counts. */
+/** What a cell and an overall share: scored, successes, the rate and its interval, aborted, label counts. */
 type SchemaSuccessStats = Omit<SchemaModelSceneResult, 'model_id' | 'scene_id'>;
 
 const backendLabel = (backend: string | undefined) =>
@@ -84,16 +86,13 @@ const RateCell = ({
     );
 };
 
-/** Timeouts and human touches, which count as failures, said out loud. */
-const failureNote = (stats: SchemaSuccessStats) => {
-    const timeouts = stats.outcomes?.[TIMEOUT_OUTCOME] ?? 0;
-    const touches = stats.outcomes?.[HUMAN_TOUCH_OUTCOME] ?? 0;
-    const parts = [
-        timeouts > 0 ? `${timeouts} timeout${timeouts === 1 ? '' : 's'}` : null,
-        touches > 0 ? `${touches} human touch${touches === 1 ? '' : 'es'}` : null,
-    ].filter(Boolean);
-    return parts.length > 0 ? parts.join(' · ') : null;
-};
+/** "2 aborted": attempts not scored, never in the rate ("8/10 succeeded · 2 aborted"). */
+export const abortedNote = (stats: Pick<SchemaSuccessStats, 'aborted'>) =>
+    stats.aborted > 0 ? `${stats.aborted} aborted` : null;
+
+/** "Slip 3/10": scored trials carrying the label, out of the scored trials. */
+export const formatLabelCount = (stats: Pick<SchemaSuccessStats, 'n' | 'labels'>, label_id: string) =>
+    stats.n === 0 ? '—' : `${stats.labels?.[label_id] ?? 0}/${stats.n}`;
 
 /**
  * Episodes show in the dataset once the session lets go of it; until then a replay has nothing to open. The list is
@@ -133,7 +132,7 @@ const TrialTable = ({
     const scene = (id: string) => evaluation.scenes.find((candidate) => candidate.id === id)?.name ?? id;
 
     if (trials.length === 0) {
-        return <Text UNSAFE_className={classes.muted}>No trials in this cell.</Text>;
+        return <Text UNSAFE_className={classes.muted}>No trials here.</Text>;
     }
     return (
         <table className={classes.trials}>
@@ -141,36 +140,60 @@ const TrialTable = ({
                 <tr>
                     <th scope='col'>Trial</th>
                     <th scope='col'>Scene</th>
-                    <th scope='col'>Outcome</th>
-                    <th scope='col'>Attempts</th>
-                    <th scope='col'>Release</th>
+                    <th scope='col'>Result</th>
+                    <th scope='col'>Labels</th>
+                    <th scope='col'>Note</th>
                     <th scope='col'>Episode</th>
+                    <th scope='col'>
+                        <span className={classes.visuallyHidden}>Edit</span>
+                    </th>
                 </tr>
             </thead>
             <tbody>
                 {trials.map((trial) => {
-                    const tone = outcomeTone(evaluation.outcomes, trial.outcome);
                     const canReplay =
                         evaluation.dataset_id != null &&
                         trial.episode_index != null &&
                         replayable.has(trial.episode_index);
+                    const labels = labelsOf(evaluation, trial);
+                    const aborts = trial.aborts ?? 0;
                     return (
                         <tr key={trial.index}>
                             <td className={shared.tabular}>{trialNumber(trial.index)}</td>
                             <td>{scene(trial.scene_id)}</td>
                             <td>
                                 {trial.status === 'scored' ? (
-                                    <span className={clsx(shared.tonePill, tone && shared[tone])}>
-                                        {outcomeLabel(trial.outcome)}
+                                    <span
+                                        className={clsx(
+                                            shared.tonePill,
+                                            trial.result === 'success' ? shared.success : shared.failure
+                                        )}
+                                    >
+                                        {resultLabel(trial.result)}
                                     </span>
                                 ) : (
-                                    <span className={classes.muted}>{trial.status}</span>
+                                    <span className={classes.muted}>
+                                        {trial.status === 'stopped' && trial.ended_by === 'session_closed'
+                                            ? 'aborted · connection lost'
+                                            : trial.status}
+                                    </span>
                                 )}
+                                {aborts > 0 && <span className={classes.muted}> · {aborts} aborted before</span>}
                                 {trial.error && <span className={classes.interrupted}> · episode not saved</span>}
                             </td>
-                            <td className={shared.tabular}>{trial.grasp_attempts ?? '—'}</td>
-                            <td className={shared.tabular}>
-                                {trial.time_to_release_s != null ? `${trial.time_to_release_s.toFixed(1)} s` : '—'}
+                            <td>
+                                {labels.length > 0 ? (
+                                    <span className={shared.chips}>
+                                        {labels.map((label) => (
+                                            <LabelTag key={label.id} label={label} />
+                                        ))}
+                                    </span>
+                                ) : (
+                                    <span className={classes.muted}>—</span>
+                                )}
+                            </td>
+                            <td className={classes.note}>
+                                {trial.notes ? trial.notes : <span className={classes.muted}>—</span>}
                             </td>
                             <td>
                                 {trial.episode_index == null ? (
@@ -193,11 +216,62 @@ const TrialTable = ({
                                     <span className={classes.muted}>Episode {trial.episode_index + 1} · not yet</span>
                                 )}
                             </td>
+                            <td>
+                                {trial.status === 'scored' || trial.status === 'stopped' ? (
+                                    <EditTrialButton evaluation={evaluation} trial={trial} isQuiet />
+                                ) : null}
+                            </td>
                         </tr>
                     );
                 })}
             </tbody>
         </table>
+    );
+};
+
+/** Scored trials carrying each label, per model: "Slip 3/10". Counts, not a rate: a label can come with Success. */
+const LabelCounts = ({ evaluation, results }: { evaluation: SchemaEvaluation; results: SchemaEvaluationResults }) => {
+    const used = evaluation.labels.filter((label) =>
+        results.models.some((model) => (model.labels?.[label.id] ?? 0) > 0)
+    );
+    if (used.length === 0) {
+        return null;
+    }
+    return (
+        <section aria-label='Trials carrying each label'>
+            <Heading level={4} margin={0}>
+                Labels
+            </Heading>
+            <Text UNSAFE_className={classes.muted}>Scored trials carrying each label, of all scored trials.</Text>
+            <div className={classes.tableScroll}>
+                <table className={classes.trials}>
+                    <thead>
+                        <tr>
+                            <th scope='col'>Label</th>
+                            {results.models.map((model) => (
+                                <th key={model.model_id} scope='col'>
+                                    {model.name}
+                                </th>
+                            ))}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {used.map((label) => (
+                            <tr key={label.id}>
+                                <th scope='row'>
+                                    <LabelTag label={label} />
+                                </th>
+                                {results.models.map((model) => (
+                                    <td key={model.model_id} className={shared.tabular}>
+                                        {formatLabelCount(model, label.id)}
+                                    </td>
+                                ))}
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+        </section>
     );
 };
 
@@ -245,6 +319,7 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
     const { project_id } = useProjectId();
     const { data: results, isPending } = useEvaluationResults(project_id, evaluation.id ?? '');
     const [selection, setSelection] = useState<Selection | null>(null);
+    const [labelFilter, setLabelFilter] = useState<string[]>([]);
     const { replayable, refetch: refetchEpisodes } = useReplayable(evaluation.dataset_id ?? null);
     const trials = evaluation.trials ?? [];
 
@@ -253,18 +328,21 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
     }
 
     const highest = highestObserved(results);
+    const aborted = results.models.reduce((sum, model) => sum + model.aborted, 0);
     const isTie = highest.length > 1;
     const interrupted = trials.filter((trial) => trial.error != null);
     const cell = (model_id: string, scene_id: string) =>
         results.cells.find((candidate) => candidate.model_id === model_id && candidate.scene_id === scene_id);
-    const selectedTrials =
-        selection === null
-            ? []
-            : trials.filter(
-                  (trial) =>
-                      trial.model_id === selection.model_id &&
-                      (selection.scene_id === null || trial.scene_id === selection.scene_id)
-              );
+    // The label filter narrows the trials listed; the rates above always count every scored trial.
+    const listedTrials = trials.filter(
+        (trial) =>
+            (selection === null ||
+                (trial.model_id === selection.model_id &&
+                    (selection.scene_id === null || trial.scene_id === selection.scene_id))) &&
+            labelFilter.every((label_id) => (trial.label_ids ?? []).includes(label_id))
+    );
+    const toggleFilter = (label_id: string) =>
+        setLabelFilter((ids) => (ids.includes(label_id) ? ids.filter((id) => id !== label_id) : [...ids, label_id]));
     const select = (next: Selection) =>
         setSelection(selection?.model_id === next.model_id && selection.scene_id === next.scene_id ? null : next);
     const modelName = (model_id: string) =>
@@ -280,7 +358,8 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
                         Results
                     </Heading>
                     <Text UNSAFE_className={classes.muted}>
-                        {evaluation.n_scored} of {evaluation.n_trials} trials scored ·{' '}
+                        {evaluation.n_scored} of {evaluation.n_trials} trials scored
+                        {aborted > 0 ? ` · ${aborted} aborted, not scored` : ''} ·{' '}
                         {evaluation.order === 'abba' ? 'counterbalanced (ABBA)' : 'blocked by model'} ·{' '}
                         {evaluation.trials_per_scene} per model per scene
                         {evaluation.time_limit_s ? ` · ${Math.round(evaluation.time_limit_s)} s limit` : ''}
@@ -345,6 +424,7 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
                                                     onSelect={() =>
                                                         select({ model_id: model.model_id, scene_id: scene.id ?? '' })
                                                     }
+                                                    extra={abortedNote(stats)}
                                                 />
                                             )}
                                         </td>
@@ -358,7 +438,7 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
                                             selection?.model_id === model.model_id && selection.scene_id === null
                                         }
                                         onSelect={() => select({ model_id: model.model_id, scene_id: null })}
-                                        extra={failureNote(model)}
+                                        extra={abortedNote(model)}
                                     />
                                     {highest.includes(model.model_id) && !isTie && (
                                         <span className={classes.highest}>Highest observed rate</span>
@@ -391,15 +471,49 @@ export const EvaluationResults = ({ evaluation, onClose }: { evaluation: SchemaE
 
             <SaveForReplay evaluation={evaluation} onSaved={() => void refetchEpisodes()} />
 
-            {selection !== null ? (
-                <section className={classes.detail} aria-label='Trials of the selected cell'>
+            <LabelCounts evaluation={evaluation} results={results} />
+
+            {evaluation.labels.length > 0 && (
+                <div className={classes.filter} role='group' aria-label='Show trials with these labels'>
+                    <Text UNSAFE_className={classes.muted}>Show trials with</Text>
+                    <span className={shared.chips}>
+                        {evaluation.labels.map((label) => (
+                            <LabelChip
+                                key={label.id}
+                                label={label}
+                                showKey={false}
+                                isOn={labelFilter.includes(label.id)}
+                                onToggle={() => toggleFilter(label.id)}
+                            />
+                        ))}
+                    </span>
+                    {labelFilter.length > 0 && (
+                        <Text UNSAFE_className={classes.muted}>
+                            Only the list below is filtered; success rates count every scored trial.
+                        </Text>
+                    )}
+                </div>
+            )}
+
+            {selection !== null || labelFilter.length > 0 ? (
+                <section className={classes.detail} aria-label='Trials'>
                     <Heading level={4} margin={0}>
-                        {modelName(selection.model_id)} on {sceneName(selection.scene_id)}
+                        {selection !== null
+                            ? `${modelName(selection.model_id)} on ${sceneName(selection.scene_id)}`
+                            : 'All models and scenes'}
+                        {labelFilter.length > 0
+                            ? ` · with ${evaluation.labels
+                                  .filter((label) => labelFilter.includes(label.id))
+                                  .map(({ name }) => name)
+                                  .join(' and ')}`
+                            : ''}
                     </Heading>
-                    <TrialTable evaluation={evaluation} trials={selectedTrials} replayable={replayable} />
+                    <TrialTable evaluation={evaluation} trials={listedTrials} replayable={replayable} />
                 </section>
             ) : (
-                <Text UNSAFE_className={classes.muted}>Select a cell for its trials, outcomes and episodes.</Text>
+                <Text UNSAFE_className={classes.muted}>
+                    Select a cell, or a label, for its trials, labels, notes and episodes.
+                </Text>
             )}
         </div>
     );

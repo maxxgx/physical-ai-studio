@@ -5,7 +5,7 @@ import { clsx } from 'clsx';
 
 import { SchemaEvaluation, SchemaEvaluationTrial } from '../../../api/openapi-spec';
 import { LiveTrial, useEvaluationContext } from '../evaluation-context';
-import { outcomeLabel, outcomeTone } from '../outcomes';
+import { labelsOf, resultLabel } from '../labels';
 import { trialNumber, trialScene } from './trial-phase';
 
 import shared from '../evaluations.module.css';
@@ -36,7 +36,7 @@ const statusOf = (trial: SchemaEvaluationTrial, current: number | null, next: nu
     return { label: '', className: '' };
 };
 
-/** What a trial shows in its last column: its outcome once scored, else what it waits for. */
+/** What a trial shows in its last column: its result (and how many labels) once scored, else what it waits for. */
 const TrialState = ({
     evaluation,
     trial,
@@ -50,8 +50,16 @@ const TrialState = ({
     live: LiveTrial | null;
 }) => {
     if (trial.status === 'scored') {
-        const tone = outcomeTone(evaluation.outcomes, trial.outcome);
-        return <span className={clsx(shared.tonePill, tone && shared[tone])}>{outcomeLabel(trial.outcome)}</span>;
+        const labels = labelsOf(evaluation, trial);
+        return (
+            <span
+                className={clsx(shared.tonePill, trial.result === 'success' ? shared.success : shared.failure)}
+                title={labels.map(({ name }) => name).join(', ') || undefined}
+            >
+                {resultLabel(trial.result)}
+                {labels.length > 0 ? ` · ${labels.length === 1 ? labels[0].name : `${labels.length} labels`}` : ''}
+            </span>
+        );
     }
     if (live !== null && live.index === trial.index) {
         return <span className={classes[live.tone]}>{live.label}</span>;
@@ -63,7 +71,7 @@ const TrialState = ({
         return trial.ended_by === 'session_closed' ? (
             <span className={classes.interrupted}>Interrupted</span>
         ) : (
-            <span className={classes.muted}>To score</span>
+            <span className={classes.muted}>Success or Fail?</span>
         );
     }
     const swap = previous !== undefined && previous.model_id !== trial.model_id;
@@ -72,14 +80,13 @@ const TrialState = ({
 
 /** Success over scored trials per model so far, for the schedule's right column. */
 const ModelScores = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
-    const success = new Set(evaluation.outcomes.filter((outcome) => outcome.success).map(({ name }) => name));
     return (
         <dl className={classes.scores} aria-label='Success over scored trials, per model'>
             {evaluation.models.map((model, index) => {
                 const scored = (evaluation.trials ?? []).filter(
                     (trial) => trial.model_id === model.model_id && trial.status === 'scored'
                 );
-                const successes = scored.filter((trial) => trial.outcome && success.has(trial.outcome)).length;
+                const successes = scored.filter((trial) => trial.result === 'success').length;
                 return (
                     <div key={model.model_id} className={classes.scoreRow}>
                         <dt title={model.name}>

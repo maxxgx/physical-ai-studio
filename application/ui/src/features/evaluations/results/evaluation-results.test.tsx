@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { beforeEach, describe, expect, it, rs } from '@rstest/core';
-import { screen } from '@testing-library/react';
+import { screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
@@ -16,7 +16,14 @@ import {
     getMockedScene,
 } from '../../../test-utils/mocks/mock-evaluation';
 import { render } from '../../../test-utils/render';
-import { EvaluationResults, formatInterval, formatRate, highestObserved } from './evaluation-results';
+import {
+    abortedNote,
+    EvaluationResults,
+    formatInterval,
+    formatLabelCount,
+    formatRate,
+    highestObserved,
+} from './evaluation-results';
 
 /** The live session, if the test opens one: it holds the evaluation's dataset until it writes it out. */
 const live: { session: { state: unknown; send: (command: unknown) => Promise<unknown> } | null } = { session: null };
@@ -27,7 +34,7 @@ rs.mock('../../runtime-session/runtime-session-provider', () => ({
 
 const SCENES = [getMockedScene({ id: 's1', name: 'S1 · battery' }), getMockedScene({ id: 's2', name: 'S2 · chip' })];
 
-const model = (model_id: string, name: string, n: number, successes: number, planned: number) => ({
+const model = (model_id: string, name: string, n: number, successes: number, planned: number, aborted = 0) => ({
     model_id,
     name,
     n,
@@ -36,8 +43,8 @@ const model = (model_id: string, name: string, n: number, successes: number, pla
     ci_low: n ? 0.3 : null,
     ci_high: n ? 0.9 : null,
     planned,
-    outcomes: { success: successes, timeout: n - successes },
-    mean_time_to_release_s: null,
+    aborted,
+    labels: { 'label-timeout': n - successes, 'label-slip': 1 },
 });
 
 const RESULTS: SchemaEvaluationResults = {
@@ -57,7 +64,7 @@ const RESULTS: SchemaEvaluationResults = {
         getMockedCellResult({ model_id: 'model-b', scene_id: 's1', n: 1, successes: 0, success_rate: 0, planned: 5 }),
         getMockedCellResult({ model_id: 'model-b', scene_id: 's2', n: 0, planned: 5 }),
     ],
-    models: [model('model-a', 'F2', 5, 4, 10), model('model-b', 'H2', 1, 0, 10)],
+    models: [model('model-a', 'F2', 5, 4, 10, 2), model('model-b', 'H2', 1, 0, 10)],
 };
 
 const TRIALS = [
@@ -66,9 +73,9 @@ const TRIALS = [
         model_id: 'model-a',
         scene_id: 's1',
         status: 'scored',
-        outcome: 'success',
-        grasp_attempts: 2,
-        time_to_release_s: 7.4,
+        result: 'success',
+        label_ids: ['label-slip'],
+        notes: 'Recovered after the slip',
         episode_index: 0,
     }),
     getMockedEvaluationTrial({
@@ -76,8 +83,19 @@ const TRIALS = [
         model_id: 'model-a',
         scene_id: 's1',
         status: 'scored',
-        outcome: 'timeout',
+        result: 'fail',
+        label_ids: ['label-timeout'],
+        aborts: 1,
         episode_index: 1,
+    }),
+    getMockedEvaluationTrial({
+        index: 2,
+        model_id: 'model-b',
+        scene_id: 's1',
+        status: 'scored',
+        result: 'fail',
+        label_ids: ['label-slip'],
+        episode_index: 2,
     }),
 ];
 
@@ -136,8 +154,33 @@ describe('EvaluationResults', () => {
         expect(screen.getAllByText('95% CI 38–96%')).toHaveLength(1);
         expect(screen.getAllByText('— · n=0')).toHaveLength(2);
         expect(screen.getAllByText('0% · 0/1')).toHaveLength(2);
-        // Overall column, with the timeouts counted.
-        expect(screen.getByRole('button', { name: /F2 overall: 80% · 4\/5/ })).toHaveTextContent('1 timeout');
+        // Aborted attempts are said apart, never in the rate: 4/5 succeeded · 2 aborted.
+        expect(screen.getByRole('button', { name: /F2 overall: 80% · 4\/5/ })).toHaveTextContent('2 aborted');
+        expect(screen.getByText(/2 aborted, not scored/)).toBeInTheDocument();
+    });
+
+    it('counts the scored trials carrying each label, per model', async () => {
+        renderResults();
+        const labels = await screen.findByRole('region', { name: 'Trials carrying each label' });
+        const slip = within(labels).getByRole('row', { name: /slip/i });
+        expect(slip).toHaveTextContent('Slip1/51/1');
+        expect(within(labels).getByRole('row', { name: /timeout/i })).toHaveTextContent('Timeout1/51/1');
+        expect(within(labels).queryByRole('row', { name: /regrasp/i })).not.toBeInTheDocument();
+    });
+
+    it('filters the trials by label without changing a success rate', async () => {
+        renderResults();
+        await screen.findAllByText('80% · 4/5');
+        const filter = screen.getByRole('group', { name: 'Show trials with these labels' });
+        await userEvent.click(within(filter).getByRole('button', { name: /slip/i }));
+
+        const trials = screen.getByRole('region', { name: 'Trials' });
+        expect(within(trials).getByRole('heading')).toHaveTextContent('All models and scenes · with Slip');
+        expect(within(trials).getAllByRole('row')).toHaveLength(3); // header, trial 01 (F2) and trial 03 (H2)
+        expect(within(trials).getByText('Recovered after the slip')).toBeInTheDocument();
+        expect(screen.getAllByText('80% · 4/5')).toHaveLength(2);
+        expect(screen.getAllByText('0% · 0/1')).toHaveLength(2);
+        expect(screen.getByText(/Only the list below is filtered/)).toBeInTheDocument();
     });
 
     it('names no highest rate before the schedule is complete', async () => {
@@ -151,7 +194,9 @@ describe('EvaluationResults', () => {
 
         await userEvent.click(await screen.findByRole('button', { name: /F2 on S1 · battery/ }));
         expect(screen.getByRole('heading', { name: 'F2 on S1 · battery' })).toBeInTheDocument();
-        expect(screen.getByText('7.4 s')).toBeInTheDocument();
+        expect(screen.getByText('Recovered after the slip')).toBeInTheDocument();
+        expect(screen.getByText('1 aborted before', { exact: false })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Edit / note: trial 02' })).toBeInTheDocument();
         const replay = await screen.findByRole('link', { name: /replay episode 1/i });
         expect(replay).toHaveAttribute('href', '/projects/project-1/datasets/dataset-eval/episodes/0');
         expect(screen.getByText('Episode 2 · not yet')).toBeInTheDocument();
@@ -164,6 +209,10 @@ describe('result helpers', () => {
         expect(formatRate({ n: 0, successes: 0, success_rate: null })).toBe('— · n=0');
         expect(formatInterval({ n: 5, ci_low: 0.376, ci_high: 0.964 })).toBe('95% CI 38–96%');
         expect(formatInterval({ n: 0, ci_low: null, ci_high: null })).toBeNull();
+        expect(abortedNote({ aborted: 2 })).toBe('2 aborted');
+        expect(abortedNote({ aborted: 0 })).toBeNull();
+        expect(formatLabelCount({ n: 10, labels: { slip: 3 } }, 'slip')).toBe('3/10');
+        expect(formatLabelCount({ n: 10, labels: {} }, 'slip')).toBe('0/10');
     });
 
     it('names the highest observed rate on a complete schedule, and every model on a tie', () => {

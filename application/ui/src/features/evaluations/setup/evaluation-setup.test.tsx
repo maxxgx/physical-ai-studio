@@ -2,19 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { beforeEach, describe, expect, it, rs } from '@rstest/core';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
-import { SchemaSceneSet, SchemaSessionState } from '../../../api/openapi-spec';
+import { SchemaLabelSuggestion, SchemaSceneSet, SchemaSessionState } from '../../../api/openapi-spec';
 import { http } from '../../../api/utils';
 import { server } from '../../../msw-node-setup';
 import { getMockedSceneSet } from '../../../test-utils/mocks/mock-evaluation';
 import { getMockedModel } from '../../../test-utils/mocks/mock-model';
 import { render } from '../../../test-utils/render';
+import { getEffectiveBindings } from '../../hotkeys/key-combo';
 import { Statuses } from '../../runtime-session/runtime-session-provider';
 import { EvaluationProvider } from '../evaluation-context';
+import { labelKeyProblem } from '../labels';
 import { EvaluationSetup, whyNotPreparable } from './evaluation-setup';
+import { whyLabelsInvalid } from './label-setup';
 import { SceneSetDraft, whyNotSavable } from './scene-set-editor';
 
 const PROJECT_ID = 'project-1';
@@ -53,8 +56,16 @@ const MODELS = [
 
 const created: { evaluation: unknown; dataset: unknown } = { evaluation: null, dataset: null };
 
-const useBackend = (sceneSets: SchemaSceneSet[]) =>
+const useBackend = (
+    sceneSets: SchemaSceneSet[],
+    {
+        suggestions = [],
+        bindings = {},
+    }: { suggestions?: SchemaLabelSuggestion[]; bindings?: Record<string, string> } = {}
+) =>
     server.use(
+        http.get('/api/settings', () => HttpResponse.json({ hotkeys: { bindings } } as never)),
+        http.get('/api/projects/{project_id}/evaluations/label-suggestions', () => HttpResponse.json(suggestions)),
         http.get('/api/projects/{project_id}/scene-sets', () => HttpResponse.json(sceneSets)),
         http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json([])),
         http.get('/api/projects/{project_id}/models', () => HttpResponse.json(MODELS)),
@@ -123,8 +134,70 @@ describe('EvaluationSetup', () => {
                 order: 'blocked',
                 time_limit_s: 60,
                 models: [expect.objectContaining({ model_id: 'model-a', backend: 'openvino', device: 'auto' })],
+                labels: [],
             })
         );
+    });
+
+    it('reuses the labels of earlier evaluations, adds typed ones and the preset, and sends them with the evaluation', async () => {
+        useBackend([getMockedSceneSet()], {
+            suggestions: [
+                { name: 'Slip', color: 'purple', key: 'd', evaluations: 2 },
+                { name: 'Regrasp', color: 'teal', key: null, evaluations: 1 },
+                { name: 'Timeout', color: 'gray', key: null, evaluations: 3 },
+            ],
+        });
+        renderSetup('?model_id=model-a');
+
+        const earlier = await screen.findByRole('group', { name: 'Labels from earlier evaluations' });
+        // Timeout is not offered: every evaluation has it.
+        expect(within(earlier).queryByRole('button', { name: /timeout/i })).not.toBeInTheDocument();
+        await userEvent.click(within(earlier).getByRole('button', { name: 'Reuse all 2' }));
+        expect(screen.queryByRole('group', { name: 'Labels from earlier evaluations' })).not.toBeInTheDocument();
+
+        await userEvent.type(screen.getByRole('textbox', { name: 'New label' }), 'Collision{Enter}');
+        await userEvent.type(screen.getByRole('textbox', { name: 'New label' }), 'slip{Enter}');
+        expect(screen.getByText('This evaluation has slip already.')).toBeInTheDocument();
+        await userEvent.clear(screen.getByRole('textbox', { name: 'New label' }));
+        await userEvent.click(screen.getByRole('button', { name: 'Add the Pick and place preset' }));
+
+        const list = screen.getByRole('list', { name: 'Labels for this evaluation' });
+        expect(
+            within(list)
+                .getAllByRole('textbox', { name: 'Label name' })
+                .map((field) => (field as HTMLInputElement).value)
+        ).toEqual(['Slip', 'Regrasp', 'Collision', 'Wrong box', 'Dropped', 'Human touch', 'Wrong object']);
+        expect(within(list).getByText(/Always there/)).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole('button', { name: 'Prepare evaluation' }));
+        await waitFor(() => expect(created.evaluation).not.toBeNull());
+        const labels = (created.evaluation as { labels: { name: string; color: string; key: string | null }[] }).labels;
+        expect(labels.slice(0, 3)).toEqual([
+            { name: 'Slip', color: 'purple', key: 'd' },
+            { name: 'Regrasp', color: 'teal', key: null },
+            { name: 'Collision', color: 'blue', key: null },
+        ]);
+        expect(labels).toHaveLength(7);
+    });
+
+    it('refuses a label key that scores the trial or is a Studio hotkey', async () => {
+        useBackend([getMockedSceneSet()], { bindings: { 'evaluation.start_trial': 'G' } });
+        renderSetup('?model_id=model-a');
+
+        await userEvent.type(await screen.findByRole('textbox', { name: 'New label' }), 'Slip{Enter}');
+        const key = screen.getByRole('textbox', { name: 'Key for Slip' });
+        await userEvent.type(key, 's');
+        expect(await screen.findByText('S scores the trial.')).toBeInTheDocument();
+        expect(screen.getByText('Fix the label keys.')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Prepare evaluation' })).toBeDisabled();
+
+        await userEvent.clear(key);
+        await userEvent.type(key, 'g');
+        expect(await screen.findByText("G is Studio's key for Start trial.")).toBeInTheDocument();
+
+        await userEvent.clear(key);
+        await userEvent.type(key, 'd');
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Prepare evaluation' })).toBeEnabled());
     });
 
     it('says why Prepare is off without a model', async () => {
@@ -133,6 +206,30 @@ describe('EvaluationSetup', () => {
 
         expect(await screen.findByText('Add the models to compare.')).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Prepare evaluation' })).toBeDisabled();
+    });
+});
+
+describe('label keys', () => {
+    const bindings = getEffectiveBindings({});
+
+    it('takes one letter or digit, never S, F or a key Studio or another label has', () => {
+        expect(labelKeyProblem('d', { otherKeys: [], bindings })).toBeNull();
+        expect(labelKeyProblem('', { otherKeys: [], bindings })).toBeNull();
+        expect(labelKeyProblem('7', { otherKeys: [], bindings })).toBeNull();
+        expect(labelKeyProblem('f', { otherKeys: [], bindings })).toBe('F scores the trial.');
+        expect(labelKeyProblem(' ', { otherKeys: [], bindings })).toBe('One letter or digit.');
+        expect(labelKeyProblem('d', { otherKeys: ['D'], bindings })).toBe('Another label has D.');
+        expect(labelKeyProblem('r', { otherKeys: [], bindings: { ...bindings, 'recording.start_episode': 'R' } })).toBe(
+            "R is Studio's key for Start episode."
+        );
+    });
+
+    it('needs a name for every label, once', () => {
+        const label = (name: string, key = '') => ({ id: name, name, color: 'blue' as const, key });
+        expect(whyLabelsInvalid([label('Slip'), label('Regrasp')], bindings)).toBeNull();
+        expect(whyLabelsInvalid([label(' ')], bindings)).toBe('Every label needs a name.');
+        expect(whyLabelsInvalid([label('Slip'), label('slip ')], bindings)).toBe('Two labels have the same name.');
+        expect(whyLabelsInvalid([label('Slip', 's')], bindings)).toBe('Fix the label keys.');
     });
 });
 
@@ -220,7 +317,7 @@ describe('SceneSetEditor', () => {
 });
 
 describe('whyNotSavable', () => {
-    const scene = { id: 'a', name: 'S1', prompt: 'Put it in', expected: '', objects: '', photo: null, start: null };
+    const scene = { id: 'a', name: 'S1', prompt: 'Put it in', objects: '', photo: null, start: null };
     const draft = (overrides: Partial<SceneSetDraft>): SceneSetDraft => ({
         id: null,
         name: 'Set',

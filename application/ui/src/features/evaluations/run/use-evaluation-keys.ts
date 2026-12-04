@@ -3,9 +3,9 @@ import { useEffect, useRef } from 'react';
 import { keyboardEventToCombo } from '../../hotkeys/key-combo';
 
 export interface EvaluationKeyHandlers {
-    /** By combo (``keyboardEventToCombo``): start, abort, release, as the settings bind them. */
+    /** By combo (``keyboardEventToCombo``): start, abort, Success and Fail, as the settings bind them. */
     combos: Record<string, (() => void) | undefined>;
-    /** By ``event.key``: the outcome digits, + and -, Enter. */
+    /** By ``event.key``, a letter lowercase whatever Shift or Caps Lock: the evaluation's label keys. */
     keys: Record<string, (() => void) | undefined>;
 }
 
@@ -16,7 +16,7 @@ const isTypingTarget = (target: EventTarget | null) =>
         target instanceof HTMLSelectElement ||
         target.isContentEditable);
 
-/** An open picker, menu or dialog owns the keyboard (Escape closes it, digits type into it). */
+/** An open picker, menu or dialog owns the keyboard (Escape closes it, letters type into it). */
 const isOverlayOpen = () => document.querySelector('[role="dialog"], [role="listbox"], [role="menu"]') !== null;
 
 /**
@@ -34,9 +34,10 @@ export const useEvaluationKeys = (handlers: EvaluationKeyHandlers) => {
             }
             const combo = keyboardEventToCombo(event);
             const plain = !event.ctrlKey && !event.altKey && !event.metaKey;
+            const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
             const handler =
                 (combo !== null ? latest.current.combos[combo] : undefined) ??
-                (plain ? latest.current.keys[event.key] : undefined);
+                (plain ? latest.current.keys[key] : undefined);
             if (handler !== undefined || event.key === ' ') {
                 event.preventDefault();
                 event.stopPropagation();

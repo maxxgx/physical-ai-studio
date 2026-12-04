@@ -208,3 +208,25 @@
 .model3 {
     background: var(--spectrum-global-color-static-fuchsia-400);
 }
+
+.note {
+    max-width: 28ch;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.filter {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.visuallyHidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+}

@@ -18,37 +18,27 @@ import {
     View,
 } from '@geti-ui/ui';
 import { Add, ChevronDownLight, ChevronRightSmallLight, Edit } from '@geti-ui/ui/icons';
-import { clsx } from 'clsx';
 
 import { $api } from '../../../api/client';
 import { SchemaModel, SchemaSceneSet, SchemaSessionState } from '../../../api/openapi-spec';
+import { getEffectiveBindings } from '../../hotkeys/key-combo';
 import { useProjectId } from '../../projects/use-project';
 import { failureOf, useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { useInferenceSettings } from '../../runtime-session/workspace/inference-settings';
 import { errorMessage, useEvaluations, useSceneSets } from '../api';
 import { useEvaluationContext } from '../evaluation-context';
-import { outcomeButtons } from '../outcomes';
 import { ScenePhoto } from '../scene-photo';
 import { ScheduleOrder } from '../schedule';
+import { LabelDraft, LabelSetup, toLabelWrites, useLabelSuggestions, whyLabelsInvalid } from './label-setup';
 import { defaultChoice, MAX_MODELS, ModelChoice, ModelChoices } from './model-choices';
 import { SceneSetEditor } from './scene-set-editor';
 import { SchedulePreview } from './schedule-preview';
 
-import shared from '../evaluations.module.css';
 import classes from './setup.module.css';
 
 export const SCORING_RULE =
-    'Object in the expected box before time runs out. Regrasps allowed. Human touch ends the trial.';
-
-/** The outcomes every new evaluation scores with (the backend's defaults). */
-const DEFAULT_OUTCOMES = [
-    { name: 'success', success: true },
-    { name: 'wrong box', success: false },
-    { name: 'wrong object', success: false },
-    { name: 'dropped', success: false },
-    { name: 'timeout', success: false },
-    { name: 'human touch', success: false },
-];
+    'Each trial ends Success (S) or Fail (F); running out of time is Fail. Abort (Esc) only when the trial was ' +
+    'not a valid test: it is not scored and runs again.';
 
 const SUMMARY_SCENES = 3;
 
@@ -67,6 +57,8 @@ export interface SetupInput {
     datasetName: string;
     timeLimit: number;
     isEditing: boolean;
+    /** Why the labels cannot be saved, if they cannot. */
+    labelsProblem?: string | null;
 }
 
 /** Why the evaluation cannot be prepared yet, or ``null`` when it can. */
@@ -78,6 +70,7 @@ export const whyNotPreparable = ({
     datasetName,
     timeLimit,
     isEditing,
+    labelsProblem = null,
 }: SetupInput): string | null => {
     if (state === null) {
         return 'Connecting to the robot…';
@@ -108,6 +101,9 @@ export const whyNotPreparable = ({
     }
     if (!(timeLimit > 0)) {
         return 'Set a time limit.';
+    }
+    if (labelsProblem !== null) {
+        return labelsProblem;
     }
     if (datasetName.trim() === '') {
         return 'Name the recording dataset.';
@@ -157,10 +153,7 @@ const SceneSummary = ({ project_id, sceneSet }: { project_id: string; sceneSet: 
                             <ScenePhoto project_id={project_id} photo={scene.photo ?? null} alt={scene.name} />
                         </div>
                         <div className={classes.sceneListText}>
-                            <span className={classes.sceneListName}>
-                                {scene.name}
-                                {scene.expected && <span className={classes.hint}> · {scene.expected}</span>}
-                            </span>
+                            <span className={classes.sceneListName}>{scene.name}</span>
                             <span className={classes.sceneListPrompt}>“{scene.prompt}”</span>
                         </div>
                     </li>
@@ -238,6 +231,10 @@ export const EvaluationSetup = () => {
     const [operator, setOperator] = useState('');
     const [notes, setNotes] = useState('');
     const [showRunSettings, setShowRunSettings] = useState(false);
+    const [labels, setLabels] = useState<LabelDraft[]>([]);
+    const { data: suggestions = [] } = useLabelSuggestions(project_id);
+    const { data: settings } = $api.useQuery('get', '/api/settings');
+    const bindings = getEffectiveBindings(settings?.hotkeys.bindings);
 
     const sceneSet = sceneSets?.find(({ id }) => id === sceneSetId) ?? (editing ? undefined : sceneSets?.at(0));
 
@@ -272,6 +269,7 @@ export const EvaluationSetup = () => {
         datasetName: shownDatasetName,
         timeLimit,
         isEditing: editing !== null,
+        labelsProblem: whyLabelsInvalid(labels, bindings),
     });
 
     const sceneCount = sceneSet?.scenes.length ?? 0;
@@ -306,6 +304,7 @@ export const EvaluationSetup = () => {
                     trials_per_scene: trialsPerScene,
                     order,
                     time_limit_s: timeLimit,
+                    labels: toLabelWrites(labels),
                     control: { hz, execution: { mode, request_threshold: threshold }, grace_s: 3 },
                     after_trial: 'teleop',
                     environment_id,
@@ -432,14 +431,14 @@ export const EvaluationSetup = () => {
                         formatOptions={{ style: 'unit', unit: 'second', unitDisplay: 'short' }}
                     />
                     <Text UNSAFE_className={classes.rule}>{SCORING_RULE}</Text>
-                    <div className={classes.outcomeChips} aria-label='Outcomes'>
-                        {outcomeButtons(DEFAULT_OUTCOMES).map((outcome) => (
-                            <span key={outcome.name} className={clsx(shared.tonePill, shared[outcome.tone])}>
-                                {outcome.label}
-                            </span>
-                        ))}
-                    </div>
                 </Flex>
+            </Section>
+            <Divider size='S' />
+            <Section
+                title='Labels for this evaluation'
+                aside={<Text UNSAFE_className={classes.hint}>Optional · tap during a trial</Text>}
+            >
+                <LabelSetup labels={labels} onChange={setLabels} suggestions={suggestions} bindings={bindings} />
             </Section>
             <Divider size='S' />
             <Section title='Recording'>

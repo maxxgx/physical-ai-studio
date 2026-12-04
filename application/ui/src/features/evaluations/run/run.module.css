@@ -1,4 +1,4 @@
-/* The run screen: side bar cards, outcome buttons, the header and the schedule. */
+/* The run screen: side bar cards, Success / Fail and the labels, the header and the schedule. */
 
 .panel {
     display: flex;
@@ -138,51 +138,27 @@
     background: rgb(0 0 0 / 25%);
 }
 
-.counters {
-    display: flex;
-    align-items: center;
-    gap: var(--spectrum-global-dimension-size-75);
-    padding-top: var(--spectrum-global-dimension-size-100);
-    border-top: 1px solid var(--spectrum-global-color-gray-300);
-}
-
-.counterLabel {
-    margin-right: var(--spectrum-global-dimension-size-50);
-    font-size: var(--spectrum-global-dimension-font-size-75);
-    color: var(--spectrum-global-color-gray-700);
-}
-
-.counterValue {
-    min-width: 2ch;
-    font-size: var(--spectrum-global-dimension-font-size-200);
-    font-weight: 700;
-    text-align: center;
-}
-
-.releaseButton {
-    margin-left: auto;
-}
-
-/* Outcomes: two columns, 52 px rows, never moving. */
-.outcomes {
+/* Success and Fail: two 48 px buttons, never moving; only enabled or not. */
+.resultButtons {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--spectrum-global-dimension-size-100);
 }
 
-.outcome {
+.resultButton {
     display: flex;
     align-items: center;
-    gap: var(--spectrum-global-dimension-size-75);
+    gap: var(--spectrum-global-dimension-size-100);
     min-height: 48px;
-    padding: 0 var(--spectrum-global-dimension-size-100);
+    padding: 0 var(--spectrum-global-dimension-size-150);
     border: 1px solid color-mix(in srgb, var(--tone) 55%, transparent);
     border-left: 3px solid var(--tone);
     border-radius: var(--spectrum-global-dimension-size-75);
     background: color-mix(in srgb, var(--tone) 14%, var(--spectrum-global-color-gray-200));
     color: var(--spectrum-global-color-gray-900);
     font: inherit;
-    font-weight: 600;
+    font-size: var(--spectrum-global-dimension-font-size-200);
+    font-weight: 700;
     text-align: left;
     cursor: pointer;
     transition:
@@ -190,33 +166,32 @@
         border-color 120ms ease;
 }
 
-.outcome:hover:not(:disabled) {
+.resultButton:hover:not(:disabled) {
     background: color-mix(in srgb, var(--tone) 26%, var(--spectrum-global-color-gray-200));
 }
 
-.outcome:focus-visible {
+.resultButton:focus-visible {
     outline: 2px solid var(--spectrum-global-color-static-blue-400);
     outline-offset: 2px;
 }
 
-.outcome:disabled {
+.resultButton:disabled {
     cursor: default;
     opacity: 0.45;
 }
 
-.preselected,
-.selectedOutcome {
+.selectedResult {
     background: color-mix(in srgb, var(--tone) 34%, var(--spectrum-global-color-gray-200));
     box-shadow: 0 0 0 2px var(--tone);
 }
 
-.outcomeKey {
+.resultKey {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex: none;
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     border-radius: 4px;
     background: rgb(0 0 0 / 30%);
     font-family: inherit;
@@ -224,20 +199,48 @@
     color: var(--spectrum-global-color-gray-900);
 }
 
-.outcomeIcon {
-    display: inline-flex;
-    flex: none;
-    color: var(--tone-strong);
+.abortButton {
+    width: 100%;
 }
 
-.outcomeIcon svg {
-    width: 16px;
-    height: 16px;
-    fill: currentColor;
+/* Labels sit under Abort, so however many there are, Abort stays where it is; a long list scrolls. */
+.observations {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-75);
+    padding-top: var(--spectrum-global-dimension-size-100);
+    border-top: 1px solid var(--spectrum-global-color-gray-300);
 }
 
-.outcomeLabel {
-    line-height: 1.15;
+.observationsTitle {
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--spectrum-global-color-gray-800);
+}
+
+.observationChips {
+    max-height: 124px;
+    overflow-y: auto;
+}
+
+.lastSaved {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spectrum-global-dimension-size-100);
+    min-height: var(--spectrum-global-dimension-size-400);
+    padding-top: var(--spectrum-global-dimension-size-75);
+    border-top: 1px solid var(--spectrum-global-color-gray-300);
+}
+
+.lastSavedText {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-800);
 }
 
 .noWrap {
@@ -256,13 +259,6 @@
 
 .pressed {
     outline: 2px solid var(--spectrum-global-color-static-orange-400);
-}
-
-.editGrid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--spectrum-global-dimension-size-100);
-    margin-top: var(--spectrum-global-dimension-size-150);
 }
 
 .complete {

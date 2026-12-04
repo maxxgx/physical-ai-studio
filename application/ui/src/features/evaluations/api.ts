@@ -17,10 +17,15 @@ export const useSceneSets = (project_id: string) =>
 export const useEvaluations = (project_id: string) =>
     $api.useQuery('get', EVALUATIONS, { params: { path: { project_id } } });
 
+/** A trial runs, or the time limit just stopped one and the backend is about to save it as Fail · Timeout. */
 const isLive = (evaluation: SchemaEvaluation | undefined) =>
-    evaluation?.trials?.some((trial) => trial.status === 'running') ?? false;
+    evaluation?.trials?.some(
+        (trial) =>
+            trial.status === 'running' ||
+            (trial.status === 'stopped' && trial.ended_by === 'time_limit' && trial.result == null)
+    ) ?? false;
 
-/** The evaluation, read again every second while a trial runs. */
+/** The evaluation, read again every second while a trial runs (or is being saved at its time limit). */
 export const useEvaluation = (project_id: string, evaluation_id: string | null, { poll = false } = {}) =>
     $api.useQuery(
         'get',
