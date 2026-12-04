@@ -5,3 +5,11 @@
     padding: var(--spectrum-global-dimension-size-300);
     border-radius: var(--spectrum-global-dimension-size-50);
 }
+
+.parentLine {
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-75);
+    margin-bottom: var(--spectrum-global-dimension-size-100);
+    color: var(--spectrum-global-color-gray-800);
+}

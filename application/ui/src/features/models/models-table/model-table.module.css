@@ -6,3 +6,9 @@
     color: var(--spectrum-gray-600);
     font-size: var(--spectrum-global-dimension-static-font-size-75);
 }
+
+.nameCell {
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+}

@@ -1,0 +1,237 @@
+.view {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-150);
+    height: 100%;
+    min-height: 0;
+}
+
+.toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: var(--spectrum-global-dimension-size-200);
+}
+
+.caption {
+    color: var(--spectrum-global-color-gray-700);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.wrap {
+    position: relative;
+    flex: 1;
+    min-height: 420px;
+    overflow: hidden;
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-global-dimension-size-100);
+    background: var(--spectrum-global-color-gray-75);
+    touch-action: none;
+    cursor: grab;
+}
+
+.dragging {
+    cursor: grabbing;
+}
+
+.svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.tools {
+    position: absolute;
+    top: var(--spectrum-global-dimension-size-150);
+    right: var(--spectrum-global-dimension-size-150);
+    z-index: 1;
+    display: flex;
+    gap: var(--spectrum-global-dimension-size-75);
+}
+
+.help {
+    position: absolute;
+    top: var(--spectrum-global-dimension-size-150);
+    left: var(--spectrum-global-dimension-size-150);
+    z-index: 1;
+    padding: var(--spectrum-global-dimension-size-50) var(--spectrum-global-dimension-size-100);
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-global-dimension-size-75);
+    background: var(--spectrum-global-color-gray-75);
+    color: var(--spectrum-global-color-gray-700);
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    pointer-events: none;
+}
+
+/* Edges: "fine-tuned from", thicker for more training steps; dashed when the steps are unknown (imported). */
+.edge {
+    fill: none;
+    stroke: var(--spectrum-global-color-gray-500);
+    stroke-linecap: round;
+    transition: opacity 0.15s;
+}
+
+.edgeUnknownSteps {
+    stroke-dasharray: 5 5;
+}
+
+.edgeLabel rect {
+    fill: var(--spectrum-global-color-gray-50);
+    stroke: var(--spectrum-global-color-gray-300);
+}
+
+.edgeLabel text {
+    fill: var(--spectrum-global-color-gray-800);
+    font-family: var(--spectrum-global-font-family-code, monospace);
+    font-size: 11px;
+}
+
+.edgeLabel,
+.node,
+.pill {
+    transition: opacity 0.15s;
+}
+
+.node {
+    cursor: pointer;
+    outline: none;
+}
+
+.nodeBox {
+    fill: var(--spectrum-global-color-gray-50);
+    stroke: var(--spectrum-global-color-gray-400);
+    stroke-width: 1;
+}
+
+.node:hover .nodeBox,
+.node:focus-visible .nodeBox,
+.on .nodeBox {
+    stroke: var(--spectrum-global-color-gray-900);
+    stroke-width: 1.6;
+}
+
+.selected .nodeBox {
+    stroke: var(--spectrum-global-color-blue-600);
+    stroke-width: 2.4;
+}
+
+.meta {
+    fill: var(--spectrum-global-color-gray-700);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.name {
+    fill: var(--spectrum-global-color-gray-900);
+    font-size: 17px;
+    font-weight: 800;
+}
+
+.id {
+    fill: var(--spectrum-global-color-gray-700);
+    font-family: var(--spectrum-global-font-family-code, monospace);
+    font-size: 12px;
+}
+
+.chip {
+    fill: var(--spectrum-global-color-gray-200);
+}
+
+.chipAccent {
+    fill: var(--spectrum-global-color-seafoam-600);
+}
+
+.chipText {
+    fill: var(--spectrum-global-color-gray-900);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.chipEmpty {
+    fill: var(--spectrum-global-color-gray-600);
+    font-size: 12px;
+}
+
+.barTrack {
+    fill: var(--spectrum-global-color-gray-200);
+}
+
+/* Data-mix colours: sim cool, real warm, model-driven violet, unknown grey (the hub's split). */
+.simTeleop {
+    fill: var(--spectrum-global-color-blue-500);
+    background: var(--spectrum-global-color-blue-500);
+}
+
+.realTeleop {
+    fill: var(--spectrum-global-color-orange-500);
+    background: var(--spectrum-global-color-orange-500);
+}
+
+.modelDriven {
+    fill: var(--spectrum-global-color-purple-500);
+    background: var(--spectrum-global-color-purple-500);
+}
+
+.unknown {
+    fill: var(--spectrum-global-color-gray-500);
+    background: var(--spectrum-global-color-gray-500);
+}
+
+.pill rect {
+    fill: var(--spectrum-global-color-gray-200);
+    stroke: var(--spectrum-global-color-gray-400);
+    stroke-dasharray: 3 3;
+}
+
+.pill text {
+    fill: var(--spectrum-global-color-gray-800);
+    font-size: 11.5px;
+}
+
+.pillAction {
+    fill: var(--spectrum-global-color-blue-700);
+    font-weight: 700;
+    cursor: pointer;
+    text-decoration: underline;
+}
+
+.hl .edge:not(.on),
+.hl .node:not(.on),
+.hl .edgeLabel:not(.on),
+.hl .pill:not(.on) {
+    opacity: 0.16;
+}
+
+.edge.on {
+    stroke: var(--spectrum-global-color-gray-900);
+}
+
+.legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-200);
+    color: var(--spectrum-global-color-gray-800);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-75);
+}
+
+.swatch {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border-radius: 2px;
+}
+
+.empty {
+    padding: var(--spectrum-global-dimension-size-400);
+    color: var(--spectrum-global-color-gray-700);
+    text-align: center;
+}

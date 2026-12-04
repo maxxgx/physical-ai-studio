@@ -20,11 +20,14 @@ const MODEL_COLUMNS: TableColumn[] = [
 interface ModelsListProps {
     models: SchemaModel[];
     jobs: SchemaJob[];
+    /** A model to open and scroll to, as the lineage tree or a link asks. */
+    focusModelId?: string | null;
     onRetrain: (model: SchemaModel) => void;
     onViewLogs: (model: SchemaModel) => void;
+    onShowInLineage?: (model: SchemaModel) => void;
 }
 
-export const ModelsList = ({ models, jobs, onRetrain, onViewLogs }: ModelsListProps) => {
+export const ModelsList = ({ models, jobs, focusModelId, onRetrain, onViewLogs, onShowInLineage }: ModelsListProps) => {
     const sortedModels = models.toSorted(
         (a, b) => new Date(b.created_at!).getTime() - new Date(a.created_at!).getTime()
     );
@@ -48,6 +51,9 @@ export const ModelsList = ({ models, jobs, onRetrain, onViewLogs }: ModelsListPr
                 <ModelRow
                     key={model.id}
                     model={model}
+                    models={models}
+                    isFocused={model.id === focusModelId}
+                    onShowInLineage={onShowInLineage ? () => onShowInLineage(model) : undefined}
                     trainingJob={model.train_job_id ? jobsById.get(model.train_job_id) : undefined}
                     onDelete={() => deleteModel(model)}
                     onRetrain={() => onRetrain(model)}
