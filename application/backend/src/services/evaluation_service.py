@@ -14,12 +14,14 @@ from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from db.schema import ProjectEnvironmentDB
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType
-from repositories.evaluation_repo import EvaluationRepository, SceneSetRepository
+from repositories.evaluation_repo import EvaluationRepository, SceneSetRepository, TrialWrite
 from schemas.evaluation import (
     LABEL_COLORS,
+    MAX_LABELS,
     TIMEOUT_LABEL,
     Evaluation,
     EvaluationCreate,
@@ -40,6 +42,7 @@ from schemas.evaluation import (
     TrialAnnotation,
     TrialEndedBy,
     TrialScore,
+    normal_label_name,
 )
 from services.evaluation_results import evaluation_results
 from services.evaluation_schedule import build_schedule
@@ -252,6 +255,14 @@ class EvaluationService:
             raise ResourceNotFoundError(ResourceType.DATASET, create.dataset_id)
         if create.environment_id is not None and not await self._environment_exists(project_id, create.environment_id):
             raise ResourceNotFoundError(ResourceType.ENVIRONMENT, create.environment_id)
+        labels = evaluation_labels(create.labels)
+        if len(labels) > MAX_LABELS:
+            raise EvaluationError(
+                f"An evaluation has at most {MAX_LABELS} labels, Timeout included.",
+                error_code="too_many_labels",
+                http_status=400,
+            )
+        check_hotkey_conflicts([label.key for label in labels])
 
         evaluation = Evaluation(
             id=uuid4(),
@@ -263,7 +274,7 @@ class EvaluationService:
             trials_per_scene=create.trials_per_scene,
             order=create.order,
             time_limit_s=create.time_limit_s,
-            labels=evaluation_labels(create.labels),
+            labels=labels,
             control=create.control,
             after_trial=create.after_trial,
             environment_id=create.environment_id,
@@ -332,6 +343,7 @@ class EvaluationService:
                 "ended_by": None,
                 "error": None,
                 "episode_index": None,
+                "attempt": trial.attempt + 1,
             }
         )
         repo = self._evaluations(project_id)
@@ -373,40 +385,83 @@ class EvaluationService:
     ) -> EvaluationTrial:
         """Record the result of a stopped (or already scored) trial, and its labels and note if sent.
 
-        ``add_label_ids`` are added to the labels the trial has (the time limit adds Timeout).
+        The result, the labels, the note and the evaluation's completion commit together, and only if the trial is
+        still the attempt scored (``score.attempt``, else the one in ``trial``). ``add_label_ids`` are added to the
+        labels the trial has (the time limit adds Timeout). A trial its closed session interrupted stays unscored: it
+        is an aborted attempt, run again with Prepare retry.
 
         Raises:
-            EvaluationError: A label is not one of the evaluation's (400), or the trial has not run.
+            EvaluationError: A label is not one of the evaluation's (400), the trial has not run, was interrupted, or
+                has started again since.
         """
-        check_label_ids(evaluation, score.label_ids)
-        if trial.status not in {"stopped", "scored"}:
-            raise EvaluationError(f"Trial {trial.index} has not run yet.", error_code="trial_not_run")
-        repo = self._evaluations(project_id)
-        await repo.save_trial(evaluation.id, trial.model_copy(update={"status": "scored", "result": score.result}))
-        await repo.set_annotations(
-            evaluation.id, trial.index, label_ids=score.label_ids, add_label_ids=add_label_ids, notes=score.notes
+        check_label_ids(evaluation, [*(score.label_ids or []), *(add_label_ids or [])])
+        attempt = score.attempt if score.attempt is not None else trial.attempt
+        written = await self._evaluations(project_id).write_trial(
+            evaluation.id,
+            trial.index,
+            TrialWrite(
+                statuses=frozenset({"stopped", "scored"}),
+                attempt=attempt,
+                values={"status": "scored", "result": score.result},
+                label_ids=score.label_ids,
+                add_label_ids=add_label_ids or [],
+                notes=score.notes,
+                not_interrupted=True,
+                finish_when_scored=True,
+            ),
         )
-        others_done = all(t.status == "scored" for t in evaluation.trials if t.index != trial.index)
-        if others_done and evaluation.status != "finished":
-            await repo.set_fields(evaluation.id, status="finished", finished_at=now())
+        if not written:
+            raise self._refusal(await self._read_trial(project_id, evaluation.id, trial.index), attempt)
         return await self._read_trial(project_id, evaluation.id, trial.index)
 
     async def annotate_trial(
         self, project_id: UUID, evaluation_id: UUID, index: int, annotation: TrialAnnotation
     ) -> EvaluationTrial:
-        """Set the labels or note of a trial that runs or ran; it keeps running, and keeps its result.
+        """Put labels on or off, or set the note, of one attempt of a trial; it keeps running, and keeps its result.
 
         Raises:
-            EvaluationError: A label is not one of the evaluation's (400), or the trial has not started.
+            EvaluationError: A label is not one of the evaluation's, or is both added and removed (400); the trial
+                has not started, or another attempt has started since (409).
         """
-        evaluation, trial = await self.trial(project_id, evaluation_id, index)
-        check_label_ids(evaluation, annotation.label_ids)
-        if trial.status == "pending":
-            raise EvaluationError(f"Trial {index} has not started.", error_code="trial_not_run")
-        await self._evaluations(project_id).set_annotations(
-            evaluation_id, index, label_ids=annotation.label_ids, notes=annotation.notes
+        evaluation = await self.get_evaluation(project_id, evaluation_id)
+        if not 0 <= index < len(evaluation.trials):
+            raise ResourceNotFoundError(ResourceType.EVALUATION_TRIAL, f"{evaluation_id}/{index}")
+        check_label_ids(evaluation, [*annotation.add_label_ids, *annotation.remove_label_ids])
+        if set(annotation.add_label_ids) & set(annotation.remove_label_ids):
+            raise EvaluationError(
+                "A label cannot be put on and taken off at once.", error_code="label_conflict", http_status=400
+            )
+        written = await self._evaluations(project_id).write_trial(
+            evaluation_id,
+            index,
+            TrialWrite(
+                statuses=frozenset({"running", "stopped", "scored"}),
+                attempt=annotation.attempt,
+                add_label_ids=annotation.add_label_ids,
+                remove_label_ids=annotation.remove_label_ids,
+                notes=annotation.notes,
+            ),
         )
+        if not written:
+            raise self._refusal(await self._read_trial(project_id, evaluation_id, index), annotation.attempt)
         return await self._read_trial(project_id, evaluation_id, index)
+
+    @staticmethod
+    def _refusal(trial: EvaluationTrial, attempt: int) -> EvaluationError:
+        """Why a write for ``attempt`` of ``trial`` (as it is now) did not apply."""
+        if trial.status == "pending" or trial.attempt == 0:
+            return EvaluationError(f"Trial {trial.index} has not run yet.", error_code="trial_not_run")
+        if trial.attempt != attempt:
+            return EvaluationError(
+                f"Trial {trial.index} has started again since (attempt {trial.attempt}, not {attempt}).",
+                error_code="stale_attempt",
+            )
+        if trial.status == "stopped" and trial.ended_by == "session_closed" and trial.result is None:
+            return EvaluationError(
+                f"Trial {trial.index} was interrupted: it is not scored; Prepare retry runs it again.",
+                error_code="trial_interrupted",
+            )
+        return EvaluationError(f"Trial {trial.index} is {trial.status}.", error_code="trial_not_scorable")
 
     async def _read_trial(self, project_id: UUID, evaluation_id: UUID, index: int) -> EvaluationTrial:
         return (await self.trial(project_id, evaluation_id, index))[1]
@@ -417,45 +472,63 @@ class EvaluationService:
         """Add a label to one evaluation.
 
         Raises:
-            EvaluationError: Its name or key is taken in the evaluation (400).
+            EvaluationError: Its name or key is taken in the evaluation or by a Studio hotkey, or the evaluation has
+                ``MAX_LABELS`` labels (400).
         """
         evaluation = await self.get_evaluation(project_id, evaluation_id)
+        if len(evaluation.labels) >= MAX_LABELS:
+            raise EvaluationError(
+                f"An evaluation has at most {MAX_LABELS} labels.", error_code="too_many_labels", http_status=400
+            )
         label = evaluation_labels([write], taken=evaluation.labels, with_timeout=False)[0]
         if timeout_label(evaluation) is not None:
             label = label.model_copy(update={"builtin": None})
         _check_unique(evaluation.labels, label)
-        await self._evaluations(project_id).add_label(evaluation_id, label)
+        check_hotkey_conflicts([label.key])
+        try:
+            await self._evaluations(project_id).add_label(evaluation_id, label)
+        except IntegrityError as error:  # another request took the name or key first
+            raise _taken(label) from error
         return label
 
     async def update_label(
         self, project_id: UUID, evaluation_id: UUID, label_id: UUID, update: LabelUpdate
     ) -> EvaluationLabel:
-        """Rename one evaluation's label, or change its colour or key; other evaluations' labels never change.
+        """Rename one evaluation's label, or change its colour or key; only the fields sent change.
+
+        Other evaluations' labels never change.
 
         Raises:
             ResourceNotFoundError: The evaluation has no such label.
-            EvaluationError: The new name or key is taken in the evaluation (400).
+            EvaluationError: The new name or key is taken in the evaluation or by a Studio hotkey (400).
         """
         evaluation = await self.get_evaluation(project_id, evaluation_id)
         label = next((label for label in evaluation.labels if label.id == label_id), None)
         if label is None:
             raise ResourceNotFoundError(ResourceType.EVALUATION_LABEL, label_id)
         changes = update.model_dump(include=update.model_fields_set)
-        if changes.get("name") is None:
-            changes.pop("name", None)
-        if changes.get("color") is None:
-            changes.pop("color", None)
+        for field in ("name", "color"):
+            if changes.get(field) is None:
+                changes.pop(field, None)
         updated = label.model_copy(update=changes)
         _check_unique([other for other in evaluation.labels if other.id != label_id], updated)
-        await self._evaluations(project_id).update_label(evaluation_id, updated)
-        return updated
+        if "key" in changes:
+            check_hotkey_conflicts([updated.key])
+        if changes:
+            try:
+                await self._evaluations(project_id).update_label(evaluation_id, label_id, changes)
+            except IntegrityError as error:
+                raise _taken(updated) from error
+        return next(
+            label for label in (await self.get_evaluation(project_id, evaluation_id)).labels if label.id == label_id
+        )
 
     async def label_suggestions(self, project_id: UUID) -> list[LabelSuggestion]:
         """The labels of the project's evaluations, one per name (case aside), as the latest evaluation had it."""
         suggestions: dict[str, LabelSuggestion] = {}
         seen: dict[str, set[str]] = {}
         for label, evaluation_id in await self._evaluations(project_id).project_labels():
-            name = label.name.casefold()
+            name = normal_label_name(label.name)
             if name not in suggestions:
                 suggestions[name] = LabelSuggestion(name=label.name, color=label.color, key=label.key, evaluations=0)
             seen.setdefault(name, set()).add(evaluation_id)
@@ -476,10 +549,9 @@ class EvaluationService:
             repeat=trial.repeat,
             prompt=trial.prompt,
             aborts=trial.aborts + aborted,
+            attempt=trial.attempt,
         )
-        repo = self._evaluations(project_id)
-        await repo.save_trial(evaluation_id, pending)
-        await repo.set_annotations(evaluation_id, trial.index, label_ids=[], notes="")
+        await self._evaluations(project_id).save_trial(evaluation_id, pending, clear_annotations=True)
         return pending
 
 
@@ -492,7 +564,7 @@ def evaluation_labels(
     for write in writes:
         color = write.color or _next_color(used)
         used.append(color)
-        timeout = write.name.casefold() == TIMEOUT_LABEL.casefold()
+        timeout = normal_label_name(write.name) == normal_label_name(TIMEOUT_LABEL)
         labels.append(
             EvaluationLabel(
                 id=uuid4(), name=write.name, color=color, key=write.key, builtin="timeout" if timeout else None
@@ -513,6 +585,33 @@ def timeout_label(evaluation: Evaluation) -> EvaluationLabel | None:
     return next((label for label in evaluation.labels if label.builtin == "timeout"), None)
 
 
+def check_hotkey_conflicts(keys: list[str | None]) -> None:
+    """Refuse a label key a Studio hotkey has (the settings' overrides; S, F, Space and Esc are refused anyway).
+
+    Raises:
+        EvaluationError: Which key, and which action has it (400).
+    """
+    bindings = get_settings().hotkeys.bindings
+    for key in keys:
+        if key is None:
+            continue
+        action = next((action for action, combo in bindings.items() if combo.lower() == key), None)
+        if action is not None:
+            raise EvaluationError(
+                f"Key {key.upper()} is Studio's hotkey for {action}; pick another key.",
+                error_code="label_key_taken",
+                http_status=400,
+            )
+
+
+def _taken(label: EvaluationLabel) -> EvaluationError:
+    return EvaluationError(
+        f"This evaluation has a label {label.name!r} or key {label.key!r} already.",
+        error_code="label_exists",
+        http_status=409,
+    )
+
+
 def check_label_ids(evaluation: Evaluation, label_ids: list[UUID] | None) -> None:
     """Raises:
     EvaluationError: A label is not one of the evaluation's (400).
@@ -527,7 +626,7 @@ def check_label_ids(evaluation: Evaluation, label_ids: list[UUID] | None) -> Non
 
 
 def _check_unique(others: list[EvaluationLabel], label: EvaluationLabel) -> None:
-    if any(other.name.casefold() == label.name.casefold() for other in others):
+    if any(normal_label_name(other.name) == normal_label_name(label.name) for other in others):
         raise EvaluationError(
             f"This evaluation has a label {label.name!r} already.", error_code="label_exists", http_status=400
         )

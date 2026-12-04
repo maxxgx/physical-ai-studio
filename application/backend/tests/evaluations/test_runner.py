@@ -12,11 +12,14 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from exceptions import EvaluationError, ResourceNotFoundError
+from repositories.evaluation_repo import EvaluationRepository, TrialWrite
 from runtime_session.bus import command_key
 from runtime_session.session import Resolvers, RuntimeSession
 from schemas.dataset import Dataset
@@ -44,7 +47,7 @@ from tests.workers.fake_model import FakeModelWorker
 from workers.dataset_worker import RecordingStatus
 
 if TYPE_CHECKING:
-    from schemas.evaluation import Evaluation
+    from schemas.evaluation import Evaluation, EvaluationTrial
 
     from .conftest import Seeded
 
@@ -157,7 +160,7 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
     # A label tapped while the model drives: the trial keeps running and recording.
     async with db_factory() as db:
         tapped = await EvaluationService(db).annotate_trial(
-            seeded.project_id, evaluation.id, 0, TrialAnnotation(label_ids=[slip])
+            seeded.project_id, evaluation.id, 0, TrialAnnotation(attempt=1, add_label_ids=[slip])
         )
     assert (tapped.status, tapped.label_ids, tapped.result) == ("running", [slip], None)
     assert runner.running_trial(evaluation.id) == 0
@@ -247,7 +250,10 @@ async def test_reset_discards_the_running_episode_and_the_trial_can_run_again(
     await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
     async with db_factory() as db:
         await EvaluationService(db).annotate_trial(
-            seeded.project_id, evaluation.id, 0, TrialAnnotation(label_ids=[evaluation.labels[0].id], notes="x")
+            seeded.project_id,
+            evaluation.id,
+            0,
+            TrialAnnotation(attempt=1, add_label_ids=[evaluation.labels[0].id], notes="x"),
         )
     await asyncio.sleep(0.2)
     # Abort (Esc): not scored, counted apart, and run again; its labels and note go with the attempt.
@@ -359,6 +365,10 @@ async def test_a_trial_whose_session_closes_is_stopped_as_interrupted_at_once(
     async with db_factory() as db:
         interrupted = await EvaluationService(db).results(seeded.project_id, evaluation.id)
     assert (interrupted.models[0].n, interrupted.models[0].aborted) == (0, 1)
+    # An interrupted attempt is not a test: it cannot be scored, only run again.
+    with pytest.raises(EvaluationError) as refused:
+        await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success"))
+    assert refused.value.error_code == "trial_interrupted"
     # Prepare retry: the trial runs again; the interrupted attempt counts as aborted.
     retried = await runner.reset_trial(seeded.project_id, evaluation.id, 0)
     assert (retried.status, retried.aborts) == ("pending", 1)
@@ -466,3 +476,128 @@ def test_capture_start_reads_the_seed_and_objects_of_a_simulation() -> None:
     assert capture_start(None, {"seed": None}).sim_seed is None
     assert move_time({"a": 0.0}, {"a": 90.0}) == 3.0
     assert move_time({"a": 0.0}, {"a": 0.1}) == 1.5
+
+
+async def _annotate(db_factory, seeded: Seeded, evaluation: Evaluation, index: int, **annotation) -> EvaluationTrial:
+    async with db_factory() as db:
+        return await EvaluationService(db).annotate_trial(
+            seeded.project_id, evaluation.id, index, TrialAnnotation(**annotation)
+        )
+
+
+async def test_late_and_reversed_label_taps_change_only_their_label_and_never_the_result(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip"), LabelWrite(name="Regrasp")])
+    slip, regrasp, _ = (label.id for label in evaluation.labels)
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip])
+
+    # S is result-only: it keeps the label tapped before it.
+    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
+    assert (scored.result, scored.label_ids) == ("success", [slip])
+    # A tap that arrives after S (sent before it) still lands on that attempt, and only adds its own label;
+    # a "Slip off" overtaken by it removes Slip and nothing else.
+    late = await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[regrasp])
+    assert late.label_ids == [slip, regrasp]
+    reversed_ = await _annotate(db_factory, seeded, evaluation, 0, attempt=1, remove_label_ids=[slip])
+    assert (reversed_.result, reversed_.label_ids) == ("success", [regrasp])
+    with pytest.raises(EvaluationError) as refused:
+        await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip], remove_label_ids=[slip])
+    assert refused.value.error_code == "label_conflict"
+
+
+async def test_a_tap_sent_for_an_aborted_attempt_never_reaches_the_next_one(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip")])
+    slip = evaluation.labels[0].id
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    await runner.reset_trial(seeded.project_id, evaluation.id, 0)  # Abort
+
+    with pytest.raises(EvaluationError) as refused:
+        await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip], notes="late")
+    assert refused.value.error_code == "trial_not_run"
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    with pytest.raises(EvaluationError) as refused:
+        await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip], notes="late")
+    assert refused.value.error_code == "stale_attempt"
+    # A score for the aborted attempt neither stops nor scores the new one.
+    with pytest.raises(EvaluationError) as refused:
+        await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1))
+    assert refused.value.error_code == "stale_attempt"
+    trial = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert (trial.status, trial.attempt, trial.label_ids, trial.notes) == ("running", 2, [], "")
+    assert runner.running_trial(evaluation.id) == 0
+
+
+async def test_a_tap_after_the_time_limit_keeps_timeout(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=0.5, labels=[LabelWrite(name="Slip")])
+    slip, timeout = (label.id for label in evaluation.labels)
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+
+    async def scored() -> bool:
+        return (await _read(db_factory, seeded, evaluation)).trials[0].status == "scored"
+
+    deadline = time.monotonic() + 15
+    while not await scored():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.05)
+    tapped = await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip])
+    assert (tapped.result, tapped.label_ids) == ("fail", [slip, timeout])
+
+
+async def test_the_time_limit_does_not_score_a_trial_whose_episode_was_not_saved(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=0.5)
+    end = EvaluationRunner._end
+
+    async def unsaved(self, running, evaluation, trial, ended_by):
+        _, _, ended_by = await end(self, running, evaluation, trial, ended_by)
+        return None, "The episode was not saved: disk full", ended_by
+
+    with patch.object(EvaluationRunner, "_end", unsaved):
+        await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+        await _until(lambda: runner.running_trial(evaluation.id) is None, within=15)
+        await asyncio.sleep(0.3)
+    trial = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert (trial.status, trial.ended_by, trial.result, trial.label_ids) == ("stopped", "time_limit", None, [])
+    assert "disk full" in trial.error
+    # The operator decides.
+    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1))
+    assert scored.result == "fail"
+
+
+async def test_a_failed_label_write_rolls_the_whole_score_back(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded)
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    await runner.stop_trial(seeded.project_id, evaluation.id, 0)
+
+    async with db_factory() as db:
+        repo = EvaluationRepository(db, seeded.project_id)
+        with pytest.raises(IntegrityError):  # no such label: the link row breaks its foreign key
+            await repo.write_trial(
+                evaluation.id,
+                0,
+                TrialWrite(
+                    statuses=frozenset({"stopped"}),
+                    attempt=1,
+                    values={"status": "scored", "result": "success"},
+                    label_ids=[uuid4()],
+                    notes="never",
+                    finish_when_scored=True,
+                ),
+            )
+    read = await _read(db_factory, seeded, evaluation)
+    assert (read.trials[0].status, read.trials[0].result, read.trials[0].notes) == ("stopped", None, "")
+    assert read.status == "running"

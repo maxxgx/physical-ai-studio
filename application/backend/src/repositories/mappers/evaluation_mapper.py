@@ -1,6 +1,6 @@
 from db.schema import EvaluationDB, EvaluationLabelDB, EvaluationTrialDB, SceneSetDB
 from repositories.mappers.base_mapper_interface import IBaseMapper
-from schemas.evaluation import Evaluation, EvaluationLabel, EvaluationTrial, SceneSet
+from schemas.evaluation import Evaluation, EvaluationLabel, EvaluationTrial, SceneSet, normal_label_name
 
 _ANNOTATIONS = {"index", "label_ids", "notes"}
 """Trial fields not in its own columns (``label_ids``), or written only with the labels (``notes``)."""
@@ -58,6 +58,7 @@ class EvaluationLabelMapper(IBaseMapper):
             evaluation_id=evaluation_id,
             position=position,
             name=db_schema.name,
+            name_key=normal_label_name(db_schema.name),
             color=db_schema.color,
             key=db_schema.key,
             builtin=db_schema.builtin,

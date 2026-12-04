@@ -1,10 +1,13 @@
 """Scene sets and evaluations, with their trials, in the project's database."""
 
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.schema import EvaluationDB, EvaluationLabelDB, EvaluationTrialDB, EvaluationTrialLabelDB, SceneSetDB
@@ -15,7 +18,24 @@ from repositories.mappers.evaluation_mapper import (
     EvaluationTrialMapper,
     SceneSetMapper,
 )
-from schemas.evaluation import Evaluation, EvaluationLabel, EvaluationTrial, SceneSet
+from schemas.evaluation import Evaluation, EvaluationLabel, EvaluationTrial, SceneSet, normal_label_name
+
+
+@dataclass(frozen=True)
+class TrialWrite:
+    """What ``EvaluationRepository.write_trial`` writes, and what the trial must still be for it to apply."""
+
+    statuses: frozenset[str]
+    attempt: int | None
+    """``None``: any attempt."""
+    values: dict[str, Any] = field(default_factory=dict)
+    label_ids: list[UUID] | None = None
+    """Replaces the trial's labels; else ``add_label_ids`` and ``remove_label_ids`` change only those."""
+    add_label_ids: list[UUID] = field(default_factory=list)
+    remove_label_ids: list[UUID] = field(default_factory=list)
+    notes: str | None = None
+    not_interrupted: bool = False
+    finish_when_scored: bool = False
 
 
 class SceneSetRepository(ProjectBaseRepository[SceneSet, SceneSetDB]):
@@ -81,69 +101,148 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
             raise ValueError(f"Evaluation {evaluation_id} has no trial {index}")
         return row
 
-    async def save_trial(self, evaluation_id: UUID, trial: EvaluationTrial) -> None:
-        """Write the trial's state: every field but its labels and note.
+    async def save_trial(self, evaluation_id: UUID, trial: EvaluationTrial, *, clear_annotations: bool = False) -> None:
+        """Write the trial's state: every field but its labels and note, in one commit.
 
-        Those change while the trial runs and stops (the operator taps a label as the episode saves), so only
-        ``set_annotations`` writes them, from what the operator sent, never from a copy read before.
+        Labels and the note change while the trial runs and stops (the operator taps a label as the episode saves), so
+        only ``write_trial`` writes them, guarded by the attempt; ``clear_annotations`` drops them with this write (the
+        trial runs again).
         """
-        row = await self._trial_row(evaluation_id, trial.index)
-        fresh = EvaluationTrialMapper.to_schema(trial)
-        for column in (c.key for c in EvaluationTrialDB.__table__.columns):
-            if column not in {"evaluation_id", "position", "notes"}:
-                setattr(row, column, getattr(fresh, column))
-        await self.db.commit()
+        try:
+            row = await self._trial_row(evaluation_id, trial.index)
+            fresh = EvaluationTrialMapper.to_schema(trial)
+            for column in (c.key for c in EvaluationTrialDB.__table__.columns):
+                if column not in {"evaluation_id", "position", "notes"}:
+                    setattr(row, column, getattr(fresh, column))
+            if clear_annotations:
+                row.notes = ""
+                await self.db.execute(
+                    delete(EvaluationTrialLabelDB).where(
+                        EvaluationTrialLabelDB.evaluation_id == str(evaluation_id),
+                        EvaluationTrialLabelDB.position == trial.index,
+                    )
+                )
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
 
-    async def set_annotations(
-        self,
-        evaluation_id: UUID,
-        index: int,
-        *,
-        label_ids: list[UUID] | None = None,
-        add_label_ids: list[UUID] | None = None,
-        notes: str | None = None,
-    ) -> None:
-        """Replace the trial's labels (``label_ids``), add some (``add_label_ids``), or its note; ``None`` keeps."""
-        row = await self._trial_row(evaluation_id, index)
-        if notes is not None:
-            row.notes = notes
-        where = (
+    async def write_trial(self, evaluation_id: UUID, index: int, write: TrialWrite) -> bool:
+        """Write a trial's values, labels and note in one transaction, only if it still is what the caller saw.
+
+        The guard (the trial's status is one of ``write.statuses``, its attempt is ``write.attempt``, and with
+        ``not_interrupted`` no closed session stopped it unscored) and the write are one ``UPDATE``: it takes SQLite's
+        write lock, so the label rows and, with ``finish_when_scored``, the evaluation's completion commit with it or
+        not at all.
+
+        Returns:
+            Whether the trial matched; nothing is written when it did not.
+        """
+        guard = [
+            EvaluationTrialDB.evaluation_id == str(evaluation_id),
+            EvaluationTrialDB.position == index,
+            EvaluationTrialDB.status.in_(write.statuses),
+            EvaluationTrialDB.evaluation_id.in_(
+                select(EvaluationDB.id).where(EvaluationDB.project_id == self.project_id)
+            ),
+        ]
+        if write.attempt is not None:
+            guard.append(EvaluationTrialDB.attempt == write.attempt)
+        if write.not_interrupted:
+            guard.append(
+                or_(
+                    EvaluationTrialDB.result.is_not(None),
+                    EvaluationTrialDB.ended_by.is_(None),
+                    EvaluationTrialDB.ended_by != "session_closed",
+                )
+            )
+        sets: dict[str, Any] = dict(write.values)
+        if write.notes is not None:
+            sets["notes"] = write.notes
+        # With nothing to set, still write the row: the guard holds under the write lock for the label rows.
+        sets = sets or {"status": EvaluationTrialDB.status}
+        links = (
             EvaluationTrialLabelDB.evaluation_id == str(evaluation_id),
             EvaluationTrialLabelDB.position == index,
         )
-        if label_ids is not None:
-            await self.db.execute(delete(EvaluationTrialLabelDB).where(*where))
-        current = set((await self.db.execute(select(EvaluationTrialLabelDB.label_id).where(*where))).scalars())
-        added = [
-            {"evaluation_id": str(evaluation_id), "position": index, "label_id": label_id}
-            for label_id in dict.fromkeys(str(i) for i in [*(label_ids or []), *(add_label_ids or [])])
-            if label_id not in current
-        ]
-        if added:
-            # Core statements: the session may hold link rows the delete above removed.
-            await self.db.execute(insert(EvaluationTrialLabelDB), added)
-        await self.db.commit()
+        try:
+            updated = await self.db.execute(
+                update(EvaluationTrialDB).where(*guard).values(**sets).execution_options(synchronize_session=False)
+            )
+            if updated.rowcount != 1:  # type: ignore[attr-defined]
+                await self.db.rollback()
+                return False
+            if write.label_ids is not None:
+                await self.db.execute(delete(EvaluationTrialLabelDB).where(*links))
+            elif write.remove_label_ids:
+                await self.db.execute(
+                    delete(EvaluationTrialLabelDB).where(
+                        *links, EvaluationTrialLabelDB.label_id.in_([str(i) for i in write.remove_label_ids])
+                    )
+                )
+            added = list(dict.fromkeys(str(i) for i in [*(write.label_ids or []), *write.add_label_ids]))
+            if added:
+                await self.db.execute(
+                    sqlite_insert(EvaluationTrialLabelDB)
+                    .values([{"evaluation_id": str(evaluation_id), "position": index, "label_id": i} for i in added])
+                    .on_conflict_do_nothing()
+                )
+            if write.finish_when_scored:
+                unscored = select(EvaluationTrialDB.position).where(
+                    EvaluationTrialDB.evaluation_id == str(evaluation_id), EvaluationTrialDB.status != "scored"
+                )
+                await self.db.execute(
+                    update(EvaluationDB)
+                    .where(EvaluationDB.id == str(evaluation_id), EvaluationDB.status != "finished", ~unscored.exists())
+                    .values(status="finished", finished_at=datetime.now(UTC))
+                    .execution_options(synchronize_session=False)
+                )
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
+        return True
 
     async def add_label(self, evaluation_id: UUID, label: EvaluationLabel) -> None:
-        """Add a label after the evaluation's others."""
-        last = (
-            await self.db.execute(
-                select(func.max(EvaluationLabelDB.position)).where(
-                    EvaluationLabelDB.evaluation_id == str(evaluation_id)
-                )
-            )
-        ).scalar_one_or_none()
-        self.db.add(EvaluationLabelMapper.to_schema(label, str(evaluation_id), 0 if last is None else last + 1))
-        await self.db.commit()
+        """Add a label after the evaluation's others.
 
-    async def update_label(self, evaluation_id: UUID, label: EvaluationLabel) -> None:
-        """Write the label's name, colour and key; only this evaluation has it."""
-        await self.db.execute(
-            update(EvaluationLabelDB)
-            .where(EvaluationLabelDB.id == str(label.id), EvaluationLabelDB.evaluation_id == str(evaluation_id))
-            .values(name=label.name, color=label.color, key=label.key)
-        )
-        await self.db.commit()
+        Raises:
+            IntegrityError: The evaluation has a label of this name (case aside) or with this key already.
+        """
+        try:
+            last = (
+                await self.db.execute(
+                    select(func.max(EvaluationLabelDB.position)).where(
+                        EvaluationLabelDB.evaluation_id == str(evaluation_id)
+                    )
+                )
+            ).scalar_one_or_none()
+            self.db.add(EvaluationLabelMapper.to_schema(label, str(evaluation_id), 0 if last is None else last + 1))
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def update_label(self, evaluation_id: UUID, label_id: UUID, changes: dict[str, Any]) -> None:
+        """Write only the fields sent (name, colour, key) of one evaluation's label.
+
+        Raises:
+            IntegrityError: Another label of the evaluation has the new name (case aside) or key.
+        """
+        values = dict(changes)
+        if "name" in values:
+            values["name_key"] = normal_label_name(values["name"])
+        try:
+            await self.db.execute(
+                update(EvaluationLabelDB)
+                .where(EvaluationLabelDB.id == str(label_id), EvaluationLabelDB.evaluation_id == str(evaluation_id))
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
 
     async def project_labels(self) -> list[tuple[EvaluationLabel, str]]:
         """Every label of the project's evaluations with its evaluation's id, the latest evaluation's first."""

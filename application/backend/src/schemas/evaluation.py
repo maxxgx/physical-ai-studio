@@ -33,9 +33,17 @@ RESERVED_LABEL_KEYS = frozenset({"s", "f"})
 """The run screen scores with S (Success) and F (Fail); Space starts a trial and Esc aborts one."""
 
 TIMEOUT_LABEL = "Timeout"
+
+MAX_LABELS = 32
+"""An evaluation's labels, Timeout included."""
 """The label every evaluation has: the time limit ends a trial as Fail with it."""
 
 LabelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+
+
+def normal_label_name(name: str) -> str:
+    """A label's name as names are compared: trimmed, case aside."""
+    return name.strip().casefold()
 
 
 def _label_key(key: object) -> object:
@@ -91,7 +99,7 @@ class LabelSuggestion(BaseModel):
 
 
 def _check_labels(labels: list[LabelWrite]) -> list[LabelWrite]:
-    names = [label.name.casefold() for label in labels]
+    names = [normal_label_name(label.name) for label in labels]
     if len(set(names)) != len(names):
         raise ValueError("Label names must be unique within an evaluation")
     keys = [label.key for label in labels if label.key is not None]
@@ -252,13 +260,16 @@ TrialResult = Literal["success", "fail"]
 
 
 class EvaluationCreate(BaseModel):
+    # The prototype's ``outcomes`` are gone: refuse them rather than drop them unnoticed.
+    model_config = ConfigDict(extra="forbid")
+
     name: Annotated[str, Field(min_length=1, max_length=255)]
     scene_set_id: UUID
     models: Annotated[list[EvaluationModel], Field(min_length=1, max_length=16)]
     trials_per_scene: Annotated[int, Field(ge=1, le=100, description="Trials of each model on each scene")] = 1
     order: ScheduleOrder = "blocked"
     time_limit_s: Annotated[float | None, Field(gt=0, le=3600)] = 60
-    labels: Annotated[list[LabelWrite], Field(max_length=32)] = Field(
+    labels: Annotated[list[LabelWrite], Field(max_length=MAX_LABELS)] = Field(
         default_factory=list,
         description=f"The labels trials can carry; {TIMEOUT_LABEL!r} is added if no label has that name",
     )
@@ -305,6 +316,8 @@ class EvaluationTrial(BaseModel):
     notes: str = ""
     aborts: int = 0
     """Attempts of this trial that were aborted (not scored) and run again."""
+    attempt: int = 0
+    """How many times the trial started: labels and results name the attempt they are for."""
     episode_index: int | None = None
     """The episode in the evaluation's dataset. It shows in the dataset once the session unloads the dataset."""
     ended_by: TrialEndedBy | None = None
@@ -360,17 +373,29 @@ class TrialStart(BaseModel):
 
 
 class TrialScore(BaseModel):
-    """Score a trial: its result, and (if sent) its labels and note."""
+    """Score a trial: its result, and (if sent) its labels and note, all in one write."""
+
+    model_config = ConfigDict(extra="forbid")
 
     result: TrialResult
-    label_ids: list[UUID] | None = Field(None, description="Left out, the trial keeps the labels it has")
+    attempt: Annotated[int | None, Field(ge=1)] = Field(
+        None, description="The attempt scored (``EvaluationTrial.attempt``); refused if the trial has started since"
+    )
+    label_ids: list[UUID] | None = Field(None, description="Every label the trial carries; left out, kept")
     notes: Annotated[str | None, Field(max_length=5000)] = Field(None, description="Left out, the note is kept")
 
 
 class TrialAnnotation(BaseModel):
-    """Labels and a note on a trial that runs or ran, without stopping or scoring it."""
+    """Labels on or off, or the note, of one attempt of a trial, without stopping or scoring it.
 
-    label_ids: list[UUID] | None = Field(None, description="Every label the trial carries; left out, kept")
+    Labels go on and off one by one, so a late request never undoes another label (the Timeout the time limit adds).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    attempt: Annotated[int, Field(ge=1, description="The attempt the operator labelled; refused once another starts")]
+    add_label_ids: list[UUID] = Field(default_factory=list)
+    remove_label_ids: list[UUID] = Field(default_factory=list)
     notes: Annotated[str | None, Field(max_length=5000)] = None
 
 

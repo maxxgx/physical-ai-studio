@@ -4,18 +4,26 @@ from __future__ import annotations
 
 import io
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
+from uuid import uuid4
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from sqlalchemy.exc import IntegrityError
 
 from api.dependencies import get_evaluation_runner, get_robot_simulation_service
 from db.engine import get_async_db_session
 from main import app
+from repositories.evaluation_repo import EvaluationRepository
 from runtime_session.registry import RuntimeSessionRegistry
+from schemas.evaluation import EvaluationCreate, EvaluationLabel, EvaluationModel, LabelWrite, Scene, SceneSetWrite
+from services.dataset_service import DatasetService
 from services.evaluation_runner import EvaluationRunner
 from services.evaluation_service import EvaluationService, scene_photo_dir
+from services.model_service import ModelService
+from settings import HotkeySettings, get_settings
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -203,7 +211,10 @@ def test_scoring_needs_a_trial_that_ran_and_the_evaluations_own_labels(client: T
     unknown = client.post(f"{trials}/0/result", json={"result": "fail", "label_ids": [other]})
     assert unknown.json()["error_code"] == "unknown_label"
     assert client.post(f"{trials}/99/result", json={"result": "success"}).status_code == 404
-    assert client.patch(f"{trials}/0", json={"notes": "early"}).json()["error_code"] == "trial_not_run"
+    assert client.patch(f"{trials}/0", json={"attempt": 1, "notes": "early"}).json()["error_code"] == "trial_not_run"
+    # A stale client sending the prototype's fields is told so, not silently ignored.
+    assert client.patch(f"{trials}/0", json={"attempt": 1, "label_ids": []}).status_code == 400
+    assert _evaluation(client, seeded, _scene_set(client, seeded), outcomes=[{"name": "x"}]).status_code == 400
     assert client.post(f"{trials}/0/stop").json()["error_code"] == "trial_not_running"
     started = client.post(f"{trials}/0/start", json={"session_id": "gone"})
     assert started.status_code == 404
@@ -303,3 +314,57 @@ def test_a_draft_photo_and_start_are_saved_with_the_scene_set_and_kept_until_the
     # An edit that leaves them out keeps them.
     kept = client.put(f"{base}/{created.json()['id']}", json={"name": "Drafted", "scenes": [SCENES[0]]}).json()
     assert (kept["scenes"][0]["photo"], kept["scenes"][0]["start"]["sim_seed"]) == (draft, 900004)
+
+
+def test_label_writes_check_limits_hotkeys_and_change_only_what_is_sent(client: TestClient, seeded: Seeded) -> None:
+    scene_set = _scene_set(client, seeded)
+    base = f"/api/projects/{seeded.project_id}/evaluations"
+    too_many = [{"name": f"L{i}"} for i in range(32)]  # with Timeout, 33
+    assert _evaluation(client, seeded, scene_set, labels=too_many).json()["error_code"] == "too_many_labels"
+    evaluation = _evaluation(client, seeded, scene_set, labels=too_many[:31]).json()
+    assert len(evaluation["labels"]) == 32
+    full = client.post(f"{base}/{evaluation['id']}/labels", json={"name": "One more"})
+    assert full.json()["error_code"] == "too_many_labels"
+
+    label = evaluation["labels"][0]
+    client.patch(f"{base}/{evaluation['id']}/labels/{label['id']}", json={"key": "d", "color": "red"})
+    renamed = client.patch(f"{base}/{evaluation['id']}/labels/{label['id']}", json={"name": "Slip"}).json()
+    assert (renamed["name"], renamed["key"], renamed["color"]) == ("Slip", "d", "red")
+
+    # A key Studio's settings bind to an action is refused on every write path.
+    settings = get_settings()
+    settings.hotkeys = HotkeySettings(bindings={"evaluation.start_trial": "G"})
+    with patch("services.evaluation_service.get_settings", return_value=settings):
+        taken = client.patch(f"{base}/{evaluation['id']}/labels/{label['id']}", json={"key": "g"})
+        assert taken.json()["error_code"] == "label_key_taken"
+        assert _evaluation(client, seeded, scene_set, labels=[{"name": "A", "key": "g"}]).status_code == 400
+
+
+async def test_the_database_refuses_a_second_label_of_the_same_name_or_key(db, seeded: Seeded) -> None:
+    """What two concurrent requests that both passed the service's checks would write."""
+    async with db() as session:
+        service = EvaluationService(session)
+        scene_set = await service.create_scene_set(
+            seeded.project_id, SceneSetWrite(name="Spots", scenes=[Scene(id="S1", name="Near", prompt="pick")])
+        )
+        create = EvaluationCreate(
+            name="Friday",
+            scene_set_id=scene_set.id,
+            models=[EvaluationModel(model_id=seeded.model_ids[0], backend="torch")],
+            dataset_id=seeded.dataset_id,
+            labels=[LabelWrite(name="Slip", key="d")],
+        )
+        evaluation = await service.create_evaluation(
+            seeded.project_id, create, ModelService(session), DatasetService(session)
+        )
+        repo = EvaluationRepository(session, seeded.project_id)
+        for twin in (
+            EvaluationLabel(id=uuid4(), name=" SLIP ", color="red"),
+            EvaluationLabel(id=uuid4(), name="Other", color="red", key="d"),
+        ):
+            with pytest.raises(IntegrityError):
+                await repo.add_label(evaluation.id, twin)
+        assert [label.name for label in (await service.get_evaluation(seeded.project_id, evaluation.id)).labels] == [
+            "Slip",
+            "Timeout",
+        ]

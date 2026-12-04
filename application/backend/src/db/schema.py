@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, ForeignKeyConstraint, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, ForeignKeyConstraint, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -318,12 +318,18 @@ class EvaluationLabelDB(Base):
     """A label of one evaluation; trials carry any number of them. Another evaluation's labels are its own rows."""
 
     __tablename__ = "evaluation_labels"
+    __table_args__ = (
+        UniqueConstraint("evaluation_id", "name_key", name="uq_evaluation_labels_name"),
+        UniqueConstraint("evaluation_id", "key", name="uq_evaluation_labels_key"),
+    )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True, default=lambda: str(uuid4()))
     evaluation_id: Mapped[str] = mapped_column(ForeignKey("evaluations.id", ondelete="CASCADE"), index=True)
     position: Mapped[int] = mapped_column(Integer, nullable=False)
     """Where the label shows among the evaluation's labels."""
     name: Mapped[str] = mapped_column(String(64), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    """The name trimmed and case-folded: unique within the evaluation, as ``key`` is."""
     color: Mapped[str] = mapped_column(String(16), nullable=False)
     key: Mapped[str | None] = mapped_column(String(8), nullable=True)
     builtin: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -348,6 +354,8 @@ class EvaluationTrialDB(Base):
     """``success`` or ``fail`` once scored; an aborted attempt has none (see ``aborts``)."""
     aborts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     """Attempts of this trial aborted (not scored) before the one it has now."""
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    """How many times the trial started; a label or result sent for an earlier attempt is refused."""
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     episode_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ended_by: Mapped[str | None] = mapped_column(String(16), nullable=True)

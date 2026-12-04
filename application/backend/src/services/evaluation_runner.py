@@ -407,14 +407,25 @@ class EvaluationRunner:
                     return
                 evaluation, trial = await self._read(running.project_id, running.evaluation_id, running.index)
                 stopped = await self._stop(evaluation, trial, "time_limit")
-                # Fail + Timeout, at once: the operator corrects it afterwards if need be; ``ended_by`` stays.
+                if stopped.ended_by != "time_limit" or stopped.error is not None:
+                    # The session closed, or the episode was not saved: the operator looks at it, nothing is assumed.
+                    logger.warning(
+                        "Evaluation {} trial {}: not scored at the time limit ({}: {})",
+                        evaluation.id,
+                        trial.index,
+                        stopped.ended_by,
+                        stopped.error,
+                    )
+                    return
+                # Fail + Timeout, result and label in one commit; the operator corrects it if need be, and
+                # ``ended_by`` keeps that the time ran out.
                 timeout = timeout_label(evaluation)
                 async with self._db() as db:
                     await EvaluationService(db).trial_scored(
                         running.project_id,
                         evaluation,
                         stopped,
-                        TrialScore(result="fail"),
+                        TrialScore(result="fail", attempt=stopped.attempt),
                         add_label_ids=[timeout.id] if timeout is not None else None,
                     )
         except Exception:
@@ -545,11 +556,14 @@ class EvaluationRunner:
         """Record the trial's result; a running trial is stopped first, its episode saved.
 
         Raises:
-            EvaluationError: A label is not one of the evaluation's (400), or the trial has not run.
+            EvaluationError: A label is not one of the evaluation's (400); the trial has not run, was interrupted,
+                or ``score.attempt`` is not the attempt it is on (409). A refused score never stops the trial.
         """
         async with self._locks[evaluation_id]:
             evaluation, trial = await self._read(project_id, evaluation_id, index)
             check_label_ids(evaluation, score.label_ids)
+            if score.attempt is not None and score.attempt != trial.attempt:
+                raise EvaluationService._refusal(trial, score.attempt)
             if trial.status == "running":
                 trial = await self._stop(evaluation, trial, "operator")
             async with self._db() as db:
