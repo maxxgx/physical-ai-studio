@@ -347,7 +347,8 @@ describe('TrialRunPanel interruptions and resets', () => {
             ])
         );
         expect(toastPositive).toHaveBeenCalledWith(
-            'Trial 01: Arm back at the start pose (2.4 s) · objects reset to the scene’s seed.'
+            'Trial 01: Arm back at the start pose (2.4 s) · objects reset to the scene’s seed.',
+            { timeout: 5_000 }
         );
 
         await userEvent.click(screen.getByRole('button', { name: 'Reset arm' }));

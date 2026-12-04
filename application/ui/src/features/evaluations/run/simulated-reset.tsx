@@ -13,6 +13,9 @@ import classes from './run.module.css';
 
 const RESET_SCENE = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/reset-scene';
 
+/** A confirmation closes by itself: one is shown per reset, and Spectrum toasts otherwise stay until closed. */
+export const DONE_TOAST = { timeout: 5_000 };
+
 const OBJECTS_DONE: Record<SchemaSceneResetDone['objects'], string> = {
     seed: 'objects reset to the scene’s seed',
     poses: 'objects put back as in the photo',
@@ -94,7 +97,7 @@ export const SimulatedReset = ({
                 params: { path: { project_id, evaluation_id: evaluation.id ?? '', index: trial.index } },
                 body: { session_id, arm: what === 'arm' || whyNotArm === null, objects: what === 'scene' },
             });
-            toast.positive(`Trial ${trialNumber(trial.index)}: ${describeReset(result)}.`);
+            toast.positive(`Trial ${trialNumber(trial.index)}: ${describeReset(result)}.`, DONE_TOAST);
         } catch (error) {
             toast.negative(errorMessage(error, 'The scene was not reset.'));
         } finally {

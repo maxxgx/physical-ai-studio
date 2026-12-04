@@ -29,7 +29,7 @@ import { HUMAN_TOUCH_OUTCOME, outcomeButtons, outcomeLabel, TIMEOUT_OUTCOME } fr
 import { ScenePhoto } from '../scene-photo';
 import { useEndTone } from './end-tone';
 import { OutcomeGrid } from './outcome-grid';
-import { SimulatedReset } from './simulated-reset';
+import { DONE_TOAST, SimulatedReset } from './simulated-reset';
 import {
     derivePhase,
     formatClock,
@@ -326,7 +326,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
         const index = phase.trial.index;
         try {
             await resetTrial.mutateAsync({ params: path(index) });
-            toast.info(`Trial ${trialNumber(index)} aborted. It runs again next, unscored.`);
+            toast.info(`Trial ${trialNumber(index)} aborted. It runs again next, unscored.`, DONE_TOAST);
         } catch (error) {
             toast.negative(errorMessage(error, 'The trial was not aborted.'));
         }
