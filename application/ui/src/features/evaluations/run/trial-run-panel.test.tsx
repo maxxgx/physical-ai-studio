@@ -130,7 +130,7 @@ const useBackend = (trials: SchemaEvaluationTrial[], bindings: Record<string, st
         }),
         http.post(`${TRIAL}/result`, async ({ params, request }) => {
             const body = (await request.json()) as {
-                result: 'success' | 'fail';
+                result: 'success' | 'fail' | null;
                 attempt?: number;
                 label_ids?: string[];
                 add_label_ids?: string[];
@@ -153,7 +153,7 @@ const useBackend = (trials: SchemaEvaluationTrial[], bindings: Record<string, st
             );
             setTrial(Number(params.index), {
                 status: 'scored',
-                result: body.result,
+                result: body.result ?? trial.result,
                 label_ids: [...kept, ...(body.add_label_ids ?? []).filter((id) => !kept.includes(id))],
                 notes: body.notes ?? trial.notes,
                 ended_at: trial.ended_at ?? new Date().toISOString(),
@@ -520,7 +520,7 @@ describe('TrialRunPanel label writes and score transitions', () => {
                 {
                     path: 'result 0',
                     body: {
-                        result: 'fail',
+                        result: null,
                         attempt: 1,
                         add_label_ids: [],
                         remove_label_ids: [],
@@ -568,7 +568,7 @@ describe('TrialRunPanel label writes and score transitions', () => {
                 {
                     path: 'result 0',
                     body: {
-                        result: 'fail',
+                        result: null,
                         attempt: 1,
                         add_label_ids: [],
                         remove_label_ids: [],
@@ -578,6 +578,35 @@ describe('TrialRunPanel label writes and score transitions', () => {
             ])
         );
         await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    });
+
+    it('leaves the result out of a note-only save, so a correction made elsewhere stands', async () => {
+        useBackend([
+            getMockedEvaluationTrial({
+                index: 0,
+                status: 'scored',
+                result: 'fail',
+                attempt: 1,
+                ended_at: new Date().toISOString(),
+            }),
+            getMockedEvaluationTrial({ index: 1 }),
+        ]);
+        renderRun();
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Edit / note: trial 01' }));
+        const dialog = await screen.findByRole('dialog');
+        setTrial(0, { result: 'success' }); // corrected to Success elsewhere while this editor shows Fail
+        await userEvent.type(within(dialog).getByRole('textbox', { name: 'Note' }), 'Recovered');
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+        await waitFor(() => expect(requests).toHaveLength(1));
+        expect(requests[0].body).toEqual({
+            result: null,
+            attempt: 1,
+            add_label_ids: [],
+            remove_label_ids: [],
+            notes: 'Recovered',
+        });
+        expect(trialAt(0)).toEqual(expect.objectContaining({ result: 'success', notes: 'Recovered' }));
     });
 
     it('sends what the editor shows on a retry after a failed save, a changed result included', async () => {
@@ -605,7 +634,7 @@ describe('TrialRunPanel label writes and score transitions', () => {
         await userEvent.click(within(dialog).getByRole('radio', { name: 'Success' }));
         await userEvent.click(within(dialog).getByRole('button', { name: 'Retry save' }));
         await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-        expect(requests.map(({ body }) => (body as { result: string }).result)).toEqual(['fail', 'success']);
+        expect(requests.map(({ body }) => (body as { result: string | null }).result)).toEqual([null, 'success']);
         expect(trialAt(0)).toEqual(
             expect.objectContaining({ result: 'success', label_ids: ['label-slip', 'label-regrasp'] })
         );

@@ -772,3 +772,24 @@ async def test_one_result_request_carries_label_changes_and_the_note(
     assert (scored.result, scored.label_ids, scored.notes) == ("success", [regrasp], "ok")
     with pytest.raises(ValueError):
         TrialScore(result="fail", attempt=1, label_ids=[], add_label_ids=[slip])
+
+
+async def test_a_note_only_save_keeps_a_result_corrected_elsewhere(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip")])
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1))
+    # Corrected to Success elsewhere (the results page) while an editor opened on Fail is still open.
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
+    noted = await runner.score_trial(
+        seeded.project_id, evaluation.id, 0, TrialScore(result=None, attempt=1, notes="Slipped at the rim")
+    )
+    assert (noted.result, noted.notes) == ("success", "Slipped at the rim")
+    # Without a result, a trial not scored yet is refused, and a running one is never stopped.
+    await runner.start_trial(seeded.project_id, evaluation.id, 1, session.id)
+    with pytest.raises(EvaluationError) as refused:
+        await runner.score_trial(seeded.project_id, evaluation.id, 1, TrialScore(result=None, attempt=1))
+    assert refused.value.error_code == "result_required"
+    assert runner.running_trial(evaluation.id) == 1

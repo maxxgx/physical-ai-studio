@@ -196,7 +196,11 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
 
     const [starting, setStarting] = useState<number | null>(null);
     const [saving, setSaving] = useState<{ index: number; result: TrialResult } | null>(null);
-    const [saveError, setSaveError] = useState<{ index: number; body: SchemaTrialScore; message: string } | null>(null);
+    const [saveError, setSaveError] = useState<{
+        index: number;
+        body: SchemaTrialScore & { result: TrialResult };
+        message: string;
+    } | null>(null);
     const [startError, setStartError] = useState<string | null>(null);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [modelLoadingSince, setModelLoadingSince] = useState<number | null>(null);
@@ -394,7 +398,8 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
         }
     };
 
-    const save = async (index: number, body: SchemaTrialScore) => {
+    /** S or F, or Retry save of one: always with a result (the run screen never saves without one). */
+    const save = async (index: number, body: SchemaTrialScore & { result: TrialResult }) => {
         setSaving({ index, result: body.result });
         setSaveError(null);
         try {

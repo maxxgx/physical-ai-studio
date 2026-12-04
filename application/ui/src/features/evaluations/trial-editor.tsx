@@ -60,6 +60,8 @@ export const TrialEditorDialog = ({
     const add_label_ids = labelIds.filter((id) => !opened.includes(id));
     const remove_label_ids = opened.filter((id) => !labelIds.includes(id));
     const notesChanged = notes !== (trial.notes ?? '');
+    // An unchanged result on a scored trial is left out (null): a correction made elsewhere since must stand.
+    const resultChanged = result !== trial.result || trial.status !== 'scored';
 
     const submit = async () => {
         if (result === null) {
@@ -69,7 +71,13 @@ export const TrialEditorDialog = ({
         try {
             await save.mutateAsync({
                 params: { path: { project_id, evaluation_id, index: trial.index } },
-                body: { result, attempt, add_label_ids, remove_label_ids, ...(notesChanged ? { notes } : {}) },
+                body: {
+                    result: resultChanged ? result : null,
+                    attempt,
+                    add_label_ids,
+                    remove_label_ids,
+                    ...(notesChanged ? { notes } : {}),
+                },
             });
             close();
         } catch (failure) {

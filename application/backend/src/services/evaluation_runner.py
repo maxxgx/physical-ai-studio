@@ -575,6 +575,12 @@ class EvaluationRunner:
             check_label_ids(evaluation, [*(score.label_ids or []), *score.add_label_ids, *score.remove_label_ids])
             if score.attempt != trial.attempt:
                 raise EvaluationService._refusal(trial, score.attempt)
+            if score.result is None and trial.status != "scored":
+                raise EvaluationError(
+                    f"Trial {trial.index} has no result yet: send Success or Fail.",
+                    error_code="result_required",
+                    http_status=400,
+                )
             if trial.status == "running":
                 trial = await self._stop(evaluation, trial, "operator")
             async with self._db() as db:

@@ -387,7 +387,9 @@ class TrialScore(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    result: TrialResult
+    result: TrialResult | None = Field(
+        description="Success or Fail; null keeps the result of an already scored trial (a note or label change only)"
+    )
     attempt: Annotated[
         int, Field(ge=1, description="The attempt scored (``EvaluationTrial.attempt``); refused if another started")
     ]

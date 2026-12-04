@@ -440,9 +440,10 @@ class EvaluationService:
             evaluation.id,
             trial.index,
             TrialWrite(
-                statuses=frozenset({"stopped", "scored"}),
+                # No result: only an already scored trial, whose result (perhaps corrected elsewhere) stays.
+                statuses=frozenset({"stopped", "scored"} if score.result is not None else {"scored"}),
                 attempt=attempt,
-                values={"status": "scored", "result": score.result},
+                values={"status": "scored", "result": score.result} if score.result is not None else {},
                 label_ids=score.label_ids,
                 add_label_ids=[*score.add_label_ids, *(add_label_ids or [])],
                 remove_label_ids=score.remove_label_ids,
