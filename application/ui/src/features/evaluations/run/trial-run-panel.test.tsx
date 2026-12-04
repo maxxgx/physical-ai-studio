@@ -69,8 +69,11 @@ const requests: { path: string; body: unknown }[] = [];
 
 const trialAt = (index: number) => (evaluation.trials ?? [])[index];
 
+/** Changes a trial as the backend writes it: its revision goes up. */
 const setTrial = (index: number, changes: Partial<SchemaEvaluationTrial>) => {
-    const trials = (evaluation.trials ?? []).map((trial) => (trial.index === index ? { ...trial, ...changes } : trial));
+    const trials = (evaluation.trials ?? []).map((trial) =>
+        trial.index === index ? { ...trial, ...changes, revision: (trial.revision ?? 0) + 1 } : trial
+    );
     evaluation = getMockedEvaluation({ ...evaluation, trials });
 };
 
@@ -85,11 +88,31 @@ const holdNextLabelRequest = () => {
     });
 };
 
+/** While set, every read of the evaluation answers with the snapshot it took when it arrived, once released. */
+const getGate: { held: Promise<void> | null; release: () => void } = { held: null, release: () => undefined };
+const holdReads = () => {
+    getGate.held = new Promise((resolve) => {
+        getGate.release = () => {
+            getGate.held = null;
+            resolve();
+        };
+    });
+};
+
+/** While set, every read answers with this older snapshot: a poll that started before a write and lands after it. */
+const staleReads: { snapshot: SchemaEvaluation | null } = { snapshot: null };
+
 const useBackend = (trials: SchemaEvaluationTrial[], bindings: Record<string, string> = {}) => {
     evaluation = getMockedEvaluation({ trials });
     server.use(
         http.get('/api/settings', () => HttpResponse.json({ hotkeys: { bindings } } as never)),
-        http.get(EVALUATION, () => HttpResponse.json(evaluation)),
+        http.get(EVALUATION, async () => {
+            const snapshot = staleReads.snapshot ?? evaluation;
+            if (getGate.held !== null) {
+                await getGate.held;
+            }
+            return HttpResponse.json(snapshot);
+        }),
         http.get(`${EVALUATION}/results`, () =>
             HttpResponse.json({ evaluation_id: 'evaluation-1', cells: [], models: [] })
         ),
@@ -130,6 +153,7 @@ const useBackend = (trials: SchemaEvaluationTrial[], bindings: Record<string, st
                 attempt: number;
                 add_label_ids?: string[];
                 remove_label_ids?: string[];
+                notes?: string;
             };
             requests.push({ path: `annotate ${params.index}`, body });
             if (gate.held !== null) {
@@ -143,11 +167,19 @@ const useBackend = (trials: SchemaEvaluationTrial[], bindings: Record<string, st
             }
             const kept = (trial.label_ids ?? []).filter((id) => !(body.remove_label_ids ?? []).includes(id));
             const added = (body.add_label_ids ?? []).filter((id) => !kept.includes(id));
-            setTrial(Number(params.index), { label_ids: [...kept, ...added] });
+            setTrial(Number(params.index), {
+                label_ids: [...kept, ...added],
+                ...(body.notes !== undefined ? { notes: body.notes } : {}),
+            });
             return HttpResponse.json(trialAt(Number(params.index)));
         }),
-        http.post(`${TRIAL}/reset`, ({ params }) => {
-            requests.push({ path: `reset ${params.index}`, body: null });
+        http.post(`${TRIAL}/abort`, async ({ params, request }) => {
+            requests.push({ path: `abort ${params.index}`, body: await request.json() });
+            setTrial(Number(params.index), { status: 'pending', started_at: null });
+            return HttpResponse.json(trialAt(Number(params.index)));
+        }),
+        http.post(`${TRIAL}/reset`, async ({ params, request }) => {
+            requests.push({ path: `reset ${params.index}`, body: await request.json() });
             setTrial(Number(params.index), { status: 'pending', started_at: null });
             return HttpResponse.json(trialAt(Number(params.index)));
         })
@@ -178,6 +210,9 @@ const sentControls = () =>
 
 beforeEach(() => {
     send.mockClear();
+    gate.held = null;
+    getGate.held = null;
+    staleReads.snapshot = null;
     requests.length = 0;
     session.state = sessionState();
     session.statuses = {};
@@ -276,16 +311,13 @@ describe('TrialRunPanel', () => {
         await userEvent.click(within(again).getByRole('button', { name: /regrasp/i }));
         await userEvent.type(within(again).getByRole('textbox', { name: 'Note' }), 'Recovered');
         await userEvent.click(within(again).getByRole('button', { name: 'Save' }));
+        // Only what changed: the result, then Regrasp on and the note; never a snapshot of every label.
         await waitFor(() =>
             expect(requests).toEqual([
+                { path: 'result 0', body: { result: 'success', attempt: 1 } },
                 {
-                    path: 'result 0',
-                    body: {
-                        result: 'success',
-                        attempt: 1,
-                        label_ids: ['label-slip', 'label-regrasp'],
-                        notes: 'Recovered',
-                    },
+                    path: 'annotate 0',
+                    body: { attempt: 1, add_label_ids: ['label-regrasp'], remove_label_ids: [], notes: 'Recovered' },
                 },
             ])
         );
@@ -322,26 +354,25 @@ describe('TrialRunPanel', () => {
         expect(requests).toHaveLength(0);
     });
 
-    it('shows a trial the time limit stopped being saved as Fail · Timeout, then saved', async () => {
+    it('shows a trial past its time limit as saving, then the Fail · Timeout the backend saved with the stop', async () => {
         useBackend([
             getMockedEvaluationTrial({
                 index: 0,
-                status: 'stopped',
-                ended_by: 'time_limit',
+                status: 'running',
                 attempt: 1,
                 started_at: new Date(Date.now() - 61_000).toISOString(),
-                ended_at: new Date().toISOString(),
             }),
             getMockedEvaluationTrial({ index: 1 }),
         ]);
         renderRun();
 
-        expect(await screen.findByText('Time limit reached.')).toBeInTheDocument();
-        expect(screen.getByText(/Saving it as Fail · Timeout/)).toBeInTheDocument();
-        // The backend scores it; the screen reads it again while it waits.
+        expect(await screen.findByText('Time limit reached')).toBeInTheDocument();
+        expect(screen.getByText('Saving the episode…')).toBeInTheDocument();
+        // Stopped and scored in one commit on the backend; the screen reads it while the trial runs.
         setTrial(0, {
             status: 'scored',
             result: 'fail',
+            ended_by: 'time_limit',
             label_ids: ['label-timeout'],
             ended_at: new Date().toISOString(),
         });
@@ -349,7 +380,7 @@ describe('TrialRunPanel', () => {
         expect(requests).toHaveLength(0);
     });
 
-    it('aborts a running trial with Esc through the reset endpoint, never by switching the control', async () => {
+    it('aborts the running attempt with Esc through the abort endpoint, never by switching the control', async () => {
         useBackend([
             getMockedEvaluationTrial({ index: 0, status: 'running', attempt: 1, started_at: new Date().toISOString() }),
         ]);
@@ -357,7 +388,7 @@ describe('TrialRunPanel', () => {
         await screen.findByText('Recording episode');
 
         await userEvent.keyboard('{Escape}');
-        await waitFor(() => expect(requests).toEqual([{ path: 'reset 0', body: null }]));
+        await waitFor(() => expect(requests).toEqual([{ path: 'abort 0', body: { attempt: 1 } }]));
         expect(await screen.findByRole('button', { name: /start trial 01/i })).toBeInTheDocument();
         expect(sentControls()).toHaveLength(0);
     });
@@ -391,7 +422,7 @@ describe('TrialRunPanel', () => {
 });
 
 describe('TrialRunPanel label writes and score transitions', () => {
-    it('sends label taps in order, one at a time, and S only once they have landed, without labels', async () => {
+    it('sends S at once, ahead of a label request and a read held open; taps of the attempt stay in order', async () => {
         useBackend([
             getMockedEvaluationTrial({ index: 0, status: 'running', attempt: 1, started_at: new Date().toISOString() }),
         ]);
@@ -399,21 +430,82 @@ describe('TrialRunPanel label writes and score transitions', () => {
         await screen.findByText('Recording episode');
 
         holdNextLabelRequest(); // the first tap's response comes late
+        holdReads(); // and so does every read of the evaluation
         await userEvent.keyboard('d');
         await userEvent.click(screen.getByRole('button', { name: /regrasp/i }));
         await userEvent.keyboard('s');
-        // Both taps show at once; the second waits for the first, and S waits for both.
-        expect(screen.getByRole('button', { name: /slip/i })).toHaveAttribute('aria-pressed', 'true');
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        expect(requests.map(({ path }) => path)).toEqual(['annotate 0']);
+        // S goes out at once: model control ends without waiting for labels or reads. Regrasp waits for Slip.
+        await waitFor(() => expect(requests.map(({ path }) => path)).toEqual(['annotate 0', 'result 0']));
+        expect(requests[1].body).toEqual({ result: 'success', attempt: 1 });
 
         gate.release();
-        await waitFor(() => expect(requests.map(({ path }) => path)).toEqual(['annotate 0', 'annotate 0', 'result 0']));
-        expect(requests[1].body).toEqual({ attempt: 1, add_label_ids: ['label-regrasp'], remove_label_ids: [] });
-        expect(requests[2].body).toEqual({ result: 'success', attempt: 1 });
+        getGate.release();
+        await waitFor(() => expect(requests.map(({ path }) => path)).toEqual(['annotate 0', 'result 0', 'annotate 0']));
+        expect(requests[2].body).toEqual({ attempt: 1, add_label_ids: ['label-regrasp'], remove_label_ids: [] });
+        // The taps landed on the scored attempt; nothing was lost.
         expect(trialAt(0)).toEqual(
             expect.objectContaining({ result: 'success', label_ids: ['label-slip', 'label-regrasp'] })
         );
+    });
+
+    it('keeps the PATCH answer over a read that started before it, so the next tap takes the label off', async () => {
+        useBackend([
+            getMockedEvaluationTrial({ index: 0, status: 'running', attempt: 1, started_at: new Date().toISOString() }),
+        ]);
+        renderRun();
+        await screen.findByText('Recording episode');
+
+        staleReads.snapshot = evaluation; // reads from now on answer with the trial before the tap
+        await userEvent.keyboard('d');
+        await waitFor(() => expect(requests).toHaveLength(1));
+        await new Promise((resolve) => setTimeout(resolve, 1300)); // a poll or two land, both stale
+        const slip = screen.getByRole('button', { name: /slip/i });
+        expect(slip).toHaveAttribute('aria-pressed', 'true');
+
+        await userEvent.keyboard('d');
+        await waitFor(() => expect(requests).toHaveLength(2));
+        expect(requests[1].body).toEqual({ attempt: 1, add_label_ids: [], remove_label_ids: ['label-slip'] });
+    });
+
+    it('keeps the editor on the trial it opened for when a newer trial times out meanwhile', async () => {
+        useBackend([
+            getMockedEvaluationTrial({
+                index: 0,
+                status: 'scored',
+                result: 'fail',
+                attempt: 1,
+                label_ids: ['label-slip'],
+                ended_at: new Date(Date.now() - 60_000).toISOString(),
+            }),
+            getMockedEvaluationTrial({ index: 1, status: 'running', attempt: 1, started_at: new Date().toISOString() }),
+            getMockedEvaluationTrial({ index: 2 }),
+        ]);
+        renderRun();
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Edit / note: trial 01' }));
+        const dialog = await screen.findByRole('dialog');
+        await userEvent.type(within(dialog).getByRole('textbox', { name: 'Note' }), 'Slipped at the rim');
+        // Trial 02 times out on the backend while the editor is open: the saved line moves on to it.
+        setTrial(1, {
+            status: 'scored',
+            result: 'fail',
+            ended_by: 'time_limit',
+            label_ids: ['label-timeout'],
+            ended_at: new Date().toISOString(),
+        });
+        expect(await screen.findByText('#02 saved · Fail · Timeout', {}, { timeout: 3000 })).toBeInTheDocument();
+        expect(within(dialog).getByRole('heading')).toHaveTextContent('Trial 01');
+
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+        await waitFor(() =>
+            expect(requests).toEqual([
+                {
+                    path: 'annotate 0',
+                    body: { attempt: 1, add_label_ids: [], remove_label_ids: [], notes: 'Slipped at the rim' },
+                },
+            ])
+        );
+        expect(trialAt(1)).toEqual(expect.objectContaining({ label_ids: ['label-timeout'], notes: '' }));
     });
 
     it('a tap and its undo arrive in order, so the label ends off', async () => {
@@ -462,7 +554,7 @@ describe('TrialRunPanel label writes and score transitions', () => {
         expect(screen.getByRole('button', { name: 'Edit / note: trial 02' })).toBeInTheDocument();
     });
 
-    it('lets the operator score a trial the time limit stopped long ago, which the backend did not save', async () => {
+    it('lets the operator score a timeout the backend left stopped because the episode was not saved', async () => {
         useBackend([
             getMockedEvaluationTrial({
                 index: 0,
@@ -476,8 +568,7 @@ describe('TrialRunPanel label writes and score transitions', () => {
         ]);
         renderRun();
 
-        expect(await screen.findByText('Not scored yet: Success or Fail?')).toBeInTheDocument();
-        expect(screen.queryByText(/Saving it as Fail · Timeout/)).not.toBeInTheDocument();
+        expect(await screen.findByText(/Not scored yet: Success or Fail\?/)).toBeInTheDocument();
         await userEvent.keyboard('f');
         await waitFor(() => expect(requests).toEqual([{ path: 'result 0', body: { result: 'fail', attempt: 1 } }]));
     });
@@ -524,6 +615,7 @@ describe('TrialRunPanel interruptions and resets', () => {
                 index: 0,
                 status: 'stopped',
                 ended_by: 'session_closed',
+                attempt: 1,
                 error: 'The runtime session closed during the trial; its episode was not saved.',
                 started_at: new Date(Date.now() - 5_000).toISOString(),
             }),
@@ -538,7 +630,7 @@ describe('TrialRunPanel interruptions and resets', () => {
         expect(requests).toHaveLength(0);
 
         await userEvent.click(screen.getByRole('button', { name: 'Prepare retry' }));
-        await waitFor(() => expect(requests).toEqual([{ path: 'reset 0', body: null }]));
+        await waitFor(() => expect(requests).toEqual([{ path: 'reset 0', body: { attempt: 1 } }]));
         expect(await screen.findByRole('button', { name: /start trial 01/i })).toBeEnabled();
     });
 

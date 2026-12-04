@@ -25,7 +25,7 @@ import { HOTKEY_ACTIONS, HotkeyActionId } from '../../hotkeys/hotkey-actions';
 import { formatKeyCombo, getEffectiveBindings } from '../../hotkeys/key-combo';
 import { useProjectId } from '../../projects/use-project';
 import { failureOf, useRuntimeSession } from '../../runtime-session/runtime-session-provider';
-import { errorMessage, evaluationInvalidates, isAutoScoring } from '../api';
+import { errorMessage, evaluationInvalidates } from '../api';
 import { useEvaluationContext } from '../evaluation-context';
 import { LabelChip } from '../label-chip';
 import { describeScore, TrialResult } from '../labels';
@@ -204,15 +204,21 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     const [pauseNext, setPauseNext] = useState(false);
     const [labelOps, setLabelOps] = useState<LabelOp[]>([]);
     const labelOpSeq = useRef(0);
-    /** The label requests in tap order: each waits for the one before it. */
-    const labelWrites = useRef<Promise<void>>(Promise.resolve());
+    /** The label requests of each attempt (``index:attempt``) in tap order: each waits for the one before it. */
+    const labelWrites = useRef(new Map<string, Promise<void>>());
+    /** The labels each attempt's last PATCH answered with, and their revision: newer than a poll that raced it. */
+    const [confirmed, setConfirmed] = useState<Record<string, { label_ids: string[]; revision: number }>>({});
     const [lastScored, setLastScored] = useState<number | null>(null);
     const [isResettingScene, setIsResettingScene] = useState(false);
 
     const meta = { awaits: evaluationInvalidates(project_id, evaluation_id) };
     const startTrial = $api.useMutation('post', `${TRIAL}/start`, { meta });
     const scoreTrial = $api.useMutation('post', `${TRIAL}/result`, { meta });
-    const annotateTrial = $api.useMutation('patch', TRIAL, { meta });
+    // Fire-and-forget refresh: the PATCH answers with the trial, and the panel keeps whichever copy is newer.
+    const annotateTrial = $api.useMutation('patch', TRIAL, {
+        meta: { invalidates: evaluationInvalidates(project_id, evaluation_id) },
+    });
+    const abortTrial = $api.useMutation('post', `${TRIAL}/abort`, { meta });
     const resetTrial = $api.useMutation('post', `${TRIAL}/reset`, { meta });
 
     const environmentFailure = failureOf(statuses, 'environment');
@@ -232,7 +238,15 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     const model = trialModel(evaluation, trial);
     const now = useNow(['running', 'swap', 'starting', 'scoring'].includes(phase.kind));
     const left = phase.kind === 'running' ? secondsLeft(phase.trial, evaluation.time_limit_s ?? null, now) : null;
-    // The trial's labels as the backend has them, with the taps not confirmed yet on top, in tap order.
+    // The trial's labels as the backend last said (the newer of the poll and the last PATCH answer), with the taps
+    // not answered yet on top, in tap order.
+    const answered = trial === null ? undefined : confirmed[`${trial.index}:${trial.attempt ?? 0}`];
+    const baseLabelIds =
+        trial === null
+            ? []
+            : answered !== undefined && answered.revision > (trial.revision ?? 0)
+              ? answered.label_ids
+              : (trial.label_ids ?? []);
     const shownLabelIds =
         trial === null
             ? []
@@ -243,7 +257,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                           op.on
                               ? [...ids.filter((id) => id !== op.label_id), op.label_id]
                               : ids.filter((id) => id !== op.label_id),
-                      trial.label_ids ?? []
+                      baseLabelIds
                   );
 
     // Pause next and the "#NN saved" line follow each score the backend confirms, a timeout's as much as a tap's.
@@ -390,18 +404,15 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     };
 
     /**
-     * S or F: the result only, for this attempt, once the label taps before it have landed (they are the trial's
-     * labels; the result never resends them). A running trial is stopped, its episode saved, then scored.
+     * S or F: sent at once, the result and attempt only, so the backend stops model control without waiting for
+     * anything on this screen. Label taps still in flight land on the same attempt, scored or not: they never resend
+     * a snapshot, so nothing is lost either way.
      */
-    const scoreNow = async (result: TrialResult) => {
+    const scoreNow = (result: TrialResult) => {
         if (trial === null || saving !== null || !['running', 'scoring', 'saveFailed'].includes(phase.kind)) {
             return;
         }
-        const index = trial.index;
-        const body = { result, attempt: trial.attempt ?? 0 };
-        setSaving({ index, result });
-        await labelWrites.current;
-        await save(index, body);
+        void save(trial.index, { result, attempt: trial.attempt ?? 0 });
     };
 
     /** A label chip or its key: on or off for this attempt of the trial on screen, which keeps running. */
@@ -418,9 +429,11 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
             on: !shownLabelIds.includes(label_id),
         };
         setLabelOps((ops) => [...ops, op]);
-        labelWrites.current = labelWrites.current.then(async () => {
+        const key = `${op.index}:${op.attempt}`;
+        const before = labelWrites.current.get(key) ?? Promise.resolve();
+        const write = before.then(async () => {
             try {
-                await annotateTrial.mutateAsync({
+                const answer = await annotateTrial.mutateAsync({
                     params: path(op.index),
                     body: {
                         attempt: op.attempt,
@@ -428,13 +441,21 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                         remove_label_ids: op.on ? [] : [label_id],
                     },
                 });
+                setConfirmed((previous) =>
+                    (previous[key]?.revision ?? -1) >= (answer.revision ?? 0)
+                        ? previous
+                        : {
+                              ...previous,
+                              [key]: { label_ids: answer.label_ids ?? [], revision: answer.revision ?? 0 },
+                          }
+                );
             } catch (error) {
                 toast.negative(errorMessage(error, 'The label was not saved.'));
             } finally {
-                // The evaluation was read again before the request resolved: it shows this tap now.
                 setLabelOps((ops) => ops.filter((other) => other.id !== op.id));
             }
         });
+        labelWrites.current.set(key, write);
     };
 
     const abort = async () => {
@@ -443,7 +464,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
         }
         const index = phase.trial.index;
         try {
-            await resetTrial.mutateAsync({ params: path(index) });
+            await abortTrial.mutateAsync({ params: path(index), body: { attempt: phase.trial.attempt ?? 0 } });
             toast.info(`Trial ${trialNumber(index)} aborted, not scored. It runs again next.`, DONE_TOAST);
         } catch (error) {
             toast.negative(errorMessage(error, 'The trial was not aborted.'));
@@ -452,7 +473,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
 
     const prepareRetry = async (index: number) => {
         try {
-            await resetTrial.mutateAsync({ params: path(index) });
+            await resetTrial.mutateAsync({ params: path(index), body: { attempt: trials[index]?.attempt ?? 0 } });
         } catch (error) {
             toast.negative(errorMessage(error, 'The trial could not be reset.'));
         }
@@ -466,8 +487,8 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     const handlers: Record<ScoreAction, (() => void) | undefined> = {
         'evaluation.start_trial': isReady ? () => void start() : undefined,
         'evaluation.abort_trial': phase.kind === 'running' ? () => void abort() : undefined,
-        'evaluation.score_success': canScore ? () => void scoreNow('success') : undefined,
-        'evaluation.score_fail': canScore ? () => void scoreNow('fail') : undefined,
+        'evaluation.score_success': canScore ? () => scoreNow('success') : undefined,
+        'evaluation.score_fail': canScore ? () => scoreNow('fail') : undefined,
     };
     useEvaluationKeys({
         combos: Object.fromEntries([...owner].map(([combo, action]) => [combo, handlers[action]])),
@@ -621,7 +642,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                                 onClick={(event) => {
                                     // Off the button, so a later Space cannot press it again.
                                     event.currentTarget.blur();
-                                    void scoreNow(result);
+                                    scoreNow(result);
                                 }}
                             >
                                 {hotkey !== null && <kbd className={classes.resultKey}>{hotkey}</kbd>}
@@ -633,7 +654,7 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                         variant='negative'
                         isDisabled={phase.kind !== 'running'}
                         onPress={() => void abort()}
-                        isPending={resetTrial.isPending}
+                        isPending={abortTrial.isPending}
                         UNSAFE_className={clsx(classes.noWrap, classes.abortButton)}
                     >
                         <Text>Abort · not scored</Text>
@@ -734,19 +755,13 @@ const controlCopy = (
                       clock: left !== null ? `${formatClock(left)} left` : null,
                   };
         case 'scoring':
-            if (phase.timedOut && isAutoScoring(phase.trial, now)) {
-                return {
-                    light: 'notice',
-                    title: 'Time limit reached.',
-                    detail:
-                        `Model control is off after ${Math.round(timeLimit ?? 0)} s. ` + 'Saving it as Fail · Timeout…',
-                    clock: null,
-                };
-            }
+            // The server saves a timeout as Fail · Timeout with the stop; a trial left stopped needs the operator.
             return {
                 light: 'notice',
                 title: phase.timedOut ? 'Time limit reached.' : 'Trial stopped.',
-                detail: 'Not scored yet: Success or Fail?',
+                detail: phase.timedOut
+                    ? `Model control is off after ${Math.round(timeLimit ?? 0)} s. Not scored yet: Success or Fail?`
+                    : 'Not scored yet: Success or Fail?',
                 clock: null,
             };
         case 'saving':

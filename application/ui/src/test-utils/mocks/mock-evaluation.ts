@@ -39,6 +39,7 @@ export const getMockedEvaluationTrial = (overrides: Partial<SchemaEvaluationTria
     notes: '',
     aborts: 0,
     attempt: 0,
+    revision: 0,
     episode_index: null,
     ended_by: null,
     error: null,

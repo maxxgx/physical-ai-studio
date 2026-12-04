@@ -24,11 +24,14 @@ import { trialModel, trialNumber, trialScene } from './run/trial-phase';
 
 import shared from './evaluations.module.css';
 
-const RESULT = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/result';
+const TRIAL = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}';
+const RESULT = `${TRIAL}/result` as const;
 
 /**
- * The result, labels and note of one trial, by its index: never "whichever trial is current". Saving sends them
- * together; a failed save keeps what was typed and says why.
+ * The result, labels and note of one attempt of one trial, frozen when the editor opens: never "whichever trial is
+ * current", even if a newer trial is saved meanwhile. Saving sends only what the operator changed: the result if it
+ * changed (or the trial has none), and labels on or off one by one, so a label the server added meanwhile (Timeout)
+ * stays. A failed save keeps what was typed and says why.
  */
 const TrialEditorDialog = ({
     evaluation,
@@ -41,27 +44,42 @@ const TrialEditorDialog = ({
 }) => {
     const { project_id } = useProjectId();
     const evaluation_id = evaluation.id ?? '';
+    const attempt = trial.attempt ?? 0;
+    const opened = trial.label_ids ?? [];
     const [result, setResult] = useState<TrialResult | null>(trial.result ?? null);
-    const [labelIds, setLabelIds] = useState<string[]>(trial.label_ids ?? []);
+    const [labelIds, setLabelIds] = useState<string[]>(opened);
     const [notes, setNotes] = useState(trial.notes ?? '');
     const [error, setError] = useState<string | null>(null);
-    const save = $api.useMutation('post', RESULT, {
-        meta: { awaits: evaluationInvalidates(project_id, evaluation_id) },
-    });
+    const [resultSaved, setResultSaved] = useState(false);
+    const meta = { awaits: evaluationInvalidates(project_id, evaluation_id) };
+    const saveResult = $api.useMutation('post', RESULT, { meta });
+    const annotate = $api.useMutation('patch', TRIAL, { meta });
 
     const toggle = (id: string) =>
         setLabelIds((ids) => (ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id]));
+
+    const add_label_ids = labelIds.filter((id) => !opened.includes(id));
+    const remove_label_ids = opened.filter((id) => !labelIds.includes(id));
+    const notesChanged = notes !== (trial.notes ?? '');
+    const resultChanged = result !== null && (result !== trial.result || trial.status !== 'scored');
 
     const submit = async () => {
         if (result === null) {
             return;
         }
         setError(null);
+        const params = { path: { project_id, evaluation_id, index: trial.index } };
         try {
-            await save.mutateAsync({
-                params: { path: { project_id, evaluation_id, index: trial.index } },
-                body: { result, attempt: trial.attempt ?? 0, label_ids: labelIds, notes },
-            });
+            if (resultChanged && !resultSaved) {
+                await saveResult.mutateAsync({ params, body: { result, attempt } });
+                setResultSaved(true);
+            }
+            if (add_label_ids.length > 0 || remove_label_ids.length > 0 || notesChanged) {
+                await annotate.mutateAsync({
+                    params,
+                    body: { attempt, add_label_ids, remove_label_ids, ...(notesChanged ? { notes } : {}) },
+                });
+            }
             close();
         } catch (failure) {
             setError(errorMessage(failure, 'The trial was not saved.'));
@@ -118,7 +136,7 @@ const TrialEditorDialog = ({
                 <Button
                     variant='accent'
                     isDisabled={result === null}
-                    isPending={save.isPending}
+                    isPending={saveResult.isPending || annotate.isPending}
                     onPress={() => void submit()}
                 >
                     {error !== null ? 'Retry save' : 'Save'}
@@ -128,7 +146,10 @@ const TrialEditorDialog = ({
     );
 };
 
-/** Opens the editor of one trial; Esc closes it and never aborts or starts a trial (the dialog owns the keys). */
+/**
+ * Opens the editor of one trial. The trial is the one shown when it opened, kept while it is open even if the
+ * button moves on to a newer trial. Esc closes it and never aborts or starts a trial (the dialog owns the keys).
+ */
 export const EditTrialButton = ({
     evaluation,
     trial,
@@ -141,16 +162,29 @@ export const EditTrialButton = ({
     label?: string;
     isDisabled?: boolean;
     isQuiet?: boolean;
-}) => (
-    <DialogTrigger type='modal'>
-        <Button
-            variant='secondary'
-            isQuiet={isQuiet}
-            isDisabled={isDisabled}
-            aria-label={`${label}: trial ${trialNumber(trial.index)}`}
-        >
-            {label}
-        </Button>
-        {(close) => <TrialEditorDialog evaluation={evaluation} trial={trial} close={close} />}
-    </DialogTrigger>
-);
+}) => {
+    const [target, setTarget] = useState<SchemaEvaluationTrial | null>(null);
+    return (
+        <DialogTrigger type='modal' onOpenChange={(isOpen) => setTarget(isOpen ? trial : null)}>
+            <Button
+                variant='secondary'
+                isQuiet={isQuiet}
+                isDisabled={isDisabled}
+                aria-label={`${label}: trial ${trialNumber(trial.index)}`}
+            >
+                {label}
+            </Button>
+            {(close) => {
+                const editing = target ?? trial;
+                return (
+                    <TrialEditorDialog
+                        key={`${editing.index}:${editing.attempt ?? 0}`}
+                        evaluation={evaluation}
+                        trial={editing}
+                        close={close}
+                    />
+                );
+            }}
+        </DialogTrigger>
+    );
+};

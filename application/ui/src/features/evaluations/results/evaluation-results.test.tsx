@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { beforeEach, describe, expect, it, rs } from '@rstest/core';
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
@@ -223,5 +223,61 @@ describe('result helpers', () => {
         expect(highestObserved(complete(8, 6))).toEqual(['model-a']);
         expect(highestObserved(complete(7, 7))).toEqual(['model-a', 'model-b']);
         expect(highestObserved(RESULTS)).toEqual([]);
+    });
+});
+
+describe('Editing a trial from the results', () => {
+    it('sends only what changed, so a Timeout the server added after the editor opened stays', async () => {
+        const stopped = getMockedEvaluationTrial({
+            index: 0,
+            model_id: 'model-a',
+            scene_id: 's1',
+            status: 'stopped',
+            ended_by: 'time_limit',
+            error: 'The episode was not saved: disk full',
+            attempt: 1,
+            label_ids: ['label-slip'],
+        });
+        // What the server holds: by the time the operator saves, it has added Timeout.
+        let labels = ['label-slip'];
+        const sent: { path: string; body: unknown }[] = [];
+        server.use(
+            http.get('/api/projects/{project_id}/evaluations/{evaluation_id}/results', () =>
+                HttpResponse.json(RESULTS)
+            ),
+            http.get('/api/dataset/{dataset_id}/episodes', () => HttpResponse.json([] as never)),
+            http.post(
+                '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/result',
+                async ({ request }) => {
+                    sent.push({ path: 'result', body: await request.json() });
+                    return HttpResponse.json({ ...stopped, status: 'scored', result: 'fail', label_ids: labels });
+                }
+            ),
+            http.patch('/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}', async ({ request }) => {
+                const body = (await request.json()) as { add_label_ids: string[]; remove_label_ids: string[] };
+                sent.push({ path: 'annotate', body });
+                labels = [...labels.filter((id) => !body.remove_label_ids.includes(id)), ...body.add_label_ids];
+                return HttpResponse.json({ ...stopped, status: 'scored', result: 'fail', label_ids: labels });
+            })
+        );
+        render(<EvaluationResults evaluation={getMockedEvaluation({ scenes: SCENES, trials: [stopped] })} />, {
+            route: '/projects/project-1/evaluate',
+            path: '/projects/:project_id/evaluate',
+        });
+
+        await userEvent.click(await screen.findByRole('button', { name: /F2 on S1 · battery/ }));
+        await userEvent.click(screen.getByRole('button', { name: 'Edit / note: trial 01' }));
+        const dialog = await screen.findByRole('dialog');
+        await userEvent.click(within(dialog).getByRole('radio', { name: 'Fail' }));
+        await userEvent.click(within(dialog).getByRole('button', { name: /regrasp/i }));
+        labels = ['label-slip', 'label-timeout']; // the server scored the timeout meanwhile
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+
+        await waitFor(() => expect(sent).toHaveLength(2));
+        expect(sent).toEqual([
+            { path: 'result', body: { result: 'fail', attempt: 1 } },
+            { path: 'annotate', body: { attempt: 1, add_label_ids: ['label-regrasp'], remove_label_ids: [] } },
+        ]);
+        expect(labels).toEqual(['label-slip', 'label-timeout', 'label-regrasp']);
     });
 });

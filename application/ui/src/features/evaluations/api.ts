@@ -1,6 +1,6 @@
 import { $api, fetchClient } from '../../api/client';
 import { getApiErrorMessage } from '../../api/errors';
-import { paths, SchemaEvaluation, SchemaEvaluationTrial } from '../../api/openapi-spec';
+import { paths, SchemaEvaluation } from '../../api/openapi-spec';
 import { QueryKey } from '../../query-client/query-client.interface';
 
 const SCENE_SETS = '/api/projects/{project_id}/scene-sets';
@@ -17,25 +17,11 @@ export const useSceneSets = (project_id: string) =>
 export const useEvaluations = (project_id: string) =>
     $api.useQuery('get', EVALUATIONS, { params: { path: { project_id } } });
 
-/** How long after the time limit stopped a trial the backend is taken to be saving it as Fail · Timeout. */
-export const AUTO_TIMEOUT_WINDOW_S = 15;
-
-/**
- * Whether the backend is saving the trial as Fail · Timeout now: the time limit stopped it moments ago with its
- * episode saved. Not one stopped long ago (before a restart, or migrated) or whose save failed: the operator scores it.
- */
-export const isAutoScoring = (trial: SchemaEvaluationTrial, now = Date.now()) =>
-    trial.status === 'stopped' &&
-    trial.ended_by === 'time_limit' &&
-    trial.result == null &&
-    trial.error == null &&
-    trial.ended_at != null &&
-    now - Date.parse(trial.ended_at) < AUTO_TIMEOUT_WINDOW_S * 1000;
-
+/** A trial runs: the time limit ends it on the server, which stops and scores it in one commit. */
 const isLive = (evaluation: SchemaEvaluation | undefined) =>
-    evaluation?.trials?.some((trial) => trial.status === 'running' || isAutoScoring(trial)) ?? false;
+    evaluation?.trials?.some((trial) => trial.status === 'running') ?? false;
 
-/** The evaluation, read again every second while a trial runs (or is being saved at its time limit). */
+/** The evaluation, read again every second while a trial runs. */
 export const useEvaluation = (project_id: string, evaluation_id: string | null, { poll = false } = {}) =>
     $api.useQuery(
         'get',
