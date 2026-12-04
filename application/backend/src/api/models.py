@@ -38,9 +38,11 @@ from schemas.job import ModelExportJob, TrainJob
 from schemas.job_response import JobResponse
 from schemas.model import ModelExportAction
 from schemas.model_export import VariantId
+from schemas.model_lineage import ModelParentUpdate
 from services import DatasetService, JobService, ModelDownloadService, ModelMetricsService, ModelService
 from services.environment_service import EnvironmentService
 from services.model_export_service import ModelExportService
+from services.model_lineage import ModelLineageService
 from services.runtime_export import (
     RUNTIME_FPS,
     build_runtime_config,
@@ -184,6 +186,15 @@ async def update_model(
     """Update a model's display name without changing its files or training history."""
     model = await model_service.get_model_by_id(model_id)
     return await model_service.update_model(model, payload.model_dump())
+
+
+@router.put("/{model_id}/parent")
+async def set_model_parent(model_id: UUID, payload: ModelParentUpdate, session: AsyncSessionDep) -> Model:
+    """Set or clear the model's parent (a model of the same project). Only lineage changes, never weights or scores.
+
+    A model cannot be its own parent, nor the child of a model that descends from it.
+    """
+    return await ModelLineageService(session).set_parent(model_id, payload.parent_model_id)
 
 
 @router.get("/{model_id}/tasks")

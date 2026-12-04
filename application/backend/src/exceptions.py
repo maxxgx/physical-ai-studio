@@ -721,3 +721,10 @@ class EvaluationError(BaseException):
 
     def __init__(self, message: str, *, error_code: str, http_status: int = http.HTTPStatus.CONFLICT) -> None:
         super().__init__(message=message, error_code=error_code, http_status=http_status)
+
+
+class InvalidModelParentError(BaseException):
+    """A parent that would make the lineage wrong: the model itself, a model of another project, or a cycle."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message=message, error_code="invalid_model_parent", http_status=http.HTTPStatus.BAD_REQUEST)

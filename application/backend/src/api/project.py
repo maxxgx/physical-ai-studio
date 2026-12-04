@@ -5,9 +5,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Response, status
 from lerobot.datasets.io_utils import load_tasks
 
-from api.dependencies import get_model_service, get_project_service, get_project_thumbnail_service
+from api.dependencies import AsyncSessionDep, get_model_service, get_project_service, get_project_thumbnail_service
 from schemas import Model, Project
+from schemas.model_lineage import ModelLineage
 from services import ModelService, ProjectService, ProjectThumbnailService
+from services.model_lineage import ModelLineageService
 
 router = APIRouter(prefix="/api/projects", tags=["Projects"])
 
@@ -54,6 +56,17 @@ async def get_project_models(
 ) -> list[Model]:
     """Get all models of a project."""
     return await model_service.get_project_models(project_id)
+
+
+@router.get("/{project_id}/models/lineage")
+async def get_project_model_lineage(
+    project_id: UUID, session: AsyncSessionDep, evaluation_id: UUID | None = None
+) -> ModelLineage:
+    """Every model of the project with its parent, training data and data mix, scored from one evaluation.
+
+    Scores come only from ``evaluation_id`` (a model not in it has none), so the tree never mixes two runs.
+    """
+    return await ModelLineageService(session).lineage(project_id, evaluation_id)
 
 
 @router.get("/{project_id}/tasks")
