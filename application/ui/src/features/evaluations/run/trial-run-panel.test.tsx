@@ -99,6 +99,9 @@ const holdReads = () => {
     });
 };
 
+/** The next result request fails once (a 500), as a locked database would. */
+const failNextResult = { on: false };
+
 /** While set, every read answers with this older snapshot: a poll that started before a write and lands after it. */
 const staleReads: { snapshot: SchemaEvaluation | null } = { snapshot: null };
 
@@ -130,19 +133,28 @@ const useBackend = (trials: SchemaEvaluationTrial[], bindings: Record<string, st
                 result: 'success' | 'fail';
                 attempt?: number;
                 label_ids?: string[];
+                add_label_ids?: string[];
+                remove_label_ids?: string[];
                 notes?: string;
             };
             requests.push({ path: `result ${params.index}`, body });
+            if (failNextResult.on) {
+                failNextResult.on = false;
+                return HttpResponse.json({ error_code: 'db', message: 'Database is locked' } as never, { status: 500 });
+            }
             const trial = trialAt(Number(params.index));
             if (body.attempt !== undefined && body.attempt !== trial.attempt) {
                 return HttpResponse.json({ error_code: 'stale_attempt', message: 'Started again' } as never, {
                     status: 409,
                 });
             }
+            const kept = (body.label_ids ?? trial.label_ids ?? []).filter(
+                (id) => !(body.remove_label_ids ?? []).includes(id)
+            );
             setTrial(Number(params.index), {
                 status: 'scored',
                 result: body.result,
-                label_ids: body.label_ids ?? trial.label_ids,
+                label_ids: [...kept, ...(body.add_label_ids ?? []).filter((id) => !kept.includes(id))],
                 notes: body.notes ?? trial.notes,
                 ended_at: trial.ended_at ?? new Date().toISOString(),
             });
@@ -213,6 +225,7 @@ beforeEach(() => {
     gate.held = null;
     getGate.held = null;
     staleReads.snapshot = null;
+    failNextResult.on = false;
     requests.length = 0;
     session.state = sessionState();
     session.statuses = {};
@@ -311,13 +324,18 @@ describe('TrialRunPanel', () => {
         await userEvent.click(within(again).getByRole('button', { name: /regrasp/i }));
         await userEvent.type(within(again).getByRole('textbox', { name: 'Note' }), 'Recovered');
         await userEvent.click(within(again).getByRole('button', { name: 'Save' }));
-        // Only what changed: the result, then Regrasp on and the note; never a snapshot of every label.
+        // One request: the result, Regrasp on and the note; never a snapshot of every label.
         await waitFor(() =>
             expect(requests).toEqual([
-                { path: 'result 0', body: { result: 'success', attempt: 1 } },
                 {
-                    path: 'annotate 0',
-                    body: { attempt: 1, add_label_ids: ['label-regrasp'], remove_label_ids: [], notes: 'Recovered' },
+                    path: 'result 0',
+                    body: {
+                        result: 'success',
+                        attempt: 1,
+                        add_label_ids: ['label-regrasp'],
+                        remove_label_ids: [],
+                        notes: 'Recovered',
+                    },
                 },
             ])
         );
@@ -500,12 +518,97 @@ describe('TrialRunPanel label writes and score transitions', () => {
         await waitFor(() =>
             expect(requests).toEqual([
                 {
-                    path: 'annotate 0',
-                    body: { attempt: 1, add_label_ids: [], remove_label_ids: [], notes: 'Slipped at the rim' },
+                    path: 'result 0',
+                    body: {
+                        result: 'fail',
+                        attempt: 1,
+                        add_label_ids: [],
+                        remove_label_ids: [],
+                        notes: 'Slipped at the rim',
+                    },
                 },
             ])
         );
         expect(trialAt(1)).toEqual(expect.objectContaining({ label_ids: ['label-timeout'], notes: '' }));
+    });
+
+    it('keeps the editor and its draft when the final trial times out and the evaluation completes', async () => {
+        useBackend([
+            getMockedEvaluationTrial({
+                index: 0,
+                status: 'scored',
+                result: 'fail',
+                attempt: 1,
+                label_ids: ['label-slip'],
+                ended_at: new Date(Date.now() - 60_000).toISOString(),
+            }),
+            getMockedEvaluationTrial({ index: 1, status: 'running', attempt: 1, started_at: new Date().toISOString() }),
+        ]);
+        renderRun();
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Edit / note: trial 01' }));
+        const dialog = await screen.findByRole('dialog');
+        await userEvent.type(within(dialog).getByRole('textbox', { name: 'Note' }), 'Slipped at the rim');
+        // The final trial times out: the evaluation is complete.
+        setTrial(1, {
+            status: 'scored',
+            result: 'fail',
+            ended_by: 'time_limit',
+            label_ids: ['label-timeout'],
+            ended_at: new Date().toISOString(),
+        });
+        evaluation = getMockedEvaluation({ ...evaluation, status: 'finished' });
+        expect(await screen.findByText('Evaluation complete.', {}, { timeout: 3000 })).toBeInTheDocument();
+        const still = screen.getByRole('dialog');
+        expect(within(still).getByRole('textbox', { name: 'Note' })).toHaveValue('Slipped at the rim');
+
+        await userEvent.click(within(still).getByRole('button', { name: 'Save' }));
+        await waitFor(() =>
+            expect(requests).toEqual([
+                {
+                    path: 'result 0',
+                    body: {
+                        result: 'fail',
+                        attempt: 1,
+                        add_label_ids: [],
+                        remove_label_ids: [],
+                        notes: 'Slipped at the rim',
+                    },
+                },
+            ])
+        );
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    });
+
+    it('sends what the editor shows on a retry after a failed save, a changed result included', async () => {
+        useBackend([
+            getMockedEvaluationTrial({
+                index: 0,
+                status: 'scored',
+                result: 'fail',
+                attempt: 1,
+                label_ids: ['label-slip'],
+                ended_at: new Date().toISOString(),
+            }),
+            getMockedEvaluationTrial({ index: 1 }),
+        ]);
+        renderRun();
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Edit / note: trial 01' }));
+        const dialog = await screen.findByRole('dialog');
+        await userEvent.click(within(dialog).getByRole('button', { name: /regrasp/i }));
+        failNextResult.on = true;
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+        expect(await within(dialog).findByRole('alert')).toHaveTextContent('Database is locked');
+        expect(trialAt(0).label_ids).toEqual(['label-slip']); // nothing applied
+
+        await userEvent.click(within(dialog).getByRole('radio', { name: 'Success' }));
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Retry save' }));
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+        expect(requests.map(({ body }) => (body as { result: string }).result)).toEqual(['fail', 'success']);
+        expect(trialAt(0)).toEqual(
+            expect.objectContaining({ result: 'success', label_ids: ['label-slip', 'label-regrasp'] })
+        );
     });
 
     it('a tap and its undo arrive in order, so the label ends off', async () => {

@@ -249,7 +249,9 @@ describe('Editing a trial from the results', () => {
             http.post(
                 '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/result',
                 async ({ request }) => {
-                    sent.push({ path: 'result', body: await request.json() });
+                    const body = (await request.json()) as { add_label_ids: string[]; remove_label_ids: string[] };
+                    sent.push({ path: 'result', body });
+                    labels = [...labels.filter((id) => !body.remove_label_ids.includes(id)), ...body.add_label_ids];
                     return HttpResponse.json({ ...stopped, status: 'scored', result: 'fail', label_ids: labels });
                 }
             ),
@@ -273,10 +275,13 @@ describe('Editing a trial from the results', () => {
         labels = ['label-slip', 'label-timeout']; // the server scored the timeout meanwhile
         await userEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
 
-        await waitFor(() => expect(sent).toHaveLength(2));
+        // One request, with only the label put on: Timeout, unseen by the editor, stays.
+        await waitFor(() => expect(sent).toHaveLength(1));
         expect(sent).toEqual([
-            { path: 'result', body: { result: 'fail', attempt: 1 } },
-            { path: 'annotate', body: { attempt: 1, add_label_ids: ['label-regrasp'], remove_label_ids: [] } },
+            {
+                path: 'result',
+                body: { result: 'fail', attempt: 1, add_label_ids: ['label-regrasp'], remove_label_ids: [] },
+            },
         ]);
         expect(labels).toEqual(['label-slip', 'label-timeout', 'label-regrasp']);
     });

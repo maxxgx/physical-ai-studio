@@ -3,6 +3,7 @@ import { ReactNode, Suspense, useEffect, useRef, useState } from 'react';
 import {
     ActionButton,
     Button,
+    DialogContainer,
     Heading,
     Keyboard,
     StatusLight,
@@ -30,7 +31,7 @@ import { useEvaluationContext } from '../evaluation-context';
 import { LabelChip } from '../label-chip';
 import { describeScore, TrialResult } from '../labels';
 import { ScenePhoto } from '../scene-photo';
-import { EditTrialButton } from '../trial-editor';
+import { TrialEditorDialog } from '../trial-editor';
 import { useEndTone } from './end-tone';
 import { DONE_TOAST, SimulatedReset } from './simulated-reset';
 import {
@@ -209,6 +210,8 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     /** The labels each attempt's last PATCH answered with, and their revision: newer than a poll that raced it. */
     const [confirmed, setConfirmed] = useState<Record<string, { label_ids: string[]; revision: number }>>({});
     const [lastScored, setLastScored] = useState<number | null>(null);
+    /** The trial the editor is open for, as it was when it opened; the editor lives outside the phase cards. */
+    const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
     const [isResettingScene, setIsResettingScene] = useState(false);
 
     const meta = { awaits: evaluationInvalidates(project_id, evaluation_id) };
@@ -515,6 +518,17 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
 
     return (
         <div className={classes.panel}>
+            {/* Here, not in a phase card: the last trial timing out (Evaluation complete) must not close it. */}
+            <DialogContainer onDismiss={() => setEditing(null)}>
+                {editing !== null && (
+                    <TrialEditorDialog
+                        key={`${editing.index}:${editing.attempt ?? 0}`}
+                        evaluation={evaluation}
+                        trial={editing}
+                        close={() => setEditing(null)}
+                    />
+                )}
+            </DialogContainer>
             {phase.kind === 'complete' ? (
                 <section className={clsx(classes.card, classes.complete)} aria-label='Evaluation complete'>
                     <span className={classes.completeMark} aria-hidden>
@@ -675,12 +689,15 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                                 #{trialNumber(last.index)} saved · {describeScore(evaluation, last)}
                                 {last.notes ? ' · note' : ''}
                             </span>
-                            <EditTrialButton
-                                evaluation={evaluation}
-                                trial={last}
+                            <Button
+                                variant='secondary'
                                 isQuiet
                                 isDisabled={saving?.index === last.index}
-                            />
+                                aria-label={`Edit / note: trial ${trialNumber(last.index)}`}
+                                onPress={() => setEditing(last)}
+                            >
+                                Edit / note
+                            </Button>
                         </div>
                     )}
                     {evaluation.labels.length > 0 && (

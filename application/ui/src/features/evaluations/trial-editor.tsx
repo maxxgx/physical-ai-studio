@@ -24,16 +24,16 @@ import { trialModel, trialNumber, trialScene } from './run/trial-phase';
 
 import shared from './evaluations.module.css';
 
-const TRIAL = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}';
-const RESULT = `${TRIAL}/result` as const;
+const RESULT = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/result';
 
 /**
  * The result, labels and note of one attempt of one trial, frozen when the editor opens: never "whichever trial is
- * current", even if a newer trial is saved meanwhile. Saving sends only what the operator changed: the result if it
- * changed (or the trial has none), and labels on or off one by one, so a label the server added meanwhile (Timeout)
- * stays. A failed save keeps what was typed and says why.
+ * current", even if a newer trial is saved meanwhile. Saving is one request for that attempt: the result, the labels
+ * the operator put on or took off (never a snapshot, so a label the server added meanwhile, Timeout, stays) and the
+ * note if it changed; it applies whole or not at all. A failed save keeps what was typed, and a retry sends what the
+ * dialog shows then.
  */
-const TrialEditorDialog = ({
+export const TrialEditorDialog = ({
     evaluation,
     trial,
     close,
@@ -50,10 +50,9 @@ const TrialEditorDialog = ({
     const [labelIds, setLabelIds] = useState<string[]>(opened);
     const [notes, setNotes] = useState(trial.notes ?? '');
     const [error, setError] = useState<string | null>(null);
-    const [resultSaved, setResultSaved] = useState(false);
-    const meta = { awaits: evaluationInvalidates(project_id, evaluation_id) };
-    const saveResult = $api.useMutation('post', RESULT, { meta });
-    const annotate = $api.useMutation('patch', TRIAL, { meta });
+    const save = $api.useMutation('post', RESULT, {
+        meta: { awaits: evaluationInvalidates(project_id, evaluation_id) },
+    });
 
     const toggle = (id: string) =>
         setLabelIds((ids) => (ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id]));
@@ -61,25 +60,17 @@ const TrialEditorDialog = ({
     const add_label_ids = labelIds.filter((id) => !opened.includes(id));
     const remove_label_ids = opened.filter((id) => !labelIds.includes(id));
     const notesChanged = notes !== (trial.notes ?? '');
-    const resultChanged = result !== null && (result !== trial.result || trial.status !== 'scored');
 
     const submit = async () => {
         if (result === null) {
             return;
         }
         setError(null);
-        const params = { path: { project_id, evaluation_id, index: trial.index } };
         try {
-            if (resultChanged && !resultSaved) {
-                await saveResult.mutateAsync({ params, body: { result, attempt } });
-                setResultSaved(true);
-            }
-            if (add_label_ids.length > 0 || remove_label_ids.length > 0 || notesChanged) {
-                await annotate.mutateAsync({
-                    params,
-                    body: { attempt, add_label_ids, remove_label_ids, ...(notesChanged ? { notes } : {}) },
-                });
-            }
+            await save.mutateAsync({
+                params: { path: { project_id, evaluation_id, index: trial.index } },
+                body: { result, attempt, add_label_ids, remove_label_ids, ...(notesChanged ? { notes } : {}) },
+            });
             close();
         } catch (failure) {
             setError(errorMessage(failure, 'The trial was not saved.'));
@@ -136,7 +127,7 @@ const TrialEditorDialog = ({
                 <Button
                     variant='accent'
                     isDisabled={result === null}
-                    isPending={saveResult.isPending || annotate.isPending}
+                    isPending={save.isPending}
                     onPress={() => void submit()}
                 >
                     {error !== null ? 'Retry save' : 'Save'}
