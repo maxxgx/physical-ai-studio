@@ -51,6 +51,12 @@ def inspect_model(repo_id: str, revision: str, subfolder: str | None, as_json: b
 @click.option("--project-id", type=click.UUID, help="Target project (required for a new import).")
 @click.option("--dataset-id", type=click.UUID, help="Local dataset in the target project (required for a new import).")
 @click.option("--name", help="Override the model display name.")
+@click.option(
+    "--parent",
+    "parent_model_id",
+    type=click.UUID,
+    help="Local model in the target project this one was fine-tuned from, for the lineage view.",
+)
 @click.option("--revision", help="Source branch, tag, or commit (default: main).")
 @click.option("--subfolder", help="Model root within the repository.")
 @click.option("--resume", type=click.UUID, help="Resume a transfer UUID; use only this option and optionally --json.")
@@ -63,6 +69,7 @@ def import_model(  # noqa: PLR0913, PLR0917
     project_id: UUID | None,
     dataset_id: UUID | None,
     name: str | None,
+    parent_model_id: UUID | None,
     revision: str | None,
     subfolder: str | None,
     resume: UUID | None,
@@ -76,13 +83,16 @@ def import_model(  # noqa: PLR0913, PLR0917
     Supports Studio policy packages, not arbitrary Transformers/checkpoint-only
     repositories. Inspect first and pin its returned commit with --revision.
 
-    Resume uses the saved project, dataset, revision, and name; omit REPO_ID and
-    all other transfer options. Preserve staging/cache files between attempts.
+    --parent records the local model it was fine-tuned from (same project); without
+    it the model has no parent recorded, which the Models page's Set parent can fix.
+
+    Resume uses the saved project, dataset, parent, revision, and name; omit REPO_ID
+    and all other transfer options. Preserve staging/cache files between attempts.
 
     \b
     Examples (replace UUID placeholders):
       physicalai-studio hf model import OWNER/MODEL \\
-        --project-id PROJECT_UUID --dataset-id DATASET_UUID --dry-run --json
+        --project-id PROJECT_UUID --dataset-id DATASET_UUID --parent MODEL_UUID --dry-run --json
       physicalai-studio hf model import --resume TRANSFER_UUID --json
     """
     invoke(
@@ -92,6 +102,7 @@ def import_model(  # noqa: PLR0913, PLR0917
         project_id=project_id,
         dataset_id=dataset_id,
         name=name,
+        parent_model_id=parent_model_id,
         revision=revision,
         subfolder=subfolder,
         resume=resume,
@@ -154,6 +165,7 @@ def _import_model(  # noqa: PLR0913, PLR0917
     project_id: UUID | None,
     dataset_id: UUID | None,
     name: str | None,
+    parent_model_id: UUID | None,
     revision: str | None,
     subfolder: str | None,
     resume: UUID | None,
@@ -165,7 +177,8 @@ def _import_model(  # noqa: PLR0913, PLR0917
     from cli.hf.storage import validate_target
 
     if resume:
-        if any(value is not None for value in (repo_id, project_id, dataset_id, name, revision, subfolder)) or dry_run:
+        options = (repo_id, project_id, dataset_id, name, parent_model_id, revision, subfolder)
+        if any(value is not None for value in options) or dry_run:
             raise ValueError("--resume cannot be combined with new transfer options")
         state = ImportState.load(resume, "model")
     else:
@@ -175,7 +188,8 @@ def _import_model(  # noqa: PLR0913, PLR0917
             raise ValueError("A model import requires --dataset-id from the target project")
         if name is not None and (not name.strip() or len(name) > 255):
             raise ValueError("--name must contain 1 to 255 characters")
-        asyncio.run(validate_target(str(project_id), str(dataset_id)))
+        parent = str(parent_model_id) if parent_model_id is not None else None
+        asyncio.run(validate_target(str(project_id), str(dataset_id), parent))
         inspection = inspect_remote_model(repo_id, revision or "main", subfolder)
         inspection.require_importable()
         if not inspection.size_complete:
@@ -190,6 +204,7 @@ def _import_model(  # noqa: PLR0913, PLR0917
                 "dry_run": True,
                 "project_id": str(project_id),
                 "dataset_id": str(dataset_id),
+                "parent_model_id": parent,
             }
         state = ImportState(
             kind="model",
@@ -197,6 +212,7 @@ def _import_model(  # noqa: PLR0913, PLR0917
             project_id=str(project_id),
             dataset_id=str(dataset_id),
             name=name,
+            parent_model_id=parent,
             revision=inspection.pinned_revision,
             inspection=inspection,
             asset_id=str(uuid4()),

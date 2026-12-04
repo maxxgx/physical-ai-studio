@@ -8,6 +8,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import click
+
 from cli.hf.schemas import DATA_PATH, VIDEO_PATH, AssetMetadata, DatasetInfo, Inspection, TransferResult, feature_flags
 from cli.hf.state import ExportSource, ImportState
 
@@ -15,10 +17,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
-async def validate_target(project_id: str, dataset_id: str | None = None) -> None:
+async def validate_target(project_id: str, dataset_id: str | None = None, parent_model_id: str | None = None) -> None:
     """Validate local associations before starting a network transfer."""
     from db import get_async_db_session_ctx
-    from db.schema import DatasetDB, ProjectDB
+    from db.schema import DatasetDB, ModelDB, ProjectDB
 
     async with get_async_db_session_ctx() as session:
         if await session.get(ProjectDB, project_id) is None:
@@ -27,6 +29,12 @@ async def validate_target(project_id: str, dataset_id: str | None = None) -> Non
             dataset = await session.get(DatasetDB, dataset_id)
             if dataset is None or dataset.project_id != project_id:
                 raise ValueError("--dataset-id must identify a dataset in the target project")
+        if parent_model_id:
+            parent = await session.get(ModelDB, parent_model_id)
+            if parent is None:
+                raise ValueError(f"--parent: model {parent_model_id} does not exist in this Studio database")
+            if parent.project_id != project_id:
+                raise ValueError("--parent must identify a model in the target project")
 
 
 async def model_export_source(model_id: str) -> ExportSource:
@@ -108,6 +116,11 @@ async def register_model_import(state: ImportState, destination: Path, inspectio
     name = _import_name(state, metadata)
     async with get_async_db_session_ctx() as session:
         existing = await session.get(ModelDB, asset_id)
+        parent_model_id = state.parent_model_id
+        if parent_model_id is not None and await session.get(ModelDB, parent_model_id) is None:
+            # Deleted since --parent was checked: as deleting a parent clears its children's link, so does this.
+            click.echo(f"Parent model {parent_model_id} no longer exists; importing without a parent.", err=True)
+            parent_model_id = None
         if existing is not None:
             if existing.project_id != project_id or Path(existing.path).resolve() != destination.resolve():
                 raise ValueError("Saved import ID conflicts with an existing resource")
@@ -122,10 +135,11 @@ async def register_model_import(state: ImportState, destination: Path, inspectio
                     policy=inspection.model.policy,
                     properties=feature_flags(metadata.properties),
                     version=metadata.version,
-                    # Do not invent training history or restore foreign job/snapshot IDs.
+                    # Do not invent training history or restore foreign job/snapshot IDs; the parent is the
+                    # local model the user named with --parent, if any.
                     train_job_id=None,
                     snapshot_id=None,
-                    parent_model_id=None,
+                    parent_model_id=parent_model_id,
                 )
             )
         await session.commit()

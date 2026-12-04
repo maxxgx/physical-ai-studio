@@ -99,6 +99,8 @@ class ImportState(TransferState[Literal["import"], Literal["prepared", "download
     name: str | None = None
     dataset_id: str | None = None
     environment_id: str | None = None
+    parent_model_id: str | None = None
+    """For a model: the local model it was fine-tuned from, in the same project (``--parent``)."""
 
 
 @dataclass(kw_only=True)

@@ -890,3 +890,106 @@ def test_upload_process_spawn_smoke(monkeypatch, tmp_path):
     monkeypatch.setattr(transfer, "token", lambda: False)
     transfer._large_upload("owner/model", "model", tmp_path, [])
     assert (tmp_path / "worker-started").read_text() == "model:owner/model"
+
+
+def _add_model(env, project_id=None):
+    model_id = str(uuid4())
+
+    async def add():
+        async with env.sessions() as session:
+            if project_id is not None and await session.get(ProjectDB, project_id) is None:
+                session.add(ProjectDB(id=project_id, name="Other project"))
+                await session.flush()
+            session.add(
+                ModelDB(
+                    id=model_id,
+                    project_id=project_id or env.project_id,
+                    name="Base",
+                    path=str(env.tmp / "base"),
+                    policy="pi05",
+                    properties={},
+                )
+            )
+            await session.commit()
+
+    asyncio.run(add())
+    return model_id
+
+
+def _imported_parent(env, model_id):
+    async def read():
+        async with env.sessions() as session:
+            return (await session.get(ModelDB, model_id)).parent_model_id
+
+    return asyncio.run(read())
+
+
+def test_model_import_records_the_parent(environment):
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    dry = invoke(*common, "--parent", parent, "--dry-run", "--json")
+    assert dry.exit_code == 0, dry.output
+    assert json.loads(dry.stdout)["parent_model_id"] == parent
+    result = invoke(*common, "--parent", parent, "--json")
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) == parent
+    assert transfer_state(env)["parent_model_id"] == parent
+
+
+def test_model_import_without_parent_records_none(environment):
+    env = environment
+    env.hub.repos["owner/model"] = model_files()
+    result = invoke(
+        "model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id, "--json"
+    )
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) is None
+
+
+@pytest.mark.parametrize("where", ["missing", "other project"])
+def test_model_import_refuses_a_parent_outside_the_project_before_network(environment, where):
+    env = environment
+    parent = str(uuid4()) if where == "missing" else _add_model(env, project_id=str(uuid4()))
+    result = invoke(
+        "model",
+        "import",
+        "owner/model",
+        "--project-id",
+        env.project_id,
+        "--dataset-id",
+        env.dataset_id,
+        "--parent",
+        parent,
+        "--json",
+    )
+    assert result.exit_code == 1
+    assert "--parent" in json.loads(result.stdout)["error"]["message"]
+    assert not env.hub.read_revisions
+
+
+def test_resume_refuses_a_new_parent(environment):
+    result = invoke("model", "import", "--resume", str(uuid4()), "--parent", str(uuid4()), "--json")
+    assert result.exit_code == 1
+    assert "cannot be combined" in result.stdout
+
+
+def test_a_parent_deleted_during_the_transfer_is_dropped_not_fatal(environment):
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    env.hub.fail_download = True
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    assert invoke(*common, "--parent", parent, "--json").exit_code == 1
+
+    async def delete():
+        async with env.sessions() as session:
+            await session.delete(await session.get(ModelDB, parent))
+            await session.commit()
+
+    asyncio.run(delete())
+    result = invoke("model", "import", "--resume", transfer_state(env)["transfer_id"], "--json")
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) is None
+    assert "no longer exists" in result.stderr
