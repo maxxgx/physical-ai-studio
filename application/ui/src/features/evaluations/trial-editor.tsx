@@ -60,7 +60,7 @@ const TrialEditorDialog = ({
         try {
             await save.mutateAsync({
                 params: { path: { project_id, evaluation_id, index: trial.index } },
-                body: { result, label_ids: labelIds, notes },
+                body: { result, attempt: trial.attempt ?? 0, label_ids: labelIds, notes },
             });
             close();
         } catch (failure) {

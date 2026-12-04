@@ -217,7 +217,9 @@ const TrialTable = ({
                                 )}
                             </td>
                             <td>
-                                {trial.status === 'scored' || trial.status === 'stopped' ? (
+                                {/* An interrupted attempt is not scored: Prepare retry runs it again. */}
+                                {trial.status === 'scored' ||
+                                (trial.status === 'stopped' && trial.ended_by !== 'session_closed') ? (
                                     <EditTrialButton evaluation={evaluation} trial={trial} isQuiet />
                                 ) : null}
                             </td>

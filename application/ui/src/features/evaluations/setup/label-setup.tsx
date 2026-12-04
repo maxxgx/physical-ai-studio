@@ -38,8 +38,14 @@ export const labelKeyProblems = (labels: LabelDraft[], bindings: Record<HotkeyAc
         })
     );
 
-/** Why the labels cannot be saved with the evaluation, or ``null``. */
+/** An evaluation's labels, Timeout included (as the backend allows): setup takes one fewer of its own. */
+export const MAX_LABELS = 32;
+
+/** Why the labels cannot be saved with the evaluation, or ``null``; checked before the dataset is created. */
 export const whyLabelsInvalid = (labels: LabelDraft[], bindings: Record<HotkeyActionId, string>) => {
+    if (labels.length > MAX_LABELS - 1) {
+        return `At most ${MAX_LABELS - 1} labels besides Timeout.`;
+    }
     if (labels.some(({ name }) => name.trim() === '')) {
         return 'Every label needs a name.';
     }
@@ -83,11 +89,19 @@ export const LabelSetup = ({
     const has = (name: string) => same(name, TIMEOUT_LABEL) || labels.some((label) => same(label.name, name));
     const offered = suggestions.filter((suggestion) => !has(suggestion.name));
 
-    /** Adds labels it does not have yet; a key another label (or Studio) has already is left off. */
+    /**
+     * Adds labels it does not have yet, up to the limit, and says which did not fit; a key another label (or Studio)
+     * has already is left off.
+     */
     const add = (wanted: { name: string; color?: LabelColor; key?: string | null }[]) => {
         const next = [...labels];
+        const left: string[] = [];
         for (const { name, color, key } of wanted) {
             if (name.trim() === '' || same(name, TIMEOUT_LABEL) || next.some((label) => same(label.name, name))) {
+                continue;
+            }
+            if (next.length >= MAX_LABELS - 1) {
+                left.push(name.trim());
                 continue;
             }
             const otherKeys = next.flatMap((label) => (label.key ? [label.key] : []));
@@ -95,6 +109,11 @@ export const LabelSetup = ({
             next.push(draft(next, name, color, usable));
         }
         onChange(next);
+        setMessage(
+            left.length === 0
+                ? null
+                : `An evaluation has at most ${MAX_LABELS} labels, Timeout included. Not added: ${left.join(', ')}.`
+        );
     };
 
     const addTyped = () => {
@@ -109,7 +128,6 @@ export const LabelSetup = ({
         const suggestion = suggestions.find((candidate) => same(candidate.name, name));
         add([{ name: suggestion?.name ?? name, color: suggestion?.color, key: suggestion?.key }]);
         setNewName('');
-        setMessage(null);
     };
 
     const update = (id: string, change: Partial<LabelDraft>) =>

@@ -180,6 +180,26 @@ describe('EvaluationSetup', () => {
         expect(labels).toHaveLength(7);
     });
 
+    it('stops at 32 labels with Timeout, says which did not fit, and never sends more', async () => {
+        useBackend([getMockedSceneSet()], {
+            suggestions: Array.from({ length: 33 }, (_, i) => ({
+                name: `L${i + 1}`,
+                color: 'blue' as const,
+                key: null,
+                evaluations: 1,
+            })),
+        });
+        renderSetup('?model_id=model-a');
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Reuse all 33' }));
+        expect(screen.getByText(/at most 32 labels, Timeout included\. Not added: L32, L33\./)).toBeInTheDocument();
+        expect(screen.getAllByRole('textbox', { name: 'Label name' })).toHaveLength(31);
+
+        await userEvent.click(screen.getByRole('button', { name: 'Prepare evaluation' }));
+        await waitFor(() => expect(created.evaluation).not.toBeNull());
+        expect((created.evaluation as { labels: unknown[] }).labels).toHaveLength(31);
+    });
+
     it('refuses a label key that scores the trial or is a Studio hotkey', async () => {
         useBackend([getMockedSceneSet()], { bindings: { 'evaluation.start_trial': 'G' } });
         renderSetup('?model_id=model-a');
@@ -230,6 +250,9 @@ describe('label keys', () => {
         expect(whyLabelsInvalid([label(' ')], bindings)).toBe('Every label needs a name.');
         expect(whyLabelsInvalid([label('Slip'), label('slip ')], bindings)).toBe('Two labels have the same name.');
         expect(whyLabelsInvalid([label('Slip', 's')], bindings)).toBe('Fix the label keys.');
+        const many = Array.from({ length: 32 }, (_, i) => label(`L${i}`));
+        // Checked before Prepare creates the dataset.
+        expect(whyLabelsInvalid(many, bindings)).toBe('At most 31 labels besides Timeout.');
     });
 });
 

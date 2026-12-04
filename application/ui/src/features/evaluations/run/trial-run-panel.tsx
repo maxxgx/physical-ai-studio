@@ -15,11 +15,17 @@ import { Checkmark, SoundOff, SoundOn } from '@geti-ui/ui/icons';
 import { clsx } from 'clsx';
 
 import { $api } from '../../../api/client';
-import { SchemaEvaluation, SchemaEvaluationTrial, SchemaTrialScore } from '../../../api/openapi-spec';
+import {
+    SchemaEvaluation,
+    SchemaEvaluationLabel,
+    SchemaEvaluationTrial,
+    SchemaTrialScore,
+} from '../../../api/openapi-spec';
+import { HOTKEY_ACTIONS, HotkeyActionId } from '../../hotkeys/hotkey-actions';
 import { formatKeyCombo, getEffectiveBindings } from '../../hotkeys/key-combo';
 import { useProjectId } from '../../projects/use-project';
 import { failureOf, useRuntimeSession } from '../../runtime-session/runtime-session-provider';
-import { errorMessage, evaluationInvalidates } from '../api';
+import { errorMessage, evaluationInvalidates, isAutoScoring } from '../api';
 import { useEvaluationContext } from '../evaluation-context';
 import { LabelChip } from '../label-chip';
 import { describeScore, TrialResult } from '../labels';
@@ -114,12 +120,63 @@ const ModelChip = ({ evaluation, model_id }: { evaluation: SchemaEvaluation; mod
     );
 };
 
-/** Labels tapped on a trial whose request may still be in flight: shown until the evaluation reads them back. */
-interface LabelDraft {
+/** A label tap on one attempt of a trial, shown at once and sent in tap order, one request at a time. */
+interface LabelOp {
+    id: number;
     index: number;
-    ids: string[];
-    seq: number;
+    attempt: number;
+    label_id: string;
+    on: boolean;
 }
+
+type ScoreAction =
+    'evaluation.start_trial' | 'evaluation.abort_trial' | 'evaluation.score_success' | 'evaluation.score_fail';
+
+/**
+ * The run screen's keys, first come first served: Start and Abort keep theirs; a score action whose key another
+ * action has gets none, and the panel says so, rather than taking it over.
+ */
+export const runKeys = (
+    bindings: Record<HotkeyActionId, string>,
+    labels: SchemaEvaluationLabel[]
+): { owner: Map<string, ScoreAction>; labelKeys: Map<string, string>; conflicts: string[] } => {
+    const owner = new Map<string, ScoreAction>();
+    const conflicts: string[] = [];
+    const actions: ScoreAction[] = [
+        'evaluation.start_trial',
+        'evaluation.abort_trial',
+        'evaluation.score_success',
+        'evaluation.score_fail',
+    ];
+    for (const action of actions) {
+        const combo = bindings[action];
+        const taken = owner.get(combo);
+        if (taken !== undefined) {
+            conflicts.push(
+                `${formatKeyCombo(combo)} is ${HOTKEY_ACTIONS[taken].label}, so ${HOTKEY_ACTIONS[action].label} ` +
+                    'has no key: change one in Settings › Hotkeys.'
+            );
+        } else {
+            owner.set(combo, action);
+        }
+    }
+    const studio = new Map(Object.entries(bindings).map(([action, combo]) => [combo, action as HotkeyActionId]));
+    const labelKeys = new Map<string, string>();
+    for (const label of labels) {
+        if (!label.key) {
+            continue;
+        }
+        const action = studio.get(label.key.toUpperCase());
+        if (action !== undefined) {
+            conflicts.push(
+                `${label.key.toUpperCase()} is ${HOTKEY_ACTIONS[action].label}, so it does not toggle ${label.name}.`
+            );
+        } else {
+            labelKeys.set(label.key.toLowerCase(), label.id);
+        }
+    }
+    return { owner, labelKeys, conflicts };
+};
 
 /**
  * The run screen's side bar: the scene to reset to, the model's control and countdown, Success / Fail / Abort,
@@ -145,8 +202,10 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     const [loadAttempt, setLoadAttempt] = useState(0);
     const [isPaused, setIsPaused] = useState(false);
     const [pauseNext, setPauseNext] = useState(false);
-    const [labelDraft, setLabelDraft] = useState<LabelDraft | null>(null);
-    const labelSeq = useRef(0);
+    const [labelOps, setLabelOps] = useState<LabelOp[]>([]);
+    const labelOpSeq = useRef(0);
+    /** The label requests in tap order: each waits for the one before it. */
+    const labelWrites = useRef<Promise<void>>(Promise.resolve());
     const [lastScored, setLastScored] = useState<number | null>(null);
     const [isResettingScene, setIsResettingScene] = useState(false);
 
@@ -171,10 +230,47 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
     const trials = evaluation.trials ?? [];
     const trial = 'trial' in phase ? phase.trial : null;
     const model = trialModel(evaluation, trial);
-    const now = useNow(phase.kind === 'running' || phase.kind === 'swap' || phase.kind === 'starting');
+    const now = useNow(['running', 'swap', 'starting', 'scoring'].includes(phase.kind));
     const left = phase.kind === 'running' ? secondsLeft(phase.trial, evaluation.time_limit_s ?? null, now) : null;
+    // The trial's labels as the backend has them, with the taps not confirmed yet on top, in tap order.
     const shownLabelIds =
-        trial === null ? [] : labelDraft?.index === trial.index ? labelDraft.ids : (trial.label_ids ?? []);
+        trial === null
+            ? []
+            : labelOps
+                  .filter((op) => op.index === trial.index && op.attempt === (trial.attempt ?? 0))
+                  .reduce(
+                      (ids, op) =>
+                          op.on
+                              ? [...ids.filter((id) => id !== op.label_id), op.label_id]
+                              : ids.filter((id) => id !== op.label_id),
+                      trial.label_ids ?? []
+                  );
+
+    // Pause next and the "#NN saved" line follow each score the backend confirms, a timeout's as much as a tap's.
+    const pauseNextRef = useRef(pauseNext);
+    pauseNextRef.current = pauseNext;
+    const seenScores = useRef<Set<string> | null>(null);
+    const polledTrials = evaluation.trials;
+    useEffect(() => {
+        const scored = (polledTrials ?? []).filter((candidate) => candidate.status === 'scored');
+        const keys = new Set(scored.map((candidate) => `${candidate.index}:${candidate.attempt ?? 0}`));
+        const before = seenScores.current;
+        seenScores.current = keys;
+        if (before === null) {
+            return;
+        }
+        const newly = scored
+            .filter((candidate) => !before.has(`${candidate.index}:${candidate.attempt ?? 0}`))
+            .toSorted((a, b) => (b.ended_at ?? '').localeCompare(a.ended_at ?? '') || b.index - a.index);
+        if (newly.length === 0) {
+            return;
+        }
+        setLastScored(newly[0].index);
+        if (pauseNextRef.current) {
+            setIsPaused(true);
+            setPauseNext(false);
+        }
+    }, [polledTrials]);
 
     // The schedule says what this card says of the trial on screen (Running, Saving…, Interrupted).
     const live = liveTrialOf(phase, left);
@@ -286,11 +382,6 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
         setSaveError(null);
         try {
             await scoreTrial.mutateAsync({ params: path(index), body });
-            setLastScored(index);
-            if (pauseNext) {
-                setIsPaused(true);
-                setPauseNext(false);
-            }
         } catch (error) {
             setSaveError({ index, body, message: errorMessage(error, 'The result was not saved.') });
         } finally {
@@ -298,33 +389,52 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
         }
     };
 
-    /** S or F: ends model control at once (a running trial is stopped, its episode saved) and saves the result. */
-    const scoreNow = (result: TrialResult) => {
-        if (trial === null || !['running', 'scoring', 'saveFailed'].includes(phase.kind)) {
-            return;
-        }
-        void save(trial.index, { result, label_ids: shownLabelIds });
-    };
-
-    /** A label chip or its key: on or off for the trial on screen, which keeps running. */
-    const canLabel = phase.kind === 'running' || phase.kind === 'scoring' || phase.kind === 'saveFailed';
-    const toggleLabel = async (label_id: string) => {
-        if (!canLabel || trial === null) {
+    /**
+     * S or F: the result only, for this attempt, once the label taps before it have landed (they are the trial's
+     * labels; the result never resends them). A running trial is stopped, its episode saved, then scored.
+     */
+    const scoreNow = async (result: TrialResult) => {
+        if (trial === null || saving !== null || !['running', 'scoring', 'saveFailed'].includes(phase.kind)) {
             return;
         }
         const index = trial.index;
-        const ids = shownLabelIds.includes(label_id)
-            ? shownLabelIds.filter((id) => id !== label_id)
-            : [...shownLabelIds, label_id];
-        const seq = ++labelSeq.current;
-        setLabelDraft({ index, ids, seq });
-        try {
-            await annotateTrial.mutateAsync({ params: path(index), body: { label_ids: ids } });
-        } catch (error) {
-            toast.negative(errorMessage(error, 'The label was not saved.'));
+        const body = { result, attempt: trial.attempt ?? 0 };
+        setSaving({ index, result });
+        await labelWrites.current;
+        await save(index, body);
+    };
+
+    /** A label chip or its key: on or off for this attempt of the trial on screen, which keeps running. */
+    const canLabel = phase.kind === 'running' || phase.kind === 'scoring' || phase.kind === 'saveFailed';
+    const toggleLabel = (label_id: string) => {
+        if (!canLabel || trial === null || saving !== null) {
+            return;
         }
-        // The evaluation was read again: it shows the labels now, unless another tap came since.
-        setLabelDraft((draft) => (draft?.seq === seq ? null : draft));
+        const op: LabelOp = {
+            id: ++labelOpSeq.current,
+            index: trial.index,
+            attempt: trial.attempt ?? 0,
+            label_id,
+            on: !shownLabelIds.includes(label_id),
+        };
+        setLabelOps((ops) => [...ops, op]);
+        labelWrites.current = labelWrites.current.then(async () => {
+            try {
+                await annotateTrial.mutateAsync({
+                    params: path(op.index),
+                    body: {
+                        attempt: op.attempt,
+                        add_label_ids: op.on ? [label_id] : [],
+                        remove_label_ids: op.on ? [] : [label_id],
+                    },
+                });
+            } catch (error) {
+                toast.negative(errorMessage(error, 'The label was not saved.'));
+            } finally {
+                // The evaluation was read again before the request resolved: it shows this tap now.
+                setLabelOps((ops) => ops.filter((other) => other.id !== op.id));
+            }
+        });
     };
 
     const abort = async () => {
@@ -348,22 +458,25 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
         }
     };
 
-    const canScore = phase.kind === 'running' || phase.kind === 'scoring' || phase.kind === 'saveFailed';
+    const canScore =
+        saving === null && (phase.kind === 'running' || phase.kind === 'scoring' || phase.kind === 'saveFailed');
     const isReady = phase.kind === 'reset' && phase.whyNotReady === null && !isResettingScene;
 
+    const { owner, labelKeys, conflicts } = runKeys(bindings, evaluation.labels);
+    const handlers: Record<ScoreAction, (() => void) | undefined> = {
+        'evaluation.start_trial': isReady ? () => void start() : undefined,
+        'evaluation.abort_trial': phase.kind === 'running' ? () => void abort() : undefined,
+        'evaluation.score_success': canScore ? () => void scoreNow('success') : undefined,
+        'evaluation.score_fail': canScore ? () => void scoreNow('fail') : undefined,
+    };
     useEvaluationKeys({
-        combos: {
-            [bindings['evaluation.start_trial']]: isReady ? () => void start() : undefined,
-            [bindings['evaluation.abort_trial']]: phase.kind === 'running' ? () => void abort() : undefined,
-            [bindings['evaluation.score_success']]: canScore ? () => scoreNow('success') : undefined,
-            [bindings['evaluation.score_fail']]: canScore ? () => scoreNow('fail') : undefined,
-        },
+        combos: Object.fromEntries([...owner].map(([combo, action]) => [combo, handlers[action]])),
         keys: Object.fromEntries(
-            evaluation.labels.flatMap((label) =>
-                label.key ? [[label.key.toLowerCase(), canLabel ? () => void toggleLabel(label.id) : undefined]] : []
-            )
+            [...labelKeys].map(([labelKey, label_id]) => [labelKey, canLabel ? () => toggleLabel(label_id) : undefined])
         ),
     });
+    /** The key an action has on this screen, or ``null`` when another action has it. */
+    const keyOf = (action: ScoreAction) => (owner.get(bindings[action]) === action ? key(action) : null);
 
     const last =
         lastScored !== null && trials[lastScored]?.status === 'scored'
@@ -373,10 +486,9 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                   .toSorted((a, b) => (b.ended_at ?? '').localeCompare(a.ended_at ?? '') || b.index - a.index)[0];
 
     const modelName = model?.name ?? 'the model';
-    const key = (
-        action:
-            'evaluation.start_trial' | 'evaluation.abort_trial' | 'evaluation.score_success' | 'evaluation.score_fail'
-    ) => formatKeyCombo(bindings[action]);
+    function key(action: ScoreAction) {
+        return formatKeyCombo(bindings[action]);
+    }
 
     const control = controlCopy(phase, { modelName, now, left, timeLimit: evaluation.time_limit_s ?? null });
 
@@ -492,8 +604,8 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                     <div className={classes.resultButtons} role='group' aria-label='Score the trial'>
                         {(
                             [
-                                ['success', 'Success', shared.success, key('evaluation.score_success')],
-                                ['fail', 'Fail', shared.failure, key('evaluation.score_fail')],
+                                ['success', 'Success', shared.success, keyOf('evaluation.score_success')],
+                                ['fail', 'Fail', shared.failure, keyOf('evaluation.score_fail')],
                             ] as const
                         ).map(([result, label, resultTone, hotkey]) => (
                             <button
@@ -505,14 +617,14 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                                     saving?.result === result && classes.selectedResult
                                 )}
                                 disabled={!canScore}
-                                aria-keyshortcuts={hotkey}
+                                aria-keyshortcuts={hotkey ?? undefined}
                                 onClick={(event) => {
                                     // Off the button, so a later Space cannot press it again.
                                     event.currentTarget.blur();
-                                    scoreNow(result);
+                                    void scoreNow(result);
                                 }}
                             >
-                                <kbd className={classes.resultKey}>{hotkey}</kbd>
+                                {hotkey !== null && <kbd className={classes.resultKey}>{hotkey}</kbd>}
                                 <span>{label}</span>
                             </button>
                         ))}
@@ -525,22 +637,15 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                         UNSAFE_className={clsx(classes.noWrap, classes.abortButton)}
                     >
                         <Text>Abort · not scored</Text>
-                        <Keyboard UNSAFE_className={classes.hotkey}>{key('evaluation.abort_trial')}</Keyboard>
+                        {keyOf('evaluation.abort_trial') !== null && (
+                            <Keyboard UNSAFE_className={classes.hotkey}>{key('evaluation.abort_trial')}</Keyboard>
+                        )}
                     </Button>
-                    {evaluation.labels.length > 0 && (
-                        <div className={classes.observations}>
-                            <span className={classes.observationsTitle}>Labels · tap without stopping the trial</span>
-                            <div className={clsx(shared.chips, classes.observationChips)}>
-                                {evaluation.labels.map((label) => (
-                                    <LabelChip
-                                        key={label.id}
-                                        label={label}
-                                        isOn={canLabel && shownLabelIds.includes(label.id)}
-                                        isDisabled={!canLabel}
-                                        onToggle={() => void toggleLabel(label.id)}
-                                    />
-                                ))}
-                            </div>
+                    {conflicts.length > 0 && (
+                        <div className={classes.keyConflicts} role='note' aria-label='Key conflicts'>
+                            {conflicts.map((conflict) => (
+                                <span key={conflict}>{conflict}</span>
+                            ))}
                         </div>
                     )}
                     {last !== undefined && (
@@ -555,6 +660,25 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                                 isQuiet
                                 isDisabled={saving?.index === last.index}
                             />
+                        </div>
+                    )}
+                    {evaluation.labels.length > 0 && (
+                        <div className={classes.observations}>
+                            <span className={classes.observationsTitle}>Labels · tap without stopping the trial</span>
+                            <div className={clsx(shared.chips, classes.observationChips)}>
+                                {evaluation.labels.map((label) => (
+                                    <LabelChip
+                                        key={label.id}
+                                        label={{
+                                            ...label,
+                                            key: label.key && labelKeys.has(label.key.toLowerCase()) ? label.key : null,
+                                        }}
+                                        isOn={(canLabel || phase.kind === 'saving') && shownLabelIds.includes(label.id)}
+                                        isDisabled={!canLabel || saving !== null}
+                                        onToggle={() => toggleLabel(label.id)}
+                                    />
+                                ))}
+                            </div>
                         </div>
                     )}
                 </section>
@@ -610,16 +734,21 @@ const controlCopy = (
                       clock: left !== null ? `${formatClock(left)} left` : null,
                   };
         case 'scoring':
-            return phase.timedOut
-                ? {
-                      light: 'notice',
-                      title: 'Time limit reached.',
-                      detail:
-                          `Model control is off after ${Math.round(timeLimit ?? 0)} s. ` +
-                          'Saving it as Fail · Timeout…',
-                      clock: null,
-                  }
-                : { light: 'notice', title: 'Trial stopped.', detail: 'Success or Fail?', clock: null };
+            if (phase.timedOut && isAutoScoring(phase.trial, now)) {
+                return {
+                    light: 'notice',
+                    title: 'Time limit reached.',
+                    detail:
+                        `Model control is off after ${Math.round(timeLimit ?? 0)} s. ` + 'Saving it as Fail · Timeout…',
+                    clock: null,
+                };
+            }
+            return {
+                light: 'notice',
+                title: phase.timedOut ? 'Time limit reached.' : 'Trial stopped.',
+                detail: 'Not scored yet: Success or Fail?',
+                clock: null,
+            };
         case 'saving':
             return {
                 light: 'notice',

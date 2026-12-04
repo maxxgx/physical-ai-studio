@@ -108,7 +108,9 @@ export const derivePhase = ({
     if (saving !== null && trials[saving] !== undefined) {
         return { kind: 'saving', trial: trials[saving] };
     }
-    if (saveError !== null && trials[saveError.index]?.status !== 'scored' && trials[saveError.index]) {
+    const failed = saveError !== null ? trials[saveError.index] : undefined;
+    const interrupted = failed?.status === 'stopped' && failed.ended_by === 'session_closed';
+    if (saveError !== null && failed !== undefined && failed.status !== 'scored' && !interrupted) {
         return { kind: 'saveFailed', trial: trials[saveError.index], message: saveError.message };
     }
     if (current?.status === 'running') {
