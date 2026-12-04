@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from schemas import Episode, EpisodeInfo
 
 if TYPE_CHECKING:
+    from internal_datasets.episode_kinds import EpisodeKind
     from internal_datasets.mutations.recording_mutation import RecordingMutation
 
 
@@ -84,8 +85,8 @@ class DatasetClient(ABC):
         """Add frame to recording buffer."""
 
     @abstractmethod
-    def save_episode(self) -> None:
-        """Save current recording buffer as episode."""
+    def save_episode(self, kind: "EpisodeKind | None" = None) -> None:
+        """Save current recording buffer as episode, tagged with how it was recorded when ``kind`` is given."""
 
     @abstractmethod
     def discard_buffer(self) -> None:

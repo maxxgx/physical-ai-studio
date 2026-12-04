@@ -73,6 +73,9 @@ class EnvironmentDescription:
     """The follower type's ``AutopilotSpec`` (plugin SDK), if its simulation's demonstrator can be recorded."""
     follower_payload: Any = None
     """The follower's payload, for ``autopilot_spec`` to build the leader from."""
+    simulated: bool = False
+    """Whether the follower's type has a simulation (as ``SimulationManager.is_simulated``): its episodes are
+    tagged ``sim``, the others ``real``."""
 
     def session_environment(self) -> SessionEnvironment:
         """What the session's ``state`` message says about this environment."""
@@ -145,6 +148,7 @@ async def describe_environment(
         simulation_owner=_simulation_owner(definition, robot.payload),
         autopilot_spec=getattr(getattr(definition, "simulation", None), "autopilot", None),
         follower_payload=robot.payload,
+        simulated=getattr(definition, "simulation", None) is not None,
     )
 
 

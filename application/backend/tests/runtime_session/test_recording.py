@@ -8,12 +8,14 @@ import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
 from exceptions import IncompatiblePartsError, RuntimeSessionCommandError
+from internal_datasets.episode_kinds import EpisodeKind, read_episode_kinds
 from internal_datasets.utils import get_internal_read_dataset
 from runtime_session import dataset as session_dataset
 from runtime_session.bus import BusRequestError, command_key, publish_status
@@ -23,9 +25,10 @@ from runtime_session.store import FeatureSpecMismatchError, ImageSpec
 from schemas.dataset import Dataset
 from schemas.runtime_session import DiscardEpisodeCommand, SaveEpisodeCommand, StartEpisodeCommand, TeleopControlConfig
 from tests.workers.fake_dataset import DatasetThatWillNotReopenWorker, FakeDatasetWorker, recording_log
+from tests.workers.fake_robot import FakeRobot
 from workers.dataset_worker import RecordingStatus
 
-from .fixtures import make_environment, next_status, subscribe_statuses
+from .fixtures import JOINTS, make_environment, next_status, subscribe_statuses
 
 
 def _dataset() -> Dataset:
@@ -724,3 +727,68 @@ async def test_a_worker_killed_while_finishing_leaves_the_outcome_unknown(
         "(it exited with code -9 before it reported how finishing went)."
     )
     assert session.state().dataset is None
+
+
+class _SimulationLaunch:
+    """A robot type's simulation, as the catalog describes one; this one publishes under no transport name."""
+
+    def owner_name(self, _payload: object) -> str:
+        raise ValueError("no transport name")
+
+
+async def test_each_saved_episode_is_tagged_with_its_robot_and_control(
+    new_session, fake_cameras, fake_worker, robot_factory, tmp_path
+) -> None:
+    """Real or simulated from the follower's type; teleop, or nothing, from the control driving it at the start."""
+    dataset = _dataset()
+    log = Path(dataset.path) / "recording.jsonl"
+    session = await new_session()
+    await session.load_environment(make_environment())
+    await session.load_dataset(dataset)
+    await _start(session, "teleop on the real arm")
+    await asyncio.sleep(0.2)
+    await _save(session)
+    await session.set_control(None)
+    await _start(session, "nothing drives", drive=False)
+    await asyncio.sleep(0.2)
+    await _save(session)
+    await session.unload_dataset()
+    await session.unload_environment()
+
+    async def simulated(robot, _port_finder):
+        return FakeRobot(str(tmp_path / f"sim-{robot.id}.jsonl"), JOINTS, [1.0, 2.0]), SimpleNamespace(
+            simulation=_SimulationLaunch()
+        )
+
+    robot_factory.build_robot_driver.side_effect = simulated
+    await session.load_environment(make_environment())
+    await session.load_dataset(dataset)
+    await _start(session, "teleop in the simulation")
+    await asyncio.sleep(0.2)
+    await _save(session)
+    await session.unload_dataset()
+
+    kinds = [event["kind"] for event in recording_log(log) if event["event"] == "save"]
+    assert kinds == [
+        {"robot": "real", "control": "teleop"},
+        {"robot": "real", "control": None},
+        {"robot": "sim", "control": "teleop"},
+    ]
+
+
+async def test_a_real_recording_tags_its_episodes_in_the_dataset(new_session, fake_cameras) -> None:
+    """Through lerobot: the tags are written in the recording's cache and copied back with the dataset."""
+    dataset = _dataset()
+    session = await new_session()
+    await session.load_environment(make_environment())
+    await session.load_dataset(dataset)
+    for _ in range(2):
+        await _start(session, "pick the block")
+        await asyncio.sleep(0.4)
+        await _save(session)
+    await session.unload_dataset()
+
+    assert read_episode_kinds(Path(dataset.path)) == {
+        0: EpisodeKind(robot="real", control="teleop"),
+        1: EpisodeKind(robot="real", control="teleop"),
+    }

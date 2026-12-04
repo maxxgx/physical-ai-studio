@@ -43,7 +43,7 @@ class FakeMutation:
             self._write("first_frame", task=task, joints=joints, action=act, cameras=cameras)
         self.frames += 1
 
-    def save_episode(self) -> None:
+    def save_episode(self, kind: object = None) -> None:
         self.attempted = True
         if self._fails("save"):
             self.save_failed = True
@@ -51,7 +51,7 @@ class FakeMutation:
         slow = self.log.parent / "slow_save"
         if slow.exists():  # a test makes saving take this many seconds, as encoding a long video does
             time.sleep(float(slow.read_text()))
-        self._write("save", frames=self.frames)
+        self._write("save", frames=self.frames, kind=kind.model_dump() if hasattr(kind, "model_dump") else kind)
         self.frames = 0
 
     def discard_buffer(self) -> None:

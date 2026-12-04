@@ -37,6 +37,7 @@ from pydantic import BaseModel
 
 from exceptions import BaseException as AppBaseException
 from exceptions import IncompatiblePartsError, RuntimeSessionCommandError
+from internal_datasets.episode_kinds import EpisodeKind
 from internal_datasets.mutations.recording_mutation import (
     RecordingCleanupError,
     RecordingNotSavedError,
@@ -1085,11 +1086,12 @@ class RuntimeSession:
                 f"The environment failed ({loaded.environment.failure}). Reload it, then start the episode.",
                 error_code="environment_failed",
             )
+        tagged = dataset_rpc.StartTaggedEpisode(**command.model_dump(), kind=self._episode_kind())
         try:
             # Within the client's own deadline, which the worker checks again just before it opens the episode,
             # and without a thread of its own, so the start takes one executor thread (the socket's), as on main.
             return await self.bus.request_in_loop(
-                dataset_rpc.START, command, RecordingStatus, timeout=_COMMAND_WAIT_S, deadline=DEADLINE.get()
+                dataset_rpc.START, tagged, RecordingStatus, timeout=_COMMAND_WAIT_S, deadline=DEADLINE.get()
             )
         except BusRequestError as error:
             raise RuntimeSessionCommandError(error.message, error_code=error.error_code) from error
@@ -1101,6 +1103,19 @@ class RuntimeSession:
             raise RuntimeSessionCommandError(
                 "start_episode did not finish in time", error_code="command_timeout"
             ) from error
+
+    def _episode_kind(self) -> EpisodeKind:
+        """How an episode starting now is recorded: on which robot, and what drives it.
+
+        A control switch discards the open episode (``_switch_control``), so the control at the start holds for the
+        whole episode.
+        """
+        loaded = self._environment.value
+        control = self._control.value
+        return EpisodeKind(
+            robot=None if loaded is None else ("sim" if loaded.environment.description.simulated else "real"),
+            control=control.config.type if control is not None else None,
+        )
 
     async def _stop_recording(self) -> None:
         """Hold the lock. Discard the episode being recorded, when what it records from changes or fails."""

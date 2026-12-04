@@ -31,6 +31,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from exceptions import RuntimeSessionCommandError
+from internal_datasets.episode_kinds import EpisodeKind
 from runtime_session.bus import DEADLINE, Bus, command_key, status_key
 from runtime_session.store import ACTION, STATE, FeatureSpec, Store
 from schemas.runtime_session import DiscardEpisodeCommand, SaveEpisodeCommand, StartEpisodeCommand, StatusMessage
@@ -62,6 +63,12 @@ class Empty(BaseModel):
     pass
 
 
+class StartTaggedEpisode(StartEpisodeCommand):
+    """``start_episode`` as the session forwards it, with how the episode is recorded: only the session knows."""
+
+    kind: EpisodeKind | None = None
+
+
 class RecordingStatus(BaseModel):
     is_recording: bool
     episodes_recorded: int
@@ -87,6 +94,8 @@ class Recorder:
     episode_id: str | None = None
     """What the client that started the open episode calls it; ending another one by name is refused."""
     task: str | None = None
+    kind: EpisodeKind | None = None
+    """How the open episode is recorded, as the session said when it started; saved as the episode's tag."""
     episodes_recorded: int = 0
     skipped: int = 0
     frames: int = 0
@@ -142,6 +151,7 @@ class Recorder:
             raise RuntimeSessionCommandError("start_episode did not finish in time", error_code="command_timeout")
         self.task, self._open, self.frames = request.task, True, 0
         self.episode_id = request.episode_id
+        self.kind = request.kind if isinstance(request, StartTaggedEpisode) else None
         return self._changed()
 
     def _free(self) -> int | None:
@@ -166,7 +176,7 @@ class Recorder:
                 error_code="episode_too_short",
             )
         try:
-            self.mutation.save_episode()
+            self.mutation.save_episode(self.kind)
         except Exception:
             # lerobot consumes its buffer as it saves: a failed save can't be retried, and the next
             # episode would append to the remains. Clear it, so only this episode is lost.
@@ -316,7 +326,7 @@ class DatasetWorker(ProcessWorker[Recorder]):
                 try:
                     bus.listen(status_key("environment/*"), StatusMessage, recorder.camera_status)
                     bus.serve(STATUS, Empty, recorder.status)
-                    bus.serve(START, StartEpisodeCommand, recorder.start)
+                    bus.serve(START, StartTaggedEpisode, recorder.start)
                     bus.serve(command_key("save_episode"), SaveEpisodeCommand, recorder.save)
                     bus.serve(command_key("discard_episode"), DiscardEpisodeCommand, recorder.discard)
                     yield recorder

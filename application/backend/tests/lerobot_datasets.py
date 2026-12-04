@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from internal_datasets.access_mode import DatasetAccessMode
+from internal_datasets.episode_kinds import EpisodeKind
 from internal_datasets.lerobot.lerobot_dataset import InternalLeRobotDataset
 from internal_datasets.lerobot.video_encoding_settings import VideoEncodingSettings
 
@@ -20,8 +21,8 @@ FEATURES = {
 }
 
 
-def record_dataset(root: Path, episode_tasks: list[str]) -> Path:
-    """Record one episode per entry of ``episode_tasks``, each with that task, into ``root``."""
+def record_dataset(root: Path, episode_tasks: list[str], kinds: list[EpisodeKind | None] | None = None) -> Path:
+    """Record one episode per entry of ``episode_tasks``, each with that task, into ``root``; tagged with ``kinds``."""
     dataset = InternalLeRobotDataset(
         root,
         recording_video_encoding_settings=VideoEncodingSettings(
@@ -41,6 +42,6 @@ def record_dataset(root: Path, episode_tasks: list[str]) -> Path:
                     "task": task,
                 }
             )
-        dataset.save_episode()
+        dataset.save_episode(kinds[episode_index] if kinds is not None else None)
     dataset.finalize()
     return root
