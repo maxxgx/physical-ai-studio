@@ -169,6 +169,14 @@ class SceneSetWrite(BaseModel):
     name: Annotated[str, Field(min_length=1, max_length=255)]
     scenes: list[Scene] = Field(default_factory=list)
 
+    @field_validator("scenes", mode="before")
+    @classmethod
+    def _no_expected(cls, scenes: object) -> object:
+        """The prototype's ``expected`` box is gone: refuse it rather than drop it unnoticed."""
+        if isinstance(scenes, list) and any(isinstance(scene, dict) and "expected" in scene for scene in scenes):
+            raise ValueError("Scenes have no 'expected' any more: put what counts as done in the prompt")
+        return scenes
+
     @field_validator("scenes")
     @classmethod
     def _unique_scene_ids(cls, scenes: list[Scene]) -> list[Scene]:
@@ -318,6 +326,8 @@ class EvaluationTrial(BaseModel):
     """Attempts of this trial that were aborted (not scored) and run again."""
     attempt: int = 0
     """How many times the trial started: labels and results name the attempt they are for."""
+    revision: int = 0
+    """Goes up with every write of the trial, its labels or note: of two copies, the higher is newer."""
     episode_index: int | None = None
     """The episode in the evaluation's dataset. It shows in the dataset once the session unloads the dataset."""
     ended_by: TrialEndedBy | None = None
@@ -378,11 +388,19 @@ class TrialScore(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     result: TrialResult
-    attempt: Annotated[int | None, Field(ge=1)] = Field(
-        None, description="The attempt scored (``EvaluationTrial.attempt``); refused if the trial has started since"
-    )
+    attempt: Annotated[
+        int, Field(ge=1, description="The attempt scored (``EvaluationTrial.attempt``); refused if another started")
+    ]
     label_ids: list[UUID] | None = Field(None, description="Every label the trial carries; left out, kept")
     notes: Annotated[str | None, Field(max_length=5000)] = Field(None, description="Left out, the note is kept")
+
+
+class TrialAttempt(BaseModel):
+    """Which attempt an Abort or a retry is for: refused once the trial is scored or another attempt started."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attempt: Annotated[int, Field(ge=1)]
 
 
 class TrialAnnotation(BaseModel):

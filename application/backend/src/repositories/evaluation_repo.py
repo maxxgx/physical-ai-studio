@@ -112,8 +112,9 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
             row = await self._trial_row(evaluation_id, trial.index)
             fresh = EvaluationTrialMapper.to_schema(trial)
             for column in (c.key for c in EvaluationTrialDB.__table__.columns):
-                if column not in {"evaluation_id", "position", "notes"}:
+                if column not in {"evaluation_id", "position", "notes", "revision"}:
                     setattr(row, column, getattr(fresh, column))
+            row.revision = row.revision + 1
             if clear_annotations:
                 row.notes = ""
                 await self.db.execute(
@@ -159,8 +160,8 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
         sets: dict[str, Any] = dict(write.values)
         if write.notes is not None:
             sets["notes"] = write.notes
-        # With nothing to set, still write the row: the guard holds under the write lock for the label rows.
-        sets = sets or {"status": EvaluationTrialDB.status}
+        # Always a write, even with only labels to change: the guard holds under the write lock for the label rows.
+        sets["revision"] = EvaluationTrialDB.revision + 1
         links = (
             EvaluationTrialLabelDB.evaluation_id == str(evaluation_id),
             EvaluationTrialLabelDB.position == index,

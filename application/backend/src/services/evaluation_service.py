@@ -374,6 +374,43 @@ class EvaluationService:
         await self._evaluations(project_id).save_trial(evaluation_id, stopped)
         return stopped
 
+    async def trial_timed_out(
+        self,
+        project_id: UUID,
+        evaluation: Evaluation,
+        trial: EvaluationTrial,
+        *,
+        episode_index: int | None,
+    ) -> EvaluationTrial:
+        """The time limit stopped the running attempt and its episode was saved: stopped and scored Fail + Timeout in
+        one commit, so no reader ever sees it stopped and waiting for a score the server is about to write.
+
+        Raises:
+            EvaluationError: The attempt no longer runs (Abort or a newer attempt won the race).
+        """
+        timeout = timeout_label(evaluation)
+        written = await self._evaluations(project_id).write_trial(
+            evaluation.id,
+            trial.index,
+            TrialWrite(
+                statuses=frozenset({"running"}),
+                attempt=trial.attempt,
+                values={
+                    "status": "scored",
+                    "result": "fail",
+                    "ended_at": now(),
+                    "ended_by": "time_limit",
+                    "episode_index": episode_index,
+                    "error": None,
+                },
+                add_label_ids=[timeout.id] if timeout is not None else [],
+                finish_when_scored=True,
+            ),
+        )
+        if not written:
+            raise self._refusal(await self._read_trial(project_id, evaluation.id, trial.index), trial.attempt)
+        return await self._read_trial(project_id, evaluation.id, trial.index)
+
     async def trial_scored(
         self,
         project_id: UUID,
@@ -395,7 +432,7 @@ class EvaluationService:
                 has started again since.
         """
         check_label_ids(evaluation, [*(score.label_ids or []), *(add_label_ids or [])])
-        attempt = score.attempt if score.attempt is not None else trial.attempt
+        attempt = score.attempt
         written = await self._evaluations(project_id).write_trial(
             evaluation.id,
             trial.index,

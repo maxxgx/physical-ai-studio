@@ -38,6 +38,7 @@ from schemas.evaluation import (
     SceneSetWrite,
     SceneStart,
     TrialAnnotation,
+    TrialAttempt,
     TrialScore,
     TrialStart,
 )
@@ -284,12 +285,23 @@ async def update_label(
     return await service.update_label(project_id, evaluation_id, label_id, update)
 
 
+@evaluations.post("/{evaluation_id}/trials/{index}/abort")
+async def abort_trial(
+    project_id: UUID, evaluation_id: UUID, index: int, abort: TrialAttempt, runner: EvaluationRunnerDep
+) -> EvaluationTrial:
+    """Abort the running attempt, not scored: its episode is discarded and the trial runs again.
+
+    Refused (409) once that attempt is no longer running, e.g. the time limit scored it first.
+    """
+    return await runner.abort_trial(project_id, evaluation_id, index, abort.attempt)
+
+
 @evaluations.post("/{evaluation_id}/trials/{index}/reset")
 async def reset_trial(
-    project_id: UUID, evaluation_id: UUID, index: int, runner: EvaluationRunnerDep
+    project_id: UUID, evaluation_id: UUID, index: int, reset: TrialAttempt, runner: EvaluationRunnerDep
 ) -> EvaluationTrial:
-    """Back to pending, to run again. A running trial's episode is discarded; a saved one stays in the dataset."""
-    return await runner.reset_trial(project_id, evaluation_id, index)
+    """Run an unscored attempt again (Prepare retry); a running one's episode is discarded. Never a scored trial."""
+    return await runner.reset_trial(project_id, evaluation_id, index, reset.attempt)
 
 
 @evaluations.post("/{evaluation_id}/trials/{index}/reset-scene")

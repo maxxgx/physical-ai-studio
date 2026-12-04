@@ -54,7 +54,7 @@ from schemas.runtime_session import (
     TeleopControlConfig,
 )
 from services.dataset_service import DatasetService
-from services.evaluation_service import EvaluationService, check_label_ids, timeout_label
+from services.evaluation_service import EvaluationService, check_label_ids
 from services.scene_reset import capture_start, follower_joints, move_follower, reset_simulation_objects
 from workers.dataset_worker import RecordingStatus
 
@@ -317,8 +317,15 @@ class EvaluationRunner:
             evaluation, trial = await self._read(project_id, evaluation_id, index)
             return await self._stop(evaluation, trial, ended_by)
 
-    async def _stop(self, evaluation: Evaluation, trial: EvaluationTrial, ended_by: TrialEndedBy) -> EvaluationTrial:
-        """Hold the evaluation's lock."""
+    async def _stop(
+        self, evaluation: Evaluation, trial: EvaluationTrial, ended_by: TrialEndedBy, *, score_timeout: bool = False
+    ) -> EvaluationTrial:
+        """Save the episode, hand the follower back, and write the trial stopped; hold the evaluation's lock.
+
+        With ``score_timeout`` (the time limit), a trial whose episode was saved is written stopped and scored Fail +
+        Timeout in one commit; one whose save failed or whose session closed is written stopped and unscored, for the
+        operator to score (``ended_by`` and ``error`` say why).
+        """
         running = self._running.get(evaluation.id)
         if trial.status != "running" or running is None or running.index != trial.index:
             raise EvaluationError(f"Trial {trial.index} is not running.", error_code="trial_not_running")
@@ -328,14 +335,20 @@ class EvaluationRunner:
         try:
             episode_index, error, ended_by = await self._end(running, evaluation, trial, ended_by)
             async with self._db() as db:
-                stopped = await EvaluationService(db).trial_stopped(
-                    running.project_id,
-                    evaluation.id,
-                    trial,
-                    ended_by=ended_by,
-                    episode_index=episode_index,
-                    error=error,
-                )
+                service = EvaluationService(db)
+                if score_timeout and ended_by == "time_limit" and error is None:
+                    stopped = await service.trial_timed_out(
+                        running.project_id, evaluation, trial, episode_index=episode_index
+                    )
+                else:
+                    stopped = await service.trial_stopped(
+                        running.project_id,
+                        evaluation.id,
+                        trial,
+                        ended_by=ended_by,
+                        episode_index=episode_index,
+                        error=error,
+                    )
         finally:
             # Only once the trial says so: whoever sees no running trial reads it stopped.
             del self._running[evaluation.id]
@@ -406,8 +419,8 @@ class EvaluationRunner:
                 if self._running.get(running.evaluation_id) is not running:
                     return
                 evaluation, trial = await self._read(running.project_id, running.evaluation_id, running.index)
-                stopped = await self._stop(evaluation, trial, "time_limit")
-                if stopped.ended_by != "time_limit" or stopped.error is not None:
+                stopped = await self._stop(evaluation, trial, "time_limit", score_timeout=True)
+                if stopped.status != "scored":
                     # The session closed, or the episode was not saved: the operator looks at it, nothing is assumed.
                     logger.warning(
                         "Evaluation {} trial {}: not scored at the time limit ({}: {})",
@@ -415,18 +428,6 @@ class EvaluationRunner:
                         trial.index,
                         stopped.ended_by,
                         stopped.error,
-                    )
-                    return
-                # Fail + Timeout, result and label in one commit; the operator corrects it if need be, and
-                # ``ended_by`` keeps that the time ran out.
-                timeout = timeout_label(evaluation)
-                async with self._db() as db:
-                    await EvaluationService(db).trial_scored(
-                        running.project_id,
-                        evaluation,
-                        stopped,
-                        TrialScore(result="fail", attempt=stopped.attempt),
-                        add_label_ids=[timeout.id] if timeout is not None else None,
                     )
         except Exception:
             logger.exception(
@@ -562,40 +563,69 @@ class EvaluationRunner:
         async with self._locks[evaluation_id]:
             evaluation, trial = await self._read(project_id, evaluation_id, index)
             check_label_ids(evaluation, score.label_ids)
-            if score.attempt is not None and score.attempt != trial.attempt:
+            if score.attempt != trial.attempt:
                 raise EvaluationService._refusal(trial, score.attempt)
             if trial.status == "running":
                 trial = await self._stop(evaluation, trial, "operator")
             async with self._db() as db:
                 return await EvaluationService(db).trial_scored(project_id, evaluation, trial, score)
 
-    async def reset_trial(self, project_id: UUID, evaluation_id: UUID, index: int) -> EvaluationTrial:
-        """Back to pending, to run again. A running trial's episode is discarded and the follower handed back."""
+    async def abort_trial(self, project_id: UUID, evaluation_id: UUID, index: int, attempt: int) -> EvaluationTrial:
+        """Abort ``attempt`` while it runs: discard its episode, hand the follower back, and make the trial pending.
+
+        Checked under the evaluation's lock, after whatever got the lock first: an Abort that queued behind the time
+        limit finds the attempt scored and changes nothing.
+
+        Raises:
+            EvaluationError: The attempt is not running (scored, stopped, or another attempt started) (409).
+        """
         async with self._locks[evaluation_id]:
             evaluation, trial = await self._read(project_id, evaluation_id, index)
             running = self._running.get(evaluation_id)
-            if trial.status == "running" and running is not None and running.index == index:
-                del self._running[evaluation_id]
-                for task in (running.timer, running.watcher):
-                    if task is not None:
-                        task.cancel()
-                session = self._registry.get(running.session_id)
-                if session is not None and not session.closed.is_set():
-                    try:
-                        await _command(
-                            session,
-                            "discard_episode",
-                            DiscardEpisodeCommand(
-                                request_id="", dataset_id=running.dataset_id, episode_id=running.episode_id
-                            ),
-                            RecordingStatus,
-                            timeout=_STOP_COMMAND_S,
-                        )
-                    except RuntimeSessionCommandError as failure:  # switching the control discards it anyway
-                        logger.warning("Evaluation {} trial {}: {}", evaluation_id, index, failure.message)
-                    await self._release(session, evaluation)
+            if trial.attempt != attempt or trial.status != "running" or running is None or running.index != index:
+                raise _not_abortable(trial, attempt)
+            await self._discard(running, evaluation)
             async with self._db() as db:
                 return await EvaluationService(db).trial_reset(project_id, evaluation_id, trial)
+
+    async def reset_trial(self, project_id: UUID, evaluation_id: UUID, index: int, attempt: int) -> EvaluationTrial:
+        """Run ``attempt`` again (Prepare retry): an unscored attempt that ran (interrupted, stopped, or running).
+
+        A scored trial is never reset: its result stands and the evaluation may be finished.
+
+        Raises:
+            EvaluationError: The trial is scored, has not run, or another attempt started (409).
+        """
+        async with self._locks[evaluation_id]:
+            evaluation, trial = await self._read(project_id, evaluation_id, index)
+            if trial.attempt != attempt or trial.status not in {"running", "stopped"}:
+                raise _not_abortable(trial, attempt)
+            running = self._running.get(evaluation_id)
+            if trial.status == "running" and running is not None and running.index == index:
+                await self._discard(running, evaluation)
+            async with self._db() as db:
+                return await EvaluationService(db).trial_reset(project_id, evaluation_id, trial)
+
+    async def _discard(self, running: _Running, evaluation: Evaluation) -> None:
+        """Stop the running trial's timers, discard its episode and hand the follower back; hold the lock."""
+        del self._running[evaluation.id]
+        for task in (running.timer, running.watcher):
+            if task is not None:
+                task.cancel()
+        session = self._registry.get(running.session_id)
+        if session is None or session.closed.is_set():
+            return
+        try:
+            await _command(
+                session,
+                "discard_episode",
+                DiscardEpisodeCommand(request_id="", dataset_id=running.dataset_id, episode_id=running.episode_id),
+                RecordingStatus,
+                timeout=_STOP_COMMAND_S,
+            )
+        except RuntimeSessionCommandError as failure:  # switching the control discards it anyway
+            logger.warning("Evaluation {} trial {}: {}", evaluation.id, running.index, failure.message)
+        await self._release(session, evaluation)
 
     def capture_frame(self, project_id: UUID, session_id: str, camera_key: str) -> Any:
         """The latest frame (RGB, HxWx3) of a camera of a live session.
@@ -651,3 +681,17 @@ async def _command[R](
         ) from error
     except TimeoutError as error:
         raise RuntimeSessionCommandError(f"{name} did not finish in time", error_code="command_timeout") from error
+
+
+def _not_abortable(trial: EvaluationTrial, attempt: int) -> EvaluationError:
+    if trial.status == "scored":
+        return EvaluationError(
+            f"Trial {trial.index} is scored already ({trial.result}); edit its result instead.",
+            error_code="trial_scored",
+        )
+    if trial.attempt > attempt:
+        return EvaluationError(
+            f"Trial {trial.index} has started again since (attempt {trial.attempt}, not {attempt}).",
+            error_code="stale_attempt",
+        )
+    return EvaluationError(f"Trial {trial.index} is not running.", error_code="trial_not_running")

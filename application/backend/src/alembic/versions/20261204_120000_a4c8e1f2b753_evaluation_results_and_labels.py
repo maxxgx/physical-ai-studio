@@ -2,7 +2,7 @@
 
 The prototype scored a trial with one of the evaluation's outcomes (the booth's list: success, wrong box, ...), and
 recorded grasp attempts, the release time and human touch. Each evaluation now has its own labels; a trial has a
-result (``success`` or ``fail``), any number of labels, a note and an attempt number.
+result (``success`` or ``fail``), any number of labels, a note, an attempt number and a revision.
 
 Upgrade: an outcome the evaluation counted as a success becomes the result Success, any other Fail with a label of
 its name. Outcome names that differ only in case share one label (labels are unique by name, case aside). The human
@@ -97,6 +97,7 @@ def upgrade() -> None:
     op.execute("ALTER TABLE evaluation_trials ADD COLUMN result VARCHAR(16)")
     op.execute("ALTER TABLE evaluation_trials ADD COLUMN aborts INTEGER NOT NULL DEFAULT 0")
     op.execute("ALTER TABLE evaluation_trials ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")
+    op.execute("ALTER TABLE evaluation_trials ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
     # A trial that ran had one attempt.
     op.execute("UPDATE evaluation_trials SET attempt = 1 WHERE status != 'pending'")
 
@@ -218,5 +219,5 @@ def downgrade() -> None:
     op.drop_table("evaluation_trial_labels")
     op.drop_index("ix_evaluation_labels_evaluation_id", table_name="evaluation_labels")
     op.drop_table("evaluation_labels")
-    for column in ("attempt", "aborts", "result"):
+    for column in ("revision", "attempt", "aborts", "result"):
         op.execute(f"ALTER TABLE evaluation_trials DROP COLUMN {column}")

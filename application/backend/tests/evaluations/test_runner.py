@@ -167,7 +167,7 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
     assert session.state().dataset.is_recording
 
     # S: Success ends model control at once and saves; the label stays.
-    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success"))
+    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
     assert (scored.status, scored.result, scored.label_ids) == ("scored", "success", [slip])
     assert (scored.episode_index, scored.ended_by, scored.error) == (0, "operator", None)
     assert session.state().control == TeleopControlConfig()
@@ -186,7 +186,7 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
         seeded.project_id,
         evaluation.id,
         1,
-        TrialScore(result="fail", label_ids=[regrasp, slip], notes="Bumped the box"),
+        TrialScore(result="fail", label_ids=[regrasp, slip], notes="Bumped the box", attempt=1),
     )
 
     events = _log(seeded)
@@ -205,7 +205,10 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
     # The editor corrects a trial by its index: result, labels and note at once.
     async with db_factory() as db:
         corrected = await EvaluationService(db).trial_scored(
-            seeded.project_id, done, done.trials[0], TrialScore(result="fail", label_ids=[], notes="Fell out after")
+            seeded.project_id,
+            done,
+            done.trials[0],
+            TrialScore(result="fail", label_ids=[], notes="Fell out after", attempt=1),
         )
     assert (corrected.result, corrected.label_ids, corrected.notes, corrected.episode_index) == (
         "fail",
@@ -231,14 +234,16 @@ async def test_the_time_limit_saves_the_episode_and_hands_back(
     timeout = evaluation.labels[-1]
     assert (timeout.name, timeout.builtin) == ("Timeout", "timeout")
     await _until(lambda: runner.running_trial(evaluation.id) is None, within=15)
-    await asyncio.sleep(0.2)  # scored right after it stops
+    # Stopped and scored in one commit: never read stopped, waiting for the score.
     trial = (await _read(db_factory, seeded, evaluation)).trials[0]
     assert (trial.status, trial.ended_by, trial.episode_index) == ("scored", "time_limit", 0)
     assert (trial.result, trial.label_ids) == ("fail", [timeout.id])
     assert session.state().control is None
     assert (trial.ended_at - trial.started_at).total_seconds() >= 1.0
     # The operator corrects it afterwards; that the time ran out stays on the trial.
-    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", label_ids=[]))
+    scored = await runner.score_trial(
+        seeded.project_id, evaluation.id, 0, TrialScore(result="success", label_ids=[], attempt=1)
+    )
     assert (scored.result, scored.label_ids, scored.ended_by) == ("success", [], "time_limit")
 
 
@@ -257,7 +262,7 @@ async def test_reset_discards_the_running_episode_and_the_trial_can_run_again(
         )
     await asyncio.sleep(0.2)
     # Abort (Esc): not scored, counted apart, and run again; its labels and note go with the attempt.
-    reset = await runner.reset_trial(seeded.project_id, evaluation.id, 0)
+    reset = await runner.abort_trial(seeded.project_id, evaluation.id, 0, attempt=1)
     assert (reset.status, reset.started_at, reset.result, reset.aborts) == ("pending", None, None, 1)
     read = (await _read(db_factory, seeded, evaluation)).trials[0]
     assert (read.label_ids, read.notes, read.aborts) == ([], "", 1)
@@ -268,7 +273,7 @@ async def test_reset_discards_the_running_episode_and_the_trial_can_run_again(
 
     await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
     await asyncio.sleep(0.2)
-    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success"))
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=2))
     async with db_factory() as db:
         results = await EvaluationService(db).results(seeded.project_id, evaluation.id)
     # 1/1 succeeded · 1 aborted: the aborted attempt is not in the denominator.
@@ -313,7 +318,10 @@ async def test_a_trial_refuses_to_start_where_it_would_lose_or_mix_work(
     assert refused.value.error_code == "trial_running"
     with pytest.raises(EvaluationError) as refused:
         await runner.score_trial(
-            seeded.project_id, evaluation.id, 0, TrialScore(result="fail", label_ids=[seeded.other_project_id])
+            seeded.project_id,
+            evaluation.id,
+            0,
+            TrialScore(result="fail", label_ids=[seeded.other_project_id], attempt=1),
         )
     assert refused.value.http_status == 400
     assert runner.running_trial(evaluation.id) == 0  # a bad score does not stop the trial
@@ -367,10 +375,10 @@ async def test_a_trial_whose_session_closes_is_stopped_as_interrupted_at_once(
     assert (interrupted.models[0].n, interrupted.models[0].aborted) == (0, 1)
     # An interrupted attempt is not a test: it cannot be scored, only run again.
     with pytest.raises(EvaluationError) as refused:
-        await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success"))
+        await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
     assert refused.value.error_code == "trial_interrupted"
     # Prepare retry: the trial runs again; the interrupted attempt counts as aborted.
-    retried = await runner.reset_trial(seeded.project_id, evaluation.id, 0)
+    retried = await runner.reset_trial(seeded.project_id, evaluation.id, 0, attempt=1)
     assert (retried.status, retried.aborts) == ("pending", 1)
 
 
@@ -388,7 +396,7 @@ async def test_the_first_trial_keeps_the_scene_start_pose_and_reset_scene_moves_
     # The model drives the arm away from where the trial started.
     first = next(iter(start))
     await _until(lambda: follower_joints(session.store)[first] > start[first] + 3)
-    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail"))
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1))
     assert session.state().control is None
 
     calls: list[tuple[str, str, object]] = []
@@ -515,7 +523,7 @@ async def test_a_tap_sent_for_an_aborted_attempt_never_reaches_the_next_one(
     evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip")])
     slip = evaluation.labels[0].id
     await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
-    await runner.reset_trial(seeded.project_id, evaluation.id, 0)  # Abort
+    await runner.abort_trial(seeded.project_id, evaluation.id, 0, attempt=1)
 
     with pytest.raises(EvaluationError) as refused:
         await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip], notes="late")
@@ -601,3 +609,92 @@ async def test_a_failed_label_write_rolls_the_whole_score_back(
     read = await _read(db_factory, seeded, evaluation)
     assert (read.trials[0].status, read.trials[0].result, read.trials[0].notes) == ("stopped", None, "")
     assert read.status == "running"
+
+
+async def _final_trial_running(runner, session, db_factory, seeded: Seeded) -> Evaluation:
+    """An evaluation of two trials, the first scored and the last running with a 0.3 s time limit."""
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=0.3)
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
+    await runner.start_trial(seeded.project_id, evaluation.id, 1, session.id)
+    return evaluation
+
+
+async def test_an_abort_queued_behind_the_time_limit_never_resets_the_scored_final_trial(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    evaluation = await _final_trial_running(runner, session, db_factory, seeded)
+    lock = runner._locks[evaluation.id]
+    await lock.acquire()
+    await asyncio.sleep(0.6)  # the time limit fired and waits for the lock first
+    abort = asyncio.create_task(runner.abort_trial(seeded.project_id, evaluation.id, 1, attempt=1))
+    await asyncio.sleep(0.05)
+    lock.release()
+    with pytest.raises(EvaluationError) as refused:
+        await abort
+    assert refused.value.error_code == "trial_scored"
+    done = await _read(db_factory, seeded, evaluation)
+    timeout = evaluation.labels[-1].id
+    assert (done.trials[1].status, done.trials[1].result, done.trials[1].label_ids) == ("scored", "fail", [timeout])
+    assert (done.status, done.next_trial) == ("finished", None)
+
+
+async def test_an_abort_ahead_of_the_time_limit_wins_and_the_timer_changes_nothing(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    evaluation = await _final_trial_running(runner, session, db_factory, seeded)
+    lock = runner._locks[evaluation.id]
+    await lock.acquire()
+    abort = asyncio.create_task(runner.abort_trial(seeded.project_id, evaluation.id, 1, attempt=1))
+    await asyncio.sleep(0.6)  # the time limit fires and queues behind the Abort
+    lock.release()
+    aborted = await abort
+    assert (aborted.status, aborted.aborts, aborted.result) == ("pending", 1, None)
+    await asyncio.sleep(0.3)
+    done = await _read(db_factory, seeded, evaluation)
+    assert (done.trials[1].status, done.trials[1].result, done.trials[1].label_ids) == ("pending", None, [])
+    assert (done.status, done.next_trial) == ("running", 1)
+    await runner.start_trial(seeded.project_id, evaluation.id, 1, session.id)  # it runs again
+
+
+async def test_a_label_tap_paused_after_its_read_cannot_land_on_the_next_attempt(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    """The attempt is checked in the write itself, not only when the request read the trial."""
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip")])
+    slip = evaluation.labels[0].id
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+
+    reached, go = asyncio.Event(), asyncio.Event()
+    write = EvaluationRepository.write_trial
+
+    async def paused(self, *args, **kwargs):
+        reached.set()
+        await go.wait()
+        return await write(self, *args, **kwargs)
+
+    with patch.object(EvaluationRepository, "write_trial", paused):
+        tap = asyncio.create_task(_annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip]))
+        await reached.wait()  # the request has read the trial running, attempt 1
+        await runner.abort_trial(seeded.project_id, evaluation.id, 0, attempt=1)
+        await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+        go.set()
+        with pytest.raises(EvaluationError) as refused:
+            await tap
+    assert refused.value.error_code == "stale_attempt"
+    trial = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert (trial.attempt, trial.status, trial.label_ids) == (2, "running", [])
+
+
+async def test_every_write_raises_the_revision(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip")])
+    started = await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    tapped = await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[evaluation.labels[0].id])
+    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1))
+    read = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert started.revision < tapped.revision < scored.revision == read.revision

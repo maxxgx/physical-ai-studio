@@ -356,6 +356,8 @@ class EvaluationTrialDB(Base):
     """Attempts of this trial aborted (not scored) before the one it has now."""
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     """How many times the trial started; a label or result sent for an earlier attempt is refused."""
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    """Goes up with every write of the trial or its labels: a client keeps the newer of two copies it holds."""
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     episode_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ended_by: Mapped[str | None] = mapped_column(String(16), nullable=True)

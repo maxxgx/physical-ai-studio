@@ -129,6 +129,10 @@ def test_photos_must_be_images_and_scene_ids_unique(client: TestClient, seeded: 
     assert client.get(f"/api/projects/{seeded.project_id}/scene-photos/..%2Fdata").status_code == 404
     duplicate = client.post(base, json={"name": "Twice", "scenes": [SCENES[0], SCENES[0]]})
     assert duplicate.status_code == 400
+    # The prototype's expected box is refused, not dropped unnoticed.
+    legacy = client.post(base, json={"name": "Old", "scenes": [{**SCENES[0], "expected": "blue box"}]})
+    assert legacy.status_code == 400
+    assert "expected" in legacy.text
 
 
 def test_create_an_evaluation_with_its_schedule_and_read_it_back(client: TestClient, seeded: Seeded) -> None:
@@ -204,13 +208,18 @@ def test_an_evaluation_needs_valid_models_dataset_and_scenes(client: TestClient,
 def test_scoring_needs_a_trial_that_ran_and_the_evaluations_own_labels(client: TestClient, seeded: Seeded) -> None:
     evaluation = _evaluation(client, seeded, _scene_set(client, seeded)).json()
     trials = f"/api/projects/{seeded.project_id}/evaluations/{evaluation['id']}/trials"
-    assert client.post(f"{trials}/0/result", json={"result": "success"}).json()["error_code"] == "trial_not_run"
-    assert client.post(f"{trials}/0/result", json={"result": "great"}).status_code == 400
-    assert client.post(f"{trials}/0/result", json={"result": "aborted"}).status_code == 400
+    assert client.post(f"{trials}/0/result", json={"result": "success", "attempt": 1}).json()["error_code"] == (
+        "trial_not_run"
+    )
+    assert client.post(f"{trials}/0/result", json={"result": "success"}).status_code == 400  # attempt required
+    assert client.post(f"{trials}/0/result", json={"result": "great", "attempt": 1}).status_code == 400
+    assert client.post(f"{trials}/0/result", json={"result": "aborted", "attempt": 1}).status_code == 400
     other = "00000000-0000-0000-0000-000000000001"
-    unknown = client.post(f"{trials}/0/result", json={"result": "fail", "label_ids": [other]})
+    unknown = client.post(f"{trials}/0/result", json={"result": "fail", "attempt": 1, "label_ids": [other]})
     assert unknown.json()["error_code"] == "unknown_label"
-    assert client.post(f"{trials}/99/result", json={"result": "success"}).status_code == 404
+    assert client.post(f"{trials}/99/result", json={"result": "success", "attempt": 1}).status_code == 404
+    assert client.post(f"{trials}/0/abort", json={"attempt": 1}).json()["error_code"] == "trial_not_running"
+    assert client.post(f"{trials}/0/reset", json={"attempt": 1}).json()["error_code"] == "trial_not_running"
     assert client.patch(f"{trials}/0", json={"attempt": 1, "notes": "early"}).json()["error_code"] == "trial_not_run"
     # A stale client sending the prototype's fields is told so, not silently ignored.
     assert client.patch(f"{trials}/0", json={"attempt": 1, "label_ids": []}).status_code == 400
