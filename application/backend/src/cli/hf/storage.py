@@ -16,6 +16,8 @@ from cli.hf.state import ExportSource, ImportState
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from sqlalchemy.ext.asyncio import AsyncSession
+
 
 async def validate_target(
     project_id: str, dataset_id: str | None = None, parent_model_id: str | None = None, policy: str | None = None
@@ -108,10 +110,38 @@ def _import_name(state: ImportState, metadata: AssetMetadata) -> str:
     return name
 
 
+async def _surviving_parent(session: AsyncSession, state: ImportState, policy: str) -> str | None:
+    """The ``--parent`` to record, checked again against the verified package (on a resume too).
+
+    A parent deleted since it was checked is dropped, as deleting a parent clears its children's link.
+
+    Raises:
+        ValueError: The parent is now in another project or of another policy than the package.
+    """
+    from db.schema import ModelDB
+
+    if state.parent_model_id is None:
+        return None
+    parent = await session.get(ModelDB, state.parent_model_id)
+    if parent is None:
+        click.echo(f"Parent model {state.parent_model_id} no longer exists; importing without a parent.", err=True)
+        return None
+    if parent.project_id != state.project_id:
+        raise ValueError("--parent must identify a model in the target project")
+    if parent.policy != policy:
+        raise ValueError(
+            f"--parent is a {parent.policy.upper()} model and this one is {policy.upper()}: "
+            "a model is fine-tuned only from a model of its own policy"
+        )
+    return parent.id
+
+
 async def register_model_import(state: ImportState, destination: Path, inspection: Inspection) -> TransferResult:
     """Register a model once without inventing training history or foreign links."""
+    from sqlalchemy import update
+
     from db import get_async_db_session_ctx
-    from db.schema import ModelDB
+    from db.schema import ModelDB, ProjectDB
 
     asset_id = state.asset_id
     project_id = state.project_id
@@ -122,12 +152,11 @@ async def register_model_import(state: ImportState, destination: Path, inspectio
         raise ValueError("Model inspection must identify a supported policy")
     name = _import_name(state, metadata)
     async with get_async_db_session_ctx() as session:
+        # Take SQLite's write lock before reading the parent, so it cannot be deleted between the check and the
+        # insert (Studio deletes models under the same lock): the insert never meets a dangling parent id.
+        await session.execute(update(ProjectDB).where(ProjectDB.id == project_id).values(id=ProjectDB.id))
         existing = await session.get(ModelDB, asset_id)
-        parent_model_id = state.parent_model_id
-        if parent_model_id is not None and await session.get(ModelDB, parent_model_id) is None:
-            # Deleted since --parent was checked: as deleting a parent clears its children's link, so does this.
-            click.echo(f"Parent model {parent_model_id} no longer exists; importing without a parent.", err=True)
-            parent_model_id = None
+        parent_model_id = await _surviving_parent(session, state, inspection.model.policy)
         if existing is not None:
             if existing.project_id != project_id or Path(existing.path).resolve() != destination.resolve():
                 raise ValueError("Saved import ID conflicts with an existing resource")

@@ -1014,3 +1014,61 @@ def test_model_import_refuses_a_parent_of_another_policy(environment):
     assert result.exit_code == 1
     assert "--parent is a ACT model and this one is PI05" in json.loads(result.stdout)["error"]["message"]
     assert not env.hub.downloaded
+
+
+def test_a_parent_deleted_at_registration_is_dropped_without_a_foreign_key_error(environment, monkeypatch):
+    """The parent goes right before the insert: registration rechecks it under the write lock."""
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    original = storage.register_model_import
+
+    async def delete_then_register(state, destination, inspection):
+        async with env.sessions() as session:
+            await session.delete(await session.get(ModelDB, parent))
+            await session.commit()
+        return await original(state, destination, inspection)
+
+    monkeypatch.setattr(storage, "register_model_import", delete_then_register)
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    result = invoke(*common, "--parent", parent, "--json")
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) is None
+
+
+def test_a_resumed_import_keeps_its_parent(environment):
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    env.hub.fail_download = True
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    assert invoke(*common, "--parent", parent, "--json").exit_code == 1
+
+    result = invoke("model", "import", "--resume", transfer_state(env)["transfer_id"], "--json")
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) == parent
+
+
+def test_a_resumed_import_rechecks_its_parent_against_the_package(environment):
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    env.hub.fail_download = True
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    assert invoke(*common, "--parent", parent, "--json").exit_code == 1
+
+    async def make_it_act():
+        async with env.sessions() as session:
+            (await session.get(ModelDB, parent)).policy = "act"
+            await session.commit()
+
+    asyncio.run(make_it_act())
+    result = invoke("model", "import", "--resume", transfer_state(env)["transfer_id"], "--json")
+    assert result.exit_code == 1
+    assert "--parent is a ACT model and this one is PI05" in json.loads(result.stdout)["error"]["message"]
+
+    async def models():
+        async with env.sessions() as session:
+            return (await session.scalars(select(ModelDB))).all()
+
+    assert [model.id for model in asyncio.run(models())] == [parent]  # nothing registered
