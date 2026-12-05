@@ -12,8 +12,13 @@ export const LABEL_COLORS: LabelColor[] = ['blue', 'orange', 'purple', 'teal', '
 /** Every evaluation has this label: the time limit ends a trial as Fail with it. */
 export const TIMEOUT_LABEL = 'Timeout';
 
-/** The labels the "Pick and place" preset adds (Timeout is always there). */
-export const PICK_AND_PLACE = ['Wrong box', 'Dropped', 'Human touch', 'Wrong object'];
+/** The labels the "Pick and place" preset adds, with their default keys (Timeout is always there). */
+export const PICK_AND_PLACE: { name: string; key: string }[] = [
+    { name: 'Wrong box', key: 'w' },
+    { name: 'Dropped', key: 'x' },
+    { name: 'Human touch', key: 'h' },
+    { name: 'Wrong object', key: 'o' },
+];
 
 /** The keys the backend refuses for a label: they score the trial. */
 const RESERVED_LABEL_KEYS = ['S', 'F'];

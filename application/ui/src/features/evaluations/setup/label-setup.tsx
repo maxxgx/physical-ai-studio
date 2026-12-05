@@ -62,6 +62,16 @@ const draft = (labels: LabelDraft[], name: string, color?: LabelColor, key?: str
     key: key ?? '',
 });
 
+/**
+ * The Pick and place preset as setup adds it: a name the project's earlier evaluations used keeps its colour and
+ * key there (its key first, the preset's default next); otherwise the default key and the next free colour.
+ */
+export const pickAndPlace = (suggestions: SchemaLabelSuggestion[]) =>
+    PICK_AND_PLACE.map(({ name, key }) => {
+        const earlier = suggestions.find((suggestion) => same(suggestion.name, name));
+        return { name: earlier?.name ?? name, color: earlier?.color, keys: [earlier?.key, key] };
+    });
+
 export const useLabelSuggestions = (project_id: string) =>
     $api.useQuery('get', '/api/projects/{project_id}/evaluations/label-suggestions', {
         params: { path: { project_id } },
@@ -90,13 +100,13 @@ export const LabelSetup = ({
     const offered = suggestions.filter((suggestion) => !has(suggestion.name));
 
     /**
-     * Adds labels it does not have yet, up to the limit, and says which did not fit; a key another label (or Studio)
-     * has already is left off.
+     * Adds labels it does not have yet, up to the limit, and says which did not fit. Each takes the first of its keys
+     * that no other label (or Studio) has, else none.
      */
-    const add = (wanted: { name: string; color?: LabelColor; key?: string | null }[]) => {
+    const add = (wanted: { name: string; color?: LabelColor; keys?: (string | null | undefined)[] }[]) => {
         const next = [...labels];
         const left: string[] = [];
-        for (const { name, color, key } of wanted) {
+        for (const { name, color, keys = [] } of wanted) {
             if (name.trim() === '' || same(name, TIMEOUT_LABEL) || next.some((label) => same(label.name, name))) {
                 continue;
             }
@@ -105,8 +115,8 @@ export const LabelSetup = ({
                 continue;
             }
             const otherKeys = next.flatMap((label) => (label.key ? [label.key] : []));
-            const usable = key && labelKeyProblem(key, { otherKeys, bindings }) === null ? key : '';
-            next.push(draft(next, name, color, usable));
+            const usable = keys.find((key) => key && labelKeyProblem(key, { otherKeys, bindings }) === null);
+            next.push(draft(next, name, color, usable ?? ''));
         }
         onChange(next);
         setMessage(
@@ -126,7 +136,7 @@ export const LabelSetup = ({
             return;
         }
         const suggestion = suggestions.find((candidate) => same(candidate.name, name));
-        add([{ name: suggestion?.name ?? name, color: suggestion?.color, key: suggestion?.key }]);
+        add([{ name: suggestion?.name ?? name, color: suggestion?.color, keys: [suggestion?.key] }]);
         setNewName('');
     };
 
@@ -142,7 +152,7 @@ export const LabelSetup = ({
                         <Button
                             variant='secondary'
                             isQuiet
-                            onPress={() => add(offered.map(({ name, color, key }) => ({ name, color, key })))}
+                            onPress={() => add(offered.map(({ name, color, key }) => ({ name, color, keys: [key] })))}
                         >
                             Reuse all {offered.length}
                         </Button>
@@ -154,7 +164,7 @@ export const LabelSetup = ({
                                 label={suggestion}
                                 isOn={false}
                                 onToggle={() =>
-                                    add([{ name: suggestion.name, color: suggestion.color, key: suggestion.key }])
+                                    add([{ name: suggestion.name, color: suggestion.color, keys: [suggestion.key] }])
                                 }
                             />
                         ))}
@@ -243,8 +253,8 @@ export const LabelSetup = ({
                 <Button
                     variant='secondary'
                     isQuiet
-                    onPress={() => add(PICK_AND_PLACE.map((name) => ({ name })))}
-                    isDisabled={PICK_AND_PLACE.every(has)}
+                    onPress={() => add(pickAndPlace(suggestions))}
+                    isDisabled={PICK_AND_PLACE.every(({ name }) => has(name))}
                 >
                     Add the Pick and place preset
                 </Button>

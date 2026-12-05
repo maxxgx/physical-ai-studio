@@ -180,6 +180,59 @@ describe('EvaluationSetup', () => {
         expect(labels).toHaveLength(7);
     });
 
+    it('gives the Pick and place preset its keys, and the colour and key a name had in earlier evaluations', async () => {
+        useBackend([getMockedSceneSet()], {
+            // Dropped was purple, with no key; Wrong box had B. Slip has O, which Wrong object would take.
+            suggestions: [
+                { name: 'Dropped', color: 'purple', key: null, evaluations: 1 },
+                { name: 'wrong box', color: 'red', key: 'b', evaluations: 2 },
+                { name: 'Slip', color: 'teal', key: 'o', evaluations: 1 },
+            ],
+            bindings: { 'evaluation.start_trial': 'H' }, // Studio has H: Human touch goes without a key
+        });
+        renderSetup('?model_id=model-a');
+
+        const earlier = await screen.findByRole('group', { name: 'Labels from earlier evaluations' });
+        await userEvent.click(within(earlier).getByRole('button', { name: /^Slip/ }));
+        await userEvent.click(screen.getByRole('button', { name: 'Add the Pick and place preset' }));
+
+        const list = screen.getByRole('list', { name: 'Labels for this evaluation' });
+        const names = within(list)
+            .getAllByRole('textbox', { name: 'Label name' })
+            .map((field) => (field as HTMLInputElement).value);
+        expect(names).toEqual(['Slip', 'wrong box', 'Dropped', 'Human touch', 'Wrong object']);
+        const keyOf = (name: string) =>
+            (within(list).getByRole('textbox', { name: `Key for ${name}` }) as HTMLInputElement).value;
+        expect(names.map(keyOf)).toEqual(['O', 'B', 'X', '', '']);
+        expect(screen.getByRole('button', { name: 'Add the Pick and place preset' })).toBeDisabled();
+
+        await userEvent.click(screen.getByRole('button', { name: 'Prepare evaluation' }));
+        await waitFor(() => expect(created.evaluation).not.toBeNull());
+        const labels = (created.evaluation as { labels: { name: string; color: string; key: string | null }[] }).labels;
+        expect(labels).toEqual([
+            { name: 'Slip', color: 'teal', key: 'o' },
+            { name: 'wrong box', color: 'red', key: 'b' },
+            { name: 'Dropped', color: 'purple', key: 'x' },
+            { name: 'Human touch', color: 'blue', key: null },
+            { name: 'Wrong object', color: 'orange', key: null },
+        ]);
+    });
+
+    it('adds the Pick and place preset with W, X, H and O in a project without earlier evaluations', async () => {
+        useBackend([getMockedSceneSet()]);
+        renderSetup('?model_id=model-a');
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Add the Pick and place preset' }));
+        await userEvent.click(screen.getByRole('button', { name: 'Prepare evaluation' }));
+        await waitFor(() => expect(created.evaluation).not.toBeNull());
+        expect((created.evaluation as { labels: unknown[] }).labels).toEqual([
+            { name: 'Wrong box', color: 'blue', key: 'w' },
+            { name: 'Dropped', color: 'orange', key: 'x' },
+            { name: 'Human touch', color: 'purple', key: 'h' },
+            { name: 'Wrong object', color: 'teal', key: 'o' },
+        ]);
+    });
+
     it('stops at 32 labels with Timeout, says which did not fit, and never sends more', async () => {
         useBackend([getMockedSceneSet()], {
             suggestions: Array.from({ length: 33 }, (_, i) => ({
