@@ -26,7 +26,12 @@ class DeleteEpisodesMutation:
             episode for episode in self.source_dataset.get_episodes() if episode.episode_index not in episode_indices
         ]
         if remaining_episodes:
-            self.cache_dataset = self.source_dataset.delete_episodes(episode_indices, self.cache_dir)
+            try:
+                # Fails before the source is touched when, say, its episode tags cannot be carried over.
+                self.cache_dataset = self.source_dataset.delete_episodes(episode_indices, self.cache_dir)
+            except Exception:
+                self.teardown()
+                raise
             self.source_dataset.overwrite(self.cache_dataset)
             self.teardown()
         else:

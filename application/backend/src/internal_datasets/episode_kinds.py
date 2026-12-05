@@ -8,6 +8,10 @@ episodes lack would break reading the dataset back.
 
 Deleting episodes renumbers the rest; ``reindex_after_delete`` carries the tags over in the same way. An episode
 without a tag (recorded before tagging, imported, or recorded outside a session) counts as unknown.
+
+A tag file that exists but cannot be read is never replaced: saving an episode then leaves it as it is (the new
+episode goes untagged, the episode itself is saved), deleting episodes refuses to go ahead, and the data mix of that
+dataset is not shown.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from loguru import logger
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -58,22 +62,25 @@ class _KindsFile(BaseModel):
     episodes: dict[int, EpisodeKind]
 
 
+class EpisodeKindsUnreadableError(RuntimeError):
+    """The tag file exists but cannot be read or parsed. It is never overwritten: the tags it holds may still be
+    recovered by hand, and replacing it would drop them."""
+
+
 def read_episode_kinds(root: Path) -> dict[int, EpisodeKind]:
-    """The tags of the dataset at ``root``, by episode index; empty when it has none or they cannot be read."""
+    """The tags of the dataset at ``root``, by episode index; empty when it has no tag file.
+
+    Raises:
+        EpisodeKindsUnreadableError: The file exists but cannot be read (I/O error, not UTF-8, not valid tags).
+    """
     path = root / EPISODE_KINDS_PATH
     try:
-        text = path.read_text()
+        text = path.read_bytes().decode("utf-8")
+        return _KindsFile.model_validate_json(text).episodes
     except FileNotFoundError:
         return {}
-    except OSError as error:
-        logger.warning("Could not read episode kinds from {}: {}", path, error)
-        return {}
-    try:
-        return _KindsFile.model_validate_json(text).episodes
-    except ValidationError as error:
-        # A damaged file loses the tags, not the dataset: every episode counts as unknown.
-        logger.warning("Ignoring unreadable episode kinds in {}: {}", path, error)
-        return {}
+    except (OSError, UnicodeDecodeError, ValueError) as error:  # ValidationError is a ValueError
+        raise EpisodeKindsUnreadableError(f"{path} cannot be read ({error})") from error
 
 
 def write_episode_kinds(root: Path, kinds: Mapping[int, EpisodeKind]) -> None:
@@ -90,7 +97,12 @@ def write_episode_kinds(root: Path, kinds: Mapping[int, EpisodeKind]) -> None:
 
 
 def tag_episode(root: Path, episode_index: int, kind: EpisodeKind) -> None:
-    """Record how episode ``episode_index`` of the dataset at ``root`` was recorded."""
+    """Record how episode ``episode_index`` of the dataset at ``root`` was recorded.
+
+    Raises:
+        EpisodeKindsUnreadableError: The existing tag file is unreadable; it is left as it is, untouched.
+        OSError: The new file could not be written; the old one stays in place.
+    """
     kinds = read_episode_kinds(root)
     kinds[episode_index] = kind
     write_episode_kinds(root, kinds)
@@ -100,6 +112,10 @@ def reindex_after_delete(source: Path, destination: Path, deleted: Iterable[int]
     """Carry the tags of ``source`` to ``destination``, the copy without ``deleted`` episodes.
 
     LeRobot renumbers the kept episodes in their order, from 0, so the n-th kept episode takes index n.
+
+    Raises:
+        EpisodeKindsUnreadableError: The source's tags cannot be read; the delete must not go ahead without them.
+        OSError: The destination's tags could not be written.
     """
     kinds = read_episode_kinds(source)
     if not kinds:
@@ -110,13 +126,21 @@ def reindex_after_delete(source: Path, destination: Path, deleted: Iterable[int]
 
 
 def count_buckets(root: Path) -> dict[MixBucket, int] | None:
-    """Episodes of the dataset at ``root`` per data-mix bucket, untagged ones as unknown; ``None`` before any
-    recording. Reads two small JSON files, never frames or videos."""
-    if not (root / "meta" / "info.json").is_file():
-        return None
+    """Episodes of the dataset at ``root`` per data-mix bucket, untagged ones as unknown.
+
+    ``None`` when it cannot be counted: nothing recorded yet, an ``info.json`` without a valid episode count, or an
+    unreadable tag file. Reads two small JSON files, never frames or videos.
+    """
     total = total_episodes(root)
+    if total is None:
+        return None
+    try:
+        kinds = read_episode_kinds(root)
+    except EpisodeKindsUnreadableError as error:
+        logger.warning("No data mix for {}: {}", root, error)
+        return None
     counts: dict[MixBucket, int] = {"sim_teleop": 0, "real_teleop": 0, "model": 0, "unknown": total}
-    for index, kind in read_episode_kinds(root).items():
+    for index, kind in kinds.items():
         # A tag past the last episode is stale (left by a copy that lost episodes): it is not counted.
         if 0 <= index < total and (bucket := kind.bucket) != "unknown":
             counts[bucket] += 1
@@ -124,10 +148,17 @@ def count_buckets(root: Path) -> dict[MixBucket, int] | None:
     return counts
 
 
-def total_episodes(root: Path) -> int:
-    """Episodes in the dataset at ``root``, from ``meta/info.json``; 0 when it has none yet."""
+def total_episodes(root: Path) -> int | None:
+    """Episodes in the dataset at ``root``, from ``meta/info.json``.
+
+    ``None`` without the file, or when it is unreadable or its ``total_episodes`` is not a non-negative integer.
+    """
     try:
-        info = json.loads((root / "meta" / "info.json").read_text())
-    except (OSError, ValueError):
-        return 0
-    return int(info.get("total_episodes", 0)) if isinstance(info, dict) else 0
+        info = json.loads((root / "meta" / "info.json").read_bytes().decode("utf-8"))
+    except (OSError, ValueError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        return None
+    total = info.get("total_episodes") if isinstance(info, dict) else None
+    # bool is an int in Python; a count of True episodes is not a count.
+    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+        return None
+    return total

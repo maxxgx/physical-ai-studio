@@ -17,7 +17,8 @@ from api.dependencies import (
     get_episode_thumbnail_service,
 )
 from api.utils import safe_archive_name
-from exceptions import ResourceInUseError, ResourceType
+from exceptions import InvalidResourceError, ResourceInUseError, ResourceType
+from internal_datasets.episode_kinds import EpisodeKindsUnreadableError
 from internal_datasets.lerobot.lerobot_dataset import InternalLeRobotDataset
 from internal_datasets.mutations.delete_episode_mutation import DeleteEpisodesMutation
 from internal_datasets.mutations.edit_episode_task_mutation import EditEpisodeTaskMutation
@@ -153,7 +154,14 @@ async def delete_episodes_of_dataset(
     dataset = await dataset_service.get_dataset_by_id(dataset_id)
     dataset_client = get_internal_read_dataset(dataset)
     mutation = DeleteEpisodesMutation(dataset_client)
-    result = mutation.delete_episodes(episode_indices)
+    try:
+        result = mutation.delete_episodes(episode_indices)
+    except EpisodeKindsUnreadableError as error:
+        raise InvalidResourceError(
+            "Dataset",
+            f"No episode was deleted: its episode tags could not be carried over ({error}). "
+            "Fix or remove that file, then delete again.",
+        ) from error
     return result.get_episodes()
 
 
