@@ -69,17 +69,23 @@ export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
         // Scores change as trials are scored, models come and go: read it again whenever the view shows.
         { enabled: !evaluationsQuery.isPending, staleTime: 0 }
     );
-    // The evaluation was deleted since the list was read (it may be minutes old): read the list again, so the
-    // picker falls back to the default without it, rather than leaving an error that Retry cannot fix.
+    // The evaluation was deleted since the list was read (it may be minutes old): read the list again. The pick is
+    // kept, and a spinner shown, until the fresh list arrives; only then does a pick it no longer has fall back to
+    // the default of that fresh list (``pickedExists``). Clearing it earlier would show the stale list's default
+    // for a moment, then switch again.
     const evaluationGone = evaluationId !== null && lineageQuery.isError && isEvaluationNotFound(lineageQuery.error);
+    const [recovering, setRecovering] = useState<string | null>(null);
     const refetchEvaluations = evaluationsQuery.refetch;
     useEffect(() => {
-        if (!evaluationGone) {
+        if (!evaluationGone || evaluationId === null) {
             return;
         }
-        setPicked((current) => (current === evaluationId ? null : current));
-        void refetchEvaluations();
+        setRecovering(evaluationId);
+        void refetchEvaluations().finally(() =>
+            setRecovering((current) => (current === evaluationId ? null : current))
+        );
     }, [evaluationGone, evaluationId, refetchEvaluations]);
+    const isRecovering = recovering !== null || (evaluationGone && evaluationsQuery.isFetching);
     const modelsQuery = $api.useQuery('get', '/api/projects/{project_id}/models', {
         params: { path: { project_id } },
     });
@@ -114,7 +120,7 @@ export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
                         : 'Pick an evaluation to put its scores on the models.'}
                 </span>
             </div>
-            {evaluationGone && evaluationsQuery.isFetching ? (
+            {isRecovering ? (
                 <Loading mode='inline' />
             ) : lineageQuery.isError || evaluationsQuery.isError ? (
                 <Flex direction='column' alignItems='start' gap='size-150' data-testid='lineage-error'>

@@ -228,6 +228,74 @@ describe('LineageView', () => {
         expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Sim · 30 seeds');
     });
 
+    it('keeps an explicit pick pending until the fresh list confirms it is gone, then falls back once', async () => {
+        const user = userEvent.setup();
+        // The cached list's default is Real robot · Nov 13; the fresh list has a newer two-model evaluation, which is
+        // its default, and no longer has Smoke test, the non-default pick.
+        const newer = {
+            ...LINEAGE_EVALUATIONS[0],
+            id: 'evaluation-newer',
+            name: 'Sim · rerun',
+            created_at: '2026-11-15T08:00:00Z',
+        };
+        const fresh = [...LINEAGE_EVALUATIONS.filter((evaluation) => evaluation.id !== 'evaluation-smoke'), newer];
+        let listed = LINEAGE_EVALUATIONS;
+        let releaseList: () => void = () => {};
+        const asked: (string | null)[] = [];
+        server.use(
+            http.get('/api/projects/{project_id}/evaluations', async () => {
+                if (listed === fresh) {
+                    await new Promise<void>((resolve) => (releaseList = resolve));
+                }
+                return HttpResponse.json(listed);
+            }),
+            http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
+            http.get('/api/projects/{project_id}/models/lineage', ({ request }) => {
+                const evaluationId = new URL(request.url).searchParams.get('evaluation_id');
+                asked.push(evaluationId);
+                if (evaluationId === 'evaluation-smoke' && listed === fresh) {
+                    return HttpResponse.json(
+                        { error_code: 'Evaluation_not_found', message: 'Gone', http_status: 404 } as never,
+                        { status: 404 }
+                    );
+                }
+                if (evaluationId === 'evaluation-newer') {
+                    const lineage = getMockedLineage('evaluation-sim-30');
+                    return HttpResponse.json({
+                        ...lineage,
+                        evaluation: lineage.evaluation && {
+                            ...lineage.evaluation,
+                            id: 'evaluation-newer',
+                            name: 'Sim · rerun',
+                        },
+                    });
+                }
+                return HttpResponse.json(getMockedLineage(evaluationId));
+            })
+        );
+        const queryClient = createQueryClient();
+        renderView(rs.fn(), queryClient);
+        await waitFor(() => expect(chip('r17 + dagger')).toBe('8/10 · 80%')); // Real robot · Nov 13, the default
+
+        listed = fresh; // Smoke test is deleted on the server; the cached list still has it
+        await user.click(screen.getByRole('button', { name: /Scores from/ }));
+        await user.click(await screen.findByRole('option', { name: /Smoke test/ }));
+
+        // The 404 for Smoke test: the list is being read again; nothing is drawn meanwhile, least of all the stale
+        // default's scores.
+        await waitFor(() => expect(asked).toContain('evaluation-smoke'));
+        await waitFor(() => expect(screen.queryByTestId('lineage-tree')).not.toBeInTheDocument());
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(screen.queryByTestId('lineage-tree')).not.toBeInTheDocument();
+        releaseList();
+
+        await waitFor(() => expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Sim · rerun'));
+        expect(chip('sim r20')).toBe('26/30 · 87%');
+        // Straight from the pick to the fresh default: the stale default was never asked for again.
+        expect(asked.slice(asked.indexOf('evaluation-smoke'))).toEqual(['evaluation-smoke', 'evaluation-newer']);
+        expect(screen.queryByTestId('lineage-error')).not.toBeInTheDocument();
+    });
+
     it('is read again when a trial is scored', async () => {
         mockApi();
         const queryClient = createQueryClient();
