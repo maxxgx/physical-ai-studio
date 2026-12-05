@@ -90,13 +90,14 @@ describe('ModelsPage - Lineage', () => {
         );
         renderPage();
 
-        const row = await screen.findByTestId(ID['ACT scratch']);
+        const row = await screen.findByTestId(ID['real 11-20 hf']);
         await user.click(within(row).getByRole('button', { name: 'options' }));
         await user.click(await screen.findByRole('menuitem', { name: 'Set parent…' }));
-        await user.click(await screen.findByRole('button', { name: /Parent model/ }));
         await user.click(await screen.findByRole('option', { name: /^r17 \+ dagger/ }));
         await user.click(screen.getByRole('button', { name: 'Save' }));
 
-        await waitFor(() => expect(body).toEqual({ model_id: ID['ACT scratch'], parent_model_id: ID['r17 + dagger'] }));
+        await waitFor(() =>
+            expect(body).toEqual({ model_id: ID['real 11-20 hf'], parent_model_id: ID['r17 + dagger'] })
+        );
     });
 });

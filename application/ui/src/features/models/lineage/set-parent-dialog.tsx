@@ -1,6 +1,18 @@
 import { useMemo, useState, type FormEvent } from 'react';
 
-import { Button, ButtonGroup, ComboBox, Content, Dialog, Divider, Heading, Item, Text } from '@geti-ui/ui';
+import {
+    Button,
+    ButtonGroup,
+    Content,
+    Dialog,
+    Divider,
+    Heading,
+    Item,
+    ListBox,
+    SearchField,
+    Text,
+    View,
+} from '@geti-ui/ui';
 
 import { $api } from '../../../api/client';
 import { getApiErrorMessage } from '../../../api/errors';
@@ -14,9 +26,11 @@ const optionLabel = (model: SchemaModel) =>
     `${model.name}${(model.version ?? 1) > 1 ? ` v${model.version}` : ''} · ${model.id?.slice(0, 8)}`;
 
 /**
- * Set, replace or clear a model's parent: a searchable list of the project's other models.
+ * Set, replace or clear a model's parent: a searchable list of the project's other models of the same policy.
  *
- * The model and everything below it are left out (the server refuses them too): a parent there would make a cycle.
+ * Left out, as the server refuses them too: the model and everything below it (a cycle), and models of another
+ * policy (a model is fine-tuned only from one of its own architecture). The list sits in the dialog, not in a
+ * popover, so it never covers the dialog's buttons.
  */
 export const SetParentDialog = ({
     model,
@@ -30,14 +44,20 @@ export const SetParentDialog = ({
 }) => {
     const current = model.parent_model_id ?? null;
     const [parentId, setParentId] = useState<string | null>(current);
+    const [search, setSearch] = useState('');
+    const policy = model.policy.toUpperCase();
     const excluded = useMemo(() => descendantsOf(models, model.id!), [models, model.id]);
     const candidates = useMemo(
         () =>
             models
-                .filter((candidate) => candidate.id && !excluded.has(candidate.id))
+                .filter((candidate) => candidate.id && !excluded.has(candidate.id) && candidate.policy === model.policy)
                 .toSorted((a, b) => new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime()),
-        [models, excluded]
+        [models, excluded, model.policy]
     );
+    const needle = search.trim().toLowerCase();
+    const shown = needle
+        ? candidates.filter((candidate) => optionLabel(candidate).toLowerCase().includes(needle))
+        : candidates;
     const currentParent = models.find((candidate) => candidate.id === current);
 
     const mutation = $api.useMutation('put', '/api/models/{model_id}/parent', {
@@ -77,19 +97,48 @@ export const SetParentDialog = ({
                         Pick the model it was fine-tuned from. This changes the lineage only: the model&apos;s weights
                         and its past scores stay as they are.
                     </Text>
-                    <ComboBox
+                    <SearchField
                         // eslint-disable-next-line jsx-a11y/no-autofocus
                         autoFocus
                         label='Parent model'
+                        description={`${policy} models only: a model is fine-tuned from one of its own policy.`}
                         width='100%'
                         marginTop='size-200'
-                        defaultItems={candidates}
-                        selectedKey={parentId}
-                        onSelectionChange={(key) => setParentId(key === null ? null : String(key))}
-                        menuTrigger='focus'
+                        value={search}
+                        onChange={setSearch}
+                    />
+                    <View
+                        marginTop='size-100'
+                        height='size-2400'
+                        borderWidth='thin'
+                        borderColor='gray-400'
+                        borderRadius='regular'
+                        overflow='auto'
                     >
-                        {(candidate: SchemaModel) => <Item key={candidate.id}>{optionLabel(candidate)}</Item>}
-                    </ComboBox>
+                        {shown.length === 0 ? (
+                            <View padding='size-150'>
+                                <Text>
+                                    {candidates.length === 0
+                                        ? `No other ${policy} model of this project can be its parent.`
+                                        : 'No model matches.'}
+                                </Text>
+                            </View>
+                        ) : (
+                            <ListBox
+                                aria-label='Parent model'
+                                width='100%'
+                                items={shown}
+                                selectionMode='single'
+                                selectedKeys={parentId ? [parentId] : []}
+                                onSelectionChange={(keys) => {
+                                    const [key] = keys === 'all' ? [] : [...keys];
+                                    if (key !== undefined) setParentId(String(key));
+                                }}
+                            >
+                                {(candidate: SchemaModel) => <Item key={candidate.id}>{optionLabel(candidate)}</Item>}
+                            </ListBox>
+                        )}
+                    </View>
                     {mutation.isError && (
                         <InlineAlert variant='error'>
                             {getApiErrorMessage(mutation.error) ?? 'The parent could not be saved. Try again.'}

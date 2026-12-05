@@ -57,7 +57,7 @@ async def _add_model(db, seeded: Seeded, name: str, **columns: Any) -> UUID:
                 id=str(model_id),
                 name=name,
                 path=str(root),
-                policy="pi05",
+                policy=columns.pop("policy", "act"),  # the seeded F and H are ACT models too
                 properties={},
                 project_id=str(columns.pop("project_id", seeded.project_id)),
                 dataset_id=str(seeded.dataset_id),
@@ -240,11 +240,18 @@ def test_a_parent_that_makes_a_cycle_is_refused(client, seeded, family, child, p
     assert nodes["H"]["parent_model_id"] == str(family["F"])
 
 
-async def test_a_parent_from_another_project_or_missing_is_refused(client, db, seeded, family) -> None:
+async def test_a_parent_from_another_project_or_policy_or_missing_is_refused(client, db, seeded, family) -> None:
     stranger = await _add_model(db, seeded, "Stranger", project_id=seeded.other_project_id)
     response = _set_parent(client, family["G"], stranger)
     assert response.status_code == 400
     assert "another project" in response.json()["message"]
+
+    other_policy = await _add_model(db, seeded, "Pi", policy="pi05")
+    response = _set_parent(client, family["G"], other_policy)
+    assert response.status_code == 400
+    assert response.json()["message"] == (
+        "'Pi' is a PI05 model and 'G' is ACT: a model is fine-tuned only from a model of its own policy."
+    )
 
     assert _set_parent(client, family["G"], uuid4()).status_code == 404
     assert _set_parent(client, uuid4(), family["F"]).status_code == 404

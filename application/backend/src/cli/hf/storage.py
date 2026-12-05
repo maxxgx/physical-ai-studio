@@ -17,8 +17,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
-async def validate_target(project_id: str, dataset_id: str | None = None, parent_model_id: str | None = None) -> None:
-    """Validate local associations before starting a network transfer."""
+async def validate_target(
+    project_id: str, dataset_id: str | None = None, parent_model_id: str | None = None, policy: str | None = None
+) -> None:
+    """Validate local associations; ``policy`` (once the Hub metadata names it) must match the parent's."""
     from db import get_async_db_session_ctx
     from db.schema import DatasetDB, ModelDB, ProjectDB
 
@@ -35,6 +37,11 @@ async def validate_target(project_id: str, dataset_id: str | None = None, parent
                 raise ValueError(f"--parent: model {parent_model_id} does not exist in this Studio database")
             if parent.project_id != project_id:
                 raise ValueError("--parent must identify a model in the target project")
+            if policy is not None and parent.policy != policy:
+                raise ValueError(
+                    f"--parent is a {parent.policy.upper()} model and this one is {policy.upper()}: "
+                    "a model is fine-tuned only from a model of its own policy"
+                )
 
 
 async def model_export_source(model_id: str) -> ExportSource:

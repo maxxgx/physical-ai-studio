@@ -192,6 +192,8 @@ def _import_model(  # noqa: PLR0913, PLR0917
         asyncio.run(validate_target(str(project_id), str(dataset_id), parent))
         inspection = inspect_remote_model(repo_id, revision or "main", subfolder)
         inspection.require_importable()
+        if parent is not None and inspection.model is not None:
+            asyncio.run(validate_target(str(project_id), str(dataset_id), parent, inspection.model.policy))
         if not inspection.size_complete:
             raise ValueError("Hub did not report all payload sizes; cannot enforce import disk limits")
         from settings import get_settings

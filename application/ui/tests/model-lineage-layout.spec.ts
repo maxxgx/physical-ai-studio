@@ -36,7 +36,7 @@ test.beforeEach(async ({ page, network }) => {
     );
 });
 
-test('lineage at 1440x900: 8 models in 3 generations, one evaluation scored, data-mix bars', async ({ page }) => {
+test('lineage at 1440x900: 9 models in 3 generations, one evaluation scored, data-mix bars', async ({ page }) => {
     await page.goto(`/projects/${PROJECT_ID}/models?view=lineage`);
     const tree = page.getByTestId('lineage-tree');
     await expect(tree).toBeVisible({ timeout: 15_000 });
@@ -48,7 +48,7 @@ test('lineage at 1440x900: 8 models in 3 generations, one evaluation scored, dat
     const chip = (name: string) => page.getByTestId(`lineage-node-${ID[name]}`).getByTestId('score-chip');
     await expect(chip('r17 + real')).toHaveText('9/10 · 90%');
     await expect(chip('sim r20')).toHaveText('—');
-    await expect(page.getByText('No parent recorded')).toHaveCount(2);
+    await expect(page.getByText('No parent recorded')).toHaveCount(3);
     await expect(page.getByTestId('lineage-caption')).toContainText('Real robot · Nov 13');
 
     // Hover one model: its ancestors and descendants stay lit for the screenshot.
@@ -56,24 +56,32 @@ test('lineage at 1440x900: 8 models in 3 generations, one evaluation scored, dat
     await expect(page.getByTestId(`lineage-node-${ID['sim r20']}`)).toHaveCSS('opacity', '0.16');
     // Nothing floats over the tree: the zoom buttons sit above the top row of pills.
     const tools = await page.getByRole('button', { name: 'Fit' }).boundingBox();
-    const pill = await page.getByRole('button', { name: 'Set parent of ACT scratch' }).boundingBox();
+    const pill = await page.getByRole('button', { name: 'Set parent of real 11-20 hf' }).boundingBox();
     expect(pill!.y).toBeGreaterThan(tools!.y + tools!.height);
     if (SCREENS_DIR) {
         await page.screenshot({ path: `${SCREENS_DIR}/lineage-tree-1440x900.png` });
     }
 });
 
-test('Set parent picker at 1440x900, from a root without a parent', async ({ page }) => {
+test('Set parent picker at 1440x900, for an imported model with no parent recorded', async ({ page }) => {
     await page.goto(`/projects/${PROJECT_ID}/models?view=lineage`);
     await expect(page.getByTestId('lineage-tree')).toBeVisible({ timeout: 15_000 });
 
-    await page.getByRole('button', { name: 'Set parent of ACT scratch' }).click();
-    // The picker opens focused with its list showing; typing filters it.
-    const dialog = page.getByRole('dialog', { name: 'Set parent of ACT scratch' });
+    await page.getByRole('button', { name: 'Set parent of real 11-20 hf' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Set parent of real 11-20 hf' });
     await expect(dialog).toBeVisible();
-    await dialog.getByRole('combobox', { name: 'Parent model' }).fill('r17');
-    await expect(page.getByRole('option', { name: /^r17 \+ dagger/ })).toBeVisible();
-    await expect(page.getByRole('option', { name: /^r17 \+ real/ })).toBeVisible();
+    // The list sits in the dialog: typing filters it, and it never covers the buttons.
+    await dialog.getByRole('searchbox', { name: 'Parent model' }).fill('real');
+    await dialog.getByRole('option', { name: /^real demos/ }).click();
+    await expect(dialog.getByRole('option', { name: /^real v2/ })).toBeVisible();
+    // Only pi05 models: the ACT model is never offered as the parent of a pi05 one.
+    await dialog.getByRole('searchbox', { name: 'Parent model' }).fill('');
+    await expect(dialog.getByRole('option')).toHaveCount(7);
+    await expect(dialog.getByRole('option', { name: /ACT scratch/ })).toHaveCount(0);
+    await dialog.getByRole('searchbox', { name: 'Parent model' }).fill('real');
+    for (const name of ['Cancel', 'Save']) {
+        await expect(dialog.getByRole('button', { name }), `${name} is in view`).toBeInViewport({ ratio: 1 });
+    }
     await page.waitForTimeout(600); // the dialog's open transition, so the screenshot shows it settled
     if (SCREENS_DIR) {
         await page.screenshot({ path: `${SCREENS_DIR}/set-parent-picker-1440x900.png` });

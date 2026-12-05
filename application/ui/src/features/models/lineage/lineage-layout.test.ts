@@ -29,10 +29,11 @@ describe('layoutLineage', () => {
     const layout = layoutLineage(getMockedLineage(null).nodes);
 
     it('makes every model without a parent in the project a root, oldest first', () => {
-        expect(layout.roots).toEqual([ID['pi05 base'], ID['ACT scratch']]);
+        expect(layout.roots).toEqual([ID['pi05 base'], ID['ACT scratch'], ID['real 11-20 hf']]);
         expect(layout.pills.map((pill) => [pill.id, pill.reason])).toEqual([
             [ID['pi05 base'], 'none'],
             [ID['ACT scratch'], 'none'],
+            [ID['real 11-20 hf'], 'none'],
         ]);
         // The pill sits in the band above its root.
         const root = present(layout.nodes.get(ID['pi05 base']));
@@ -57,7 +58,8 @@ describe('layoutLineage', () => {
         expect(x('pi05 base')).toBe((x('sim r17') + x('sim r20')) / 2);
         // The second root's tree starts to the right of the first.
         expect(x('ACT scratch')).toBeGreaterThan(x('sim r20'));
-        expect(layout.width).toBe(x('ACT scratch') + NODE_WIDTH);
+        expect(x('real 11-20 hf')).toBeGreaterThan(x('ACT scratch'));
+        expect(layout.width).toBe(x('real 11-20 hf') + NODE_WIDTH);
     });
 
     it('draws one edge per parent link, from the bottom of the parent to the top of the child', () => {

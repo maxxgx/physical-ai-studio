@@ -892,7 +892,7 @@ def test_upload_process_spawn_smoke(monkeypatch, tmp_path):
     assert (tmp_path / "worker-started").read_text() == "model:owner/model"
 
 
-def _add_model(env, project_id=None):
+def _add_model(env, project_id=None, policy="pi05"):
     model_id = str(uuid4())
 
     async def add():
@@ -906,7 +906,7 @@ def _add_model(env, project_id=None):
                     project_id=project_id or env.project_id,
                     name="Base",
                     path=str(env.tmp / "base"),
-                    policy="pi05",
+                    policy=policy,
                     properties={},
                 )
             )
@@ -993,3 +993,24 @@ def test_a_parent_deleted_during_the_transfer_is_dropped_not_fatal(environment):
     assert result.exit_code == 0, result.output
     assert _imported_parent(env, json.loads(result.stdout)["id"]) is None
     assert "no longer exists" in result.stderr
+
+
+def test_model_import_refuses_a_parent_of_another_policy(environment):
+    env = environment
+    parent = _add_model(env, policy="act")
+    env.hub.repos["owner/model"] = model_files()  # a pi05 package
+    result = invoke(
+        "model",
+        "import",
+        "owner/model",
+        "--project-id",
+        env.project_id,
+        "--dataset-id",
+        env.dataset_id,
+        "--parent",
+        parent,
+        "--json",
+    )
+    assert result.exit_code == 1
+    assert "--parent is a ACT model and this one is PI05" in json.loads(result.stdout)["error"]["message"]
+    assert not env.hub.downloaded

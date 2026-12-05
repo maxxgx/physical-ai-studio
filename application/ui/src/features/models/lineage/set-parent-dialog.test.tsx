@@ -18,22 +18,39 @@ const byName = (name: string) => {
     return model;
 };
 
-const openOptions = async (user: ReturnType<typeof userEvent.setup>) => {
-    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Parent model/ }));
-    return (await screen.findAllByRole('option')).map((option) => option.textContent ?? '');
-};
+const options = () =>
+    within(screen.getByRole('dialog'))
+        .queryAllByRole('option')
+        .map((option) => option.textContent ?? '');
 
 describe('SetParentDialog', () => {
-    it('leaves the model and its descendants out of the choices', async () => {
-        const user = userEvent.setup();
+    it('leaves the model, its descendants and models of another policy out of the choices', async () => {
         render(<SetParentDialog model={byName('sim r17')} models={LINEAGE_MODELS} close={rs.fn()} />);
 
-        const options = await openOptions(user);
-        const names = options.map((option) => option.split(' · ')[0].replace(/ v\d+$/, ''));
+        const names = options().map((option) => option.split(' · ')[0].replace(/ v\d+$/, ''));
         expect(names).not.toContain('sim r17');
         expect(names).not.toContain('r17 + dagger');
         expect(names).not.toContain('r17 + real');
-        expect(names).toEqual(expect.arrayContaining(['pi05 base', 'real demos', 'sim r20', 'real v2', 'ACT scratch']));
+        expect(names).not.toContain('ACT scratch'); // an ACT model is no parent for a pi05 one
+        expect(names.toSorted()).toEqual(['pi05 base', 'real 11-20 hf', 'real demos', 'real v2', 'sim r20']);
+    });
+
+    it('says so when no model of its policy can be the parent, and filters by what is typed', async () => {
+        const user = userEvent.setup();
+        const { unmount } = render(
+            <SetParentDialog model={byName('ACT scratch')} models={LINEAGE_MODELS} close={rs.fn()} />
+        );
+        expect(options()).toEqual([]);
+        expect(screen.getByText(/No other ACT model of this project can be its parent/)).toBeInTheDocument();
+        unmount();
+
+        render(<SetParentDialog model={byName('real 11-20 hf')} models={LINEAGE_MODELS} close={rs.fn()} />);
+        await user.type(screen.getByRole('searchbox', { name: 'Parent model' }), 'r17');
+        expect(options().map((option) => option.split(' · ')[0])).toEqual([
+            'r17 + real v3',
+            'r17 + dagger v3',
+            'sim r17 v2',
+        ]);
     });
 
     it('replaces the parent, refreshes every lineage of the project and closes', async () => {
@@ -56,7 +73,6 @@ describe('SetParentDialog', () => {
         render(<SetParentDialog model={byName('real v2')} models={LINEAGE_MODELS} close={close} />, { queryClient });
         expect(screen.getByText(/Fine-tuned from real demos/)).toBeInTheDocument();
 
-        await openOptions(user);
         await user.click(screen.getByRole('option', { name: /^sim r20/ }));
         await user.click(screen.getByRole('button', { name: 'Save' }));
 
@@ -103,7 +119,6 @@ describe('SetParentDialog', () => {
         expect(screen.queryByRole('button', { name: 'Clear parent' })).not.toBeInTheDocument();
         expect(screen.getByText(/No parent recorded/)).toBeInTheDocument();
 
-        await openOptions(user);
         await user.click(screen.getByRole('option', { name: /^real v2/ }));
         await user.click(screen.getByRole('button', { name: 'Save' }));
 

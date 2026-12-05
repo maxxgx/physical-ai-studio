@@ -157,7 +157,8 @@ class ModelLineageService:
 
         Raises:
             ResourceNotFoundError: No such model, or no such parent.
-            InvalidModelParentError: The parent is the model itself, in another project, or descends from the model.
+            InvalidModelParentError: The parent is the model itself, in another project, of another policy, or descends
+                from the model.
         """
         from services.model_service import ModelService
 
@@ -189,6 +190,11 @@ class ModelLineageService:
             raise ResourceNotFoundError(ResourceType.MODEL, parent_id)
         if parent.project_id != model.project_id:
             raise InvalidModelParentError(f"{parent.name!r} belongs to another project; pick a model of this project.")
+        if parent.policy != model.policy:
+            raise InvalidModelParentError(
+                f"{parent.name!r} is a {parent.policy.upper()} model and {model.name!r} is {model.policy.upper()}: "
+                "a model is fine-tuned only from a model of its own policy."
+            )
         # Walk up from the parent: meeting the model means the parent descends from it.
         rows = (await self.session.execute(select(ModelDB.id, ModelDB.parent_model_id))).all()
         parents = {row.id: row.parent_model_id for row in rows}

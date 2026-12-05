@@ -8,7 +8,7 @@ import {
 } from '../../api/openapi-spec';
 import { getMockedModel } from './mock-model';
 
-/** A bucket-sort project: 8 models in 3 generations, two of them roots. */
+/** A bucket-sort project: 9 models in 3 generations; three roots, one an import with no parent recorded. */
 const PROJECT_ID = 'project-1';
 
 const mix = (sim: number, real: number, model: number, unknown: number, source = 'snapshot'): SchemaDataMix => ({
@@ -112,6 +112,18 @@ const SEEDS: Seed[] = [
         dataset_name: 'real 11-12',
         train_steps: 20000,
         data_mix: mix(0, 60, 0, 0),
+    },
+    {
+        model_id: '6d1f0b83-0000-4000-8000-000000000009',
+        name: 'real 11-20 hf',
+        created_at: '2026-11-20T09:00:00Z',
+        parent_model_id: null,
+        dataset_id: 'dataset-real-1120',
+        dataset_name: 'real 11-20',
+        train_steps: null,
+        trained_in_studio: false,
+        version: 1,
+        data_mix: mix(0, 80, 20, 0, 'dataset'),
     },
 ];
 

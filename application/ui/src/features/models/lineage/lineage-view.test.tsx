@@ -131,15 +131,14 @@ describe('LineageView', () => {
             })
         );
         renderView();
-        await screen.findByTestId(`lineage-node-${ID['ACT scratch']}`);
-        expect(screen.getAllByText(/No parent recorded/)).toHaveLength(2);
+        await screen.findByTestId(`lineage-node-${ID['real 11-20 hf']}`);
+        expect(screen.getAllByText(/No parent recorded/)).toHaveLength(3);
 
-        await user.click(screen.getByRole('button', { name: 'Set parent of ACT scratch' }));
+        await user.click(screen.getByRole('button', { name: 'Set parent of real 11-20 hf' }));
         const dialog = await screen.findByRole('dialog');
-        await user.click(within(dialog).getByRole('button', { name: /Parent model/ }));
-        await user.click(await screen.findByRole('option', { name: /^pi05 base/ }));
+        await user.click(within(dialog).getByRole('option', { name: /^real demos/ }));
         await user.click(within(dialog).getByRole('button', { name: 'Save' }));
 
-        await waitFor(() => expect(body).toEqual({ model_id: ID['ACT scratch'], parent_model_id: ID['pi05 base'] }));
+        await waitFor(() => expect(body).toEqual({ model_id: ID['real 11-20 hf'], parent_model_id: ID['real demos'] }));
     });
 });
