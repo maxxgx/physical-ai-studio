@@ -1086,11 +1086,15 @@ class RuntimeSession:
                 f"The environment failed ({loaded.environment.failure}). Reload it, then start the episode.",
                 error_code="environment_failed",
             )
-        tagged = dataset_rpc.StartTaggedEpisode(**command.model_dump(), kind=self._episode_kind())
+        # The control the episode is tagged with. Not sampled under the session's lock, which stopping autopilot
+        # recording holds while that recording may be starting an episode of its own. A switch meanwhile is caught
+        # below.
+        control = self._control.value
+        tagged = dataset_rpc.StartTaggedEpisode(**command.model_dump(), kind=self._episode_kind(control))
         try:
             # Within the client's own deadline, which the worker checks again just before it opens the episode,
             # and without a thread of its own, so the start takes one executor thread (the socket's), as on main.
-            return await self.bus.request_in_loop(
+            status = await self.bus.request_in_loop(
                 dataset_rpc.START, tagged, RecordingStatus, timeout=_COMMAND_WAIT_S, deadline=DEADLINE.get()
             )
         except BusRequestError as error:
@@ -1103,25 +1107,55 @@ class RuntimeSession:
             raise RuntimeSessionCommandError(
                 "start_episode did not finish in time", error_code="command_timeout"
             ) from error
+        if self._control.value is not control:
+            # The control switched while the worker opened the episode: the switch's discard may have come before
+            # the episode opened, and the episode would be tagged with the control it no longer has.
+            await self._discard_open_episode(command)
+            raise RuntimeSessionCommandError(
+                "The control changed while the episode started, so it was not recorded. Start it again.",
+                error_code="control_changed",
+            )
+        return status
 
-    def _episode_kind(self) -> EpisodeKind:
-        """How an episode starting now is recorded: on which robot, and what drives it.
+    async def _discard_open_episode(self, command: StartEpisodeCommand) -> None:
+        """Discard the episode ``command`` opened, if it is still the open one."""
+        discard = DiscardEpisodeCommand(request_id="", dataset_id=command.dataset_id, episode_id=command.episode_id)
+        try:
+            await self.bus.request(command_key("discard_episode"), discard, RecordingStatus, timeout=5.0)
+        except BusRequestError as error:
+            if error.error_code not in {"episode_changed", "dataset_changed"}:  # already ended or replaced
+                logger.warning("Session {} could not discard the episode it started: {}", self.id, error.message)
+        except Exception:  # the dataset worker reports its own failure
+            logger.exception("Session {} could not discard the episode it started", self.id)
 
-        A control switch discards the open episode (``_switch_control``), so the control at the start holds for the
-        whole episode.
+    def _episode_kind(self, control: Control | None) -> EpisodeKind:
+        """How an episode starting under ``control`` is recorded: on which robot, and what drives it.
+
+        A control switch discards the open episode (``_switch_control``), and a switch during the start discards
+        it there (``start_episode``), so the control at the start holds for the whole episode.
         """
         loaded = self._environment.value
-        control = self._control.value
         return EpisodeKind(
             robot=None if loaded is None else ("sim" if loaded.environment.description.simulated else "real"),
             control=control.config.type if control is not None else None,
         )
 
     async def _stop_recording(self) -> None:
-        """Hold the lock. Discard the episode being recorded, when what it records from changes or fails."""
+        """Hold the lock. Discard the episode being recorded, when what it records from changes or fails.
+
+        Asks the worker itself whether an episode is open: ``status`` follows the worker's events, so an episode the
+        worker opened a moment ago may not show in it yet.
+        """
         dataset = self._dataset.value
-        if dataset is None or not dataset.status.is_recording:
+        if dataset is None:
             return
+        if not dataset.status.is_recording:
+            try:
+                worker = await self.bus.request(dataset_rpc.STATUS, dataset_rpc.Empty(), RecordingStatus, timeout=5.0)
+            except Exception:  # no worker answering has no episode open; it reports its own failure
+                return
+            if not worker.is_recording:
+                return
         try:
             await self.bus.request(
                 command_key("discard_episode"), DiscardEpisodeCommand(request_id=""), RecordingStatus, timeout=5.0

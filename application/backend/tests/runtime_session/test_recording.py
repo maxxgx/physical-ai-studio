@@ -26,6 +26,7 @@ from schemas.dataset import Dataset
 from schemas.runtime_session import DiscardEpisodeCommand, SaveEpisodeCommand, StartEpisodeCommand, TeleopControlConfig
 from tests.workers.fake_dataset import DatasetThatWillNotReopenWorker, FakeDatasetWorker, recording_log
 from tests.workers.fake_robot import FakeRobot
+from workers import dataset_worker
 from workers.dataset_worker import RecordingStatus
 
 from .fixtures import JOINTS, make_environment, next_status, subscribe_statuses
@@ -792,3 +793,61 @@ async def test_a_real_recording_tags_its_episodes_in_the_dataset(new_session, fa
         0: EpisodeKind(robot="real", control="teleop"),
         1: EpisodeKind(robot="real", control="teleop"),
     }
+
+
+async def test_a_control_switch_during_the_start_discards_the_episode(
+    new_session, fake_cameras, fake_worker, monkeypatch
+) -> None:
+    """The start samples the control, then the switch runs before the worker opens the episode: refused, not kept
+    with the old control's tag."""
+    dataset = _dataset()
+    log = Path(dataset.path) / "recording.jsonl"
+    session = await new_session()
+    await session.load_environment(make_environment())
+    await session.load_dataset(dataset)
+    await session.set_control(TeleopControlConfig())
+
+    release = asyncio.Event()
+    asked = asyncio.Event()
+    original = session.bus.request_in_loop
+
+    async def delayed(key, *args, **kwargs):
+        if key == dataset_worker.START:
+            asked.set()
+            await release.wait()
+        return await original(key, *args, **kwargs)
+
+    monkeypatch.setattr(session.bus, "request_in_loop", delayed)
+    start = asyncio.create_task(session.start_episode(StartEpisodeCommand(request_id="", task="pick")))
+    await asked.wait()
+    await session.set_control(None)  # nothing is open yet: the switch has nothing to discard
+    release.set()
+
+    with pytest.raises(RuntimeSessionCommandError) as refused:
+        await start
+    assert refused.value.error_code == "control_changed"
+    with pytest.raises(BusRequestError) as nothing_open:
+        await _save(session)
+    assert nothing_open.value.error_code == "no_episode"
+    await session.unload_dataset()
+    assert not [event for event in recording_log(log) if event["event"] == "save"]
+
+
+async def test_a_control_switch_discards_an_episode_the_session_status_does_not_show_yet(
+    new_session, fake_cameras, fake_worker
+) -> None:
+    """The session's status follows the worker's events and can lag; the switch asks the worker itself."""
+    dataset = _dataset()
+    session = await new_session()
+    await session.load_environment(make_environment())
+    await session.load_dataset(dataset)
+    await _start(session, "pick")
+    await _until(lambda: session.state().dataset.is_recording)
+    # As if the worker's "recording" event had not arrived yet.
+    session._dataset.value.status = RecordingStatus(is_recording=False, episodes_recorded=0)
+
+    await session.set_control(None)
+
+    with pytest.raises(BusRequestError) as nothing_open:
+        await _save(session)
+    assert nothing_open.value.error_code == "no_episode"
