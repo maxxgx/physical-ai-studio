@@ -29,7 +29,7 @@ import { failureOf, useRuntimeSession } from '../../runtime-session/runtime-sess
 import { errorMessage, evaluationInvalidates } from '../api';
 import { useEvaluationContext } from '../evaluation-context';
 import { LabelChip } from '../label-chip';
-import { describeScore, TrialResult } from '../labels';
+import { describeScore, tappableLabels, TrialResult } from '../labels';
 import { ScenePhoto } from '../scene-photo';
 import { TrialEditorDialog } from '../trial-editor';
 import { useEndTone } from './end-tone';
@@ -491,7 +491,8 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
         saving === null && (phase.kind === 'running' || phase.kind === 'scoring' || phase.kind === 'saveFailed');
     const isReady = phase.kind === 'reset' && phase.whyNotReady === null && !isResettingScene;
 
-    const { owner, labelKeys, conflicts } = runKeys(bindings, evaluation.labels);
+    const tappable = tappableLabels(evaluation);
+    const { owner, labelKeys, conflicts } = runKeys(bindings, tappable);
     const handlers: Record<ScoreAction, (() => void) | undefined> = {
         'evaluation.start_trial': isReady ? () => void start() : undefined,
         'evaluation.abort_trial': phase.kind === 'running' ? () => void abort() : undefined,
@@ -705,11 +706,11 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
                             </Button>
                         </div>
                     )}
-                    {evaluation.labels.length > 0 && (
+                    {tappable.length > 0 && (
                         <div className={classes.observations}>
                             <span className={classes.observationsTitle}>Labels · tap without stopping the trial</span>
                             <div className={clsx(shared.chips, classes.observationChips)}>
-                                {evaluation.labels.map((label) => (
+                                {tappable.map((label) => (
                                     <LabelChip
                                         key={label.id}
                                         label={{

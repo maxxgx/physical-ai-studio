@@ -425,15 +425,19 @@ class EvaluationService:
         The result, the labels, the note and the evaluation's completion commit together, and only if the trial is
         still the attempt scored (``score.attempt``, else the one in ``trial``). ``add_label_ids`` are added to the
         labels the trial has (the time limit adds Timeout). A trial its closed session interrupted stays unscored: it
-        is an aborted attempt, run again with Prepare retry.
+        is an aborted attempt, run again with Prepare retry. Only the time limit adds Timeout: ``score`` may take it
+        off, and put it back only on a trial the time limit ended.
 
         Raises:
-            EvaluationError: A label is not one of the evaluation's (400), the trial has not run, was interrupted, or
-                has started again since.
+            EvaluationError: A label is not one of the evaluation's, or Timeout is added to a trial the time limit
+                did not end (400); the trial has not run, was interrupted, or has started again since.
         """
         check_label_ids(
             evaluation,
             [*(score.label_ids or []), *score.add_label_ids, *score.remove_label_ids, *(add_label_ids or [])],
+        )
+        adds_timeout = check_timeout_not_added(
+            evaluation, trial, label_ids=score.label_ids, add_label_ids=score.add_label_ids
         )
         attempt = score.attempt
         written = await self._evaluations(project_id).write_trial(
@@ -450,10 +454,14 @@ class EvaluationService:
                 notes=score.notes,
                 not_interrupted=True,
                 finish_when_scored=True,
+                ended_by="time_limit" if adds_timeout else None,
             ),
         )
         if not written:
-            raise self._refusal(await self._read_trial(project_id, evaluation.id, trial.index), attempt)
+            fresh = await self._read_trial(project_id, evaluation.id, trial.index)
+            if fresh.attempt == attempt:
+                check_timeout_not_added(evaluation, fresh, label_ids=score.label_ids, add_label_ids=score.add_label_ids)
+            raise self._refusal(fresh, attempt)
         return await self._read_trial(project_id, evaluation.id, trial.index)
 
     async def annotate_trial(
@@ -462,8 +470,9 @@ class EvaluationService:
         """Put labels on or off, or set the note, of one attempt of a trial; it keeps running, and keeps its result.
 
         Raises:
-            EvaluationError: A label is not one of the evaluation's, or is both added and removed (400); the trial
-                has not started, or another attempt has started since (409).
+            EvaluationError: A label is not one of the evaluation's, is both added and removed, or is Timeout on a
+                trial the time limit did not end (400); the trial has not started, or another attempt has started
+                since (409).
         """
         evaluation = await self.get_evaluation(project_id, evaluation_id)
         if not 0 <= index < len(evaluation.trials):
@@ -473,6 +482,9 @@ class EvaluationService:
             raise EvaluationError(
                 "A label cannot be put on and taken off at once.", error_code="label_conflict", http_status=400
             )
+        adds_timeout = check_timeout_not_added(
+            evaluation, evaluation.trials[index], label_ids=None, add_label_ids=annotation.add_label_ids
+        )
         written = await self._evaluations(project_id).write_trial(
             evaluation_id,
             index,
@@ -482,10 +494,14 @@ class EvaluationService:
                 add_label_ids=annotation.add_label_ids,
                 remove_label_ids=annotation.remove_label_ids,
                 notes=annotation.notes,
+                ended_by="time_limit" if adds_timeout else None,
             ),
         )
         if not written:
-            raise self._refusal(await self._read_trial(project_id, evaluation_id, index), annotation.attempt)
+            fresh = await self._read_trial(project_id, evaluation_id, index)
+            if fresh.attempt == annotation.attempt:
+                check_timeout_not_added(evaluation, fresh, label_ids=None, add_label_ids=annotation.add_label_ids)
+            raise self._refusal(fresh, annotation.attempt)
         return await self._read_trial(project_id, evaluation_id, index)
 
     @staticmethod
@@ -627,6 +643,34 @@ def _next_color(used: list[LabelColor]) -> LabelColor:
 def timeout_label(evaluation: Evaluation) -> EvaluationLabel | None:
     """The label the time limit adds, if the evaluation has one."""
     return next((label for label in evaluation.labels if label.builtin == "timeout"), None)
+
+
+def check_timeout_not_added(
+    evaluation: Evaluation, trial: EvaluationTrial, *, label_ids: list[UUID] | None, add_label_ids: list[UUID]
+) -> bool:
+    """Whether the write puts Timeout on ``trial``; refused unless the time limit ended it.
+
+    Only the time limit adds Timeout. An operator may take it off (a correction) and put it back on a trial the time
+    limit ended, never on another: a Success or an operator's Fail never carries it. ``label_ids`` replaces the
+    trial's labels, so it adds Timeout only if the trial does not carry it already.
+
+    Raises:
+        EvaluationError: Timeout is added to a trial the time limit did not end (400).
+    """
+    timeout = timeout_label(evaluation)
+    if timeout is None:
+        return False
+    carried = set(trial.label_ids or [])
+    adds = timeout.id in add_label_ids or (
+        label_ids is not None and timeout.id in label_ids and timeout.id not in carried
+    )
+    if adds and trial.ended_by != "time_limit":
+        raise EvaluationError(
+            f"Only the time limit puts {timeout.name} on a trial; trial {trial.index} did not run out of time.",
+            error_code="timeout_label_builtin",
+            http_status=400,
+        )
+    return adds
 
 
 def check_hotkey_conflicts(keys: list[str | None]) -> None:

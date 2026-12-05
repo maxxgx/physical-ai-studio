@@ -252,14 +252,14 @@ async def test_reset_discards_the_running_episode_and_the_trial_can_run_again(
     session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
 ) -> None:
     await session.load_environment(make_environment())
-    evaluation = await _evaluation(db_factory, seeded)
+    evaluation = await _evaluation(db_factory, seeded, labels=[LabelWrite(name="Slip")])
     await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
     async with db_factory() as db:
         await EvaluationService(db).annotate_trial(
             seeded.project_id,
             evaluation.id,
             0,
-            TrialAnnotation(attempt=1, add_label_ids=[evaluation.labels[0].id], notes="x"),
+            TrialAnnotation(attempt=1, add_label_ids=[evaluation.labels[0].id], notes="x"),  # Slip, not Timeout
         )
     await asyncio.sleep(0.2)
     # Abort (Esc): not scored, counted apart, and run again; its labels and note go with the attempt.
@@ -559,6 +559,25 @@ async def test_a_tap_after_the_time_limit_keeps_timeout(
         await asyncio.sleep(0.05)
     tapped = await _annotate(db_factory, seeded, evaluation, 0, attempt=1, add_label_ids=[slip])
     assert (tapped.result, tapped.label_ids) == ("fail", [slip, timeout])
+
+
+async def test_success_with_timeout_is_refused_and_the_trial_keeps_running(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=600)
+    timeout = evaluation.labels[-1].id
+    await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
+    with pytest.raises(EvaluationError) as refused:
+        await runner.score_trial(
+            seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1, add_label_ids=[timeout])
+        )
+    assert refused.value.error_code == "timeout_label_builtin"
+    # Refused before the stop: the model still drives and records.
+    assert runner.running_trial(evaluation.id) == 0
+    assert session.state().dataset.is_recording
+    scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
+    assert (scored.result, scored.label_ids, scored.ended_by) == ("success", [], "operator")
 
 
 async def test_the_time_limit_does_not_score_a_trial_whose_episode_was_not_saved(

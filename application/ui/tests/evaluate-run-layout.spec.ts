@@ -14,7 +14,7 @@ const LABEL_NAMES = ['Slip', 'Regrasp', 'Wrong box', 'Dropped', 'Human touch', '
 const COLORS = ['blue', 'orange', 'purple', 'teal', 'red', 'green', 'yellow'] as const;
 const KEYS = ['d', 'g', 'w', 'x', 'h', 'o', 'c'];
 
-/** Eight labels: seven of the operator's (with keys) and Timeout. */
+/** Eight labels: seven of the operator's (with keys) and Timeout, which the run screen never offers as a chip. */
 const LABELS = [
     ...LABEL_NAMES.map((name, index) => ({
         id: `label-${index}`,
@@ -90,7 +90,7 @@ const sessionState = (running: boolean): SchemaSessionState => ({
 
 for (const running of [true, false]) {
     const phase = running ? 'running' : 'reset';
-    test(`run screen at 1440x900 keeps S, F, Abort, the saved trial and 8 labels in view (${phase})`, async ({
+    test(`run screen at 1440x900 keeps S, F, Abort, the saved trial and 7 labels in view, no Timeout chip (${phase})`, async ({
         page,
         network,
     }, testInfo) => {
@@ -151,15 +151,12 @@ for (const running of [true, false]) {
         await inView('Abort', abort);
         await inView('#02 saved · Edit / note', page.getByRole('button', { name: 'Edit / note: trial 02' }));
         if (running) {
-            // While a trial runs, every label is one tap away.
-            for (const name of [...LABEL_NAMES, 'Timeout']) {
-                await inView(
-                    name,
-                    page
-                        .getByRole('region', { name: 'End the trial' })
-                        .getByRole('button', { name: new RegExp(`^${name}`) })
-                );
+            // While a trial runs, every label is one tap away; Timeout is not: only the time limit adds it.
+            const region = page.getByRole('region', { name: 'End the trial' });
+            for (const name of LABEL_NAMES) {
+                await inView(name, region.getByRole('button', { name: new RegExp(`^${name}`) }));
             }
+            await expect(region.getByRole('button', { name: /^Timeout/ })).toHaveCount(0);
         }
         // Nothing scrolls the page to reach them.
         expect(await page.evaluate(() => document.scrollingElement?.scrollTop ?? 0)).toBe(0);

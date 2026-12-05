@@ -19,7 +19,7 @@ import { SchemaEvaluation, SchemaEvaluationTrial } from '../../api/openapi-spec'
 import { useProjectId } from '../projects/use-project';
 import { errorMessage, evaluationInvalidates } from './api';
 import { LabelChip } from './label-chip';
-import { TrialResult } from './labels';
+import { editableLabels, TrialResult } from './labels';
 import { trialModel, trialNumber, trialScene } from './run/trial-phase';
 
 import shared from './evaluations.module.css';
@@ -31,7 +31,7 @@ const RESULT = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{i
  * current", even if a newer trial is saved meanwhile. Saving is one request for that attempt: the result, the labels
  * the operator put on or took off (never a snapshot, so a label the server added meanwhile, Timeout, stays) and the
  * note if it changed; it applies whole or not at all. A failed save keeps what was typed, and a retry sends what the
- * dialog shows then.
+ * dialog shows then. Timeout is offered only to take it off a trial the time limit ended (only the time limit adds it).
  */
 export const TrialEditorDialog = ({
     evaluation,
@@ -110,7 +110,7 @@ export const TrialEditorDialog = ({
                 <div className={shared.editorSection} role='group' aria-label='Labels'>
                     <Text UNSAFE_className={shared.editorLabel}>Labels</Text>
                     <div className={shared.chips}>
-                        {evaluation.labels.map((label) => (
+                        {editableLabels(evaluation, trial).map((label) => (
                             <LabelChip
                                 key={label.id}
                                 label={label}

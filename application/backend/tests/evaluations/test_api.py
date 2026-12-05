@@ -11,14 +11,25 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
 from api.dependencies import get_evaluation_runner, get_robot_simulation_service
 from db.engine import get_async_db_session
+from db.schema import EvaluationTrialDB
+from exceptions import EvaluationError
 from main import app
 from repositories.evaluation_repo import EvaluationRepository
 from runtime_session.registry import RuntimeSessionRegistry
-from schemas.evaluation import EvaluationCreate, EvaluationLabel, EvaluationModel, LabelWrite, Scene, SceneSetWrite
+from schemas.evaluation import (
+    EvaluationCreate,
+    EvaluationLabel,
+    EvaluationModel,
+    LabelWrite,
+    Scene,
+    SceneSetWrite,
+    TrialScore,
+)
 from services.dataset_service import DatasetService
 from services.evaluation_runner import EvaluationRunner
 from services.evaluation_service import EvaluationService, scene_photo_dir
@@ -227,6 +238,83 @@ def test_scoring_needs_a_trial_that_ran_and_the_evaluations_own_labels(client: T
     assert client.post(f"{trials}/0/stop").json()["error_code"] == "trial_not_running"
     started = client.post(f"{trials}/0/start", json={"session_id": "gone"})
     assert started.status_code == 404
+
+
+async def test_only_the_time_limit_puts_timeout_on_a_trial(client: TestClient, db, seeded: Seeded) -> None:
+    """Timeout is built in: the operator may take it off a timed-out trial and put it back, never add it elsewhere."""
+    evaluation = _evaluation(client, seeded, _scene_set(client, seeded), labels=[{"name": "Slip"}]).json()
+    slip, timeout = (label["id"] for label in evaluation["labels"])
+    trials = f"/api/projects/{seeded.project_id}/evaluations/{evaluation['id']}/trials"
+    async with db() as session:
+        for index, ended_by in ((0, "operator"), (1, "time_limit"), (2, None)):
+            await session.execute(
+                update(EvaluationTrialDB)
+                .where(EvaluationTrialDB.evaluation_id == evaluation["id"], EvaluationTrialDB.position == index)
+                .values(status="stopped" if ended_by else "running", attempt=1, ended_by=ended_by)
+            )
+        await session.commit()
+
+    # The operator stopped trial 0: Success (or Fail) with Timeout is refused, by any of the three ways to send it.
+    for body in (
+        {"result": "success", "attempt": 1, "add_label_ids": [timeout]},
+        {"result": "fail", "attempt": 1, "label_ids": [slip, timeout]},
+    ):
+        refused = client.post(f"{trials}/0/result", json=body)
+        assert (refused.status_code, refused.json()["error_code"]) == (400, "timeout_label_builtin"), refused.text
+    tapped = client.patch(f"{trials}/0", json={"attempt": 1, "add_label_ids": [timeout]})
+    assert (tapped.status_code, tapped.json()["error_code"]) == (400, "timeout_label_builtin")
+    # Nothing of a refused request applied: the trial is still stopped, unscored, without labels.
+    scored = client.post(f"{trials}/0/result", json={"result": "success", "attempt": 1, "add_label_ids": [slip]})
+    assert scored.status_code == 200, scored.text
+    assert (scored.json()["result"], scored.json()["label_ids"]) == ("success", [slip])
+    # A running trial cannot be tapped with it either: no time limit has ended it.
+    running = client.patch(f"{trials}/2", json={"attempt": 1, "add_label_ids": [timeout]})
+    assert running.json()["error_code"] == "timeout_label_builtin"
+
+    # Trial 1 ran out of time: Timeout can be taken off (a correction) and put back.
+    timed = client.post(f"{trials}/1/result", json={"result": "fail", "attempt": 1, "add_label_ids": [timeout]})
+    assert timed.json()["label_ids"] == [timeout], timed.text
+    removed = client.post(f"{trials}/1/result", json={"result": "success", "attempt": 1, "label_ids": []})
+    assert (removed.json()["result"], removed.json()["label_ids"]) == ("success", [])
+    back = client.patch(f"{trials}/1", json={"attempt": 1, "add_label_ids": [timeout]})
+    assert back.json()["label_ids"] == [timeout], back.text
+
+
+async def test_timeout_is_refused_when_the_trial_was_not_timed_out_by_the_time_of_the_write(
+    db_factory, seeded: Seeded
+) -> None:
+    """The check holds at the write too: a caller holding a stale trial that said "time limit" is refused."""
+    async with db_factory() as db:
+        service = EvaluationService(db)
+        scene_set = await service.create_scene_set(
+            seeded.project_id, SceneSetWrite(name="Spots", scenes=[Scene(id="S1", name="Near", prompt="Pick")])
+        )
+        evaluation = await service.create_evaluation(
+            seeded.project_id,
+            EvaluationCreate(
+                name="Friday",
+                scene_set_id=scene_set.id,
+                models=[EvaluationModel(model_id=seeded.model_ids[0], backend="torch")],
+                dataset_id=seeded.dataset_id,
+            ),
+            ModelService(db),
+            DatasetService(db),
+        )
+        await db.execute(
+            update(EvaluationTrialDB)
+            .where(EvaluationTrialDB.evaluation_id == str(evaluation.id), EvaluationTrialDB.position == 0)
+            .values(status="stopped", attempt=1, ended_by="operator")
+        )
+        await db.commit()
+        timeout = evaluation.labels[-1].id
+        stale = evaluation.trials[0].model_copy(update={"status": "stopped", "attempt": 1, "ended_by": "time_limit"})
+        with pytest.raises(EvaluationError) as refused:
+            await service.trial_scored(
+                seeded.project_id, evaluation, stale, TrialScore(result="fail", attempt=1, add_label_ids=[timeout])
+            )
+        assert refused.value.error_code == "timeout_label_builtin"
+        trial = (await service.get_evaluation(seeded.project_id, evaluation.id)).trials[0]
+        assert (trial.status, trial.result, trial.label_ids) == ("stopped", None, [])
 
 
 def test_labels_belong_to_each_evaluation_and_are_suggested_from_earlier_ones(

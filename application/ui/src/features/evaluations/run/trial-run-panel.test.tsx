@@ -20,6 +20,7 @@ import { render } from '../../../test-utils/render';
 import { Statuses } from '../../runtime-session/runtime-session-provider';
 import { EvaluateMode } from '../evaluate-mode';
 import { EvaluationProvider } from '../evaluation-context';
+import { EditTrialButton } from '../trial-editor';
 import { ScheduleList } from './schedule-list';
 import { derivePhase } from './trial-phase';
 
@@ -341,6 +342,84 @@ describe('TrialRunPanel', () => {
         );
         expect(await screen.findByText('#01 saved · Success · Slip, Regrasp · note')).toBeInTheDocument();
         expect(screen.getByText('Recording episode')).toBeInTheDocument();
+    });
+
+    it('never offers Timeout on the run screen, not even by a key it was given', async () => {
+        useBackend([
+            getMockedEvaluationTrial({ index: 0, status: 'running', attempt: 1, started_at: new Date().toISOString() }),
+        ]);
+        // An evaluation made through the API may give Timeout a key: it still toggles nothing.
+        evaluation = getMockedEvaluation({
+            ...evaluation,
+            labels: evaluation.labels.map((label) => (label.builtin === 'timeout' ? { ...label, key: 't' } : label)),
+        });
+        renderRun();
+
+        const chips = await screen.findByText('Labels · tap without stopping the trial');
+        const group = chips.parentElement as HTMLElement;
+        expect(
+            within(group)
+                .getAllByRole('button')
+                .map((chip) => chip.textContent)
+        ).toEqual(['SlipD', 'Regrasp']);
+        expect(within(group).queryByRole('button', { name: /timeout/i })).not.toBeInTheDocument();
+        await userEvent.keyboard('t');
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(requests).toHaveLength(0);
+    });
+
+    it('offers Timeout in the editor only to take it off a trial the time limit ended', async () => {
+        useBackend([
+            getMockedEvaluationTrial({
+                index: 0,
+                status: 'scored',
+                result: 'success',
+                ended_by: 'operator',
+                attempt: 1,
+                ended_at: new Date().toISOString(),
+            }),
+            getMockedEvaluationTrial({
+                index: 1,
+                status: 'scored',
+                result: 'fail',
+                ended_by: 'time_limit',
+                attempt: 1,
+                label_ids: ['label-timeout'],
+                ended_at: new Date().toISOString(),
+            }),
+            getMockedEvaluationTrial({ index: 2 }),
+        ]);
+        renderRun();
+
+        // Trial 02 ran out of time: Timeout is on, and the operator corrects it away.
+        await userEvent.click(await screen.findByRole('button', { name: 'Edit / note: trial 02' }));
+        const timedOut = await screen.findByRole('dialog');
+        const timeout = within(timedOut).getByRole('button', { name: /timeout/i });
+        expect(timeout).toHaveAttribute('aria-pressed', 'true');
+        await userEvent.click(within(timedOut).getByRole('radio', { name: 'Success' }));
+        await userEvent.click(timeout);
+        await userEvent.click(within(timedOut).getByRole('button', { name: 'Save' }));
+        await waitFor(() =>
+            expect(requests).toEqual([
+                {
+                    path: 'result 1',
+                    body: { result: 'success', attempt: 1, add_label_ids: [], remove_label_ids: ['label-timeout'] },
+                },
+            ])
+        );
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+        // Trial 01, a Success the operator scored, never gets the chip.
+        setTrial(1, { label_ids: [], result: 'success' });
+        const success = trialAt(0);
+        render(<EditTrialButton evaluation={evaluation} trial={success} label='Edit trial 01' />, {
+            route: `/projects/${PROJECT_ID}/evaluate`,
+            path: '/projects/:project_id/evaluate',
+        });
+        await userEvent.click(screen.getByRole('button', { name: 'Edit trial 01: trial 01' }));
+        const scored = await screen.findByRole('dialog');
+        expect(within(scored).getByRole('button', { name: /slip/i })).toBeInTheDocument();
+        expect(within(scored).queryByRole('button', { name: /timeout/i })).not.toBeInTheDocument();
     });
 
     it('ignores held keys and typing in fields', async () => {

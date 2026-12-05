@@ -12,6 +12,26 @@ export const LABEL_COLORS: LabelColor[] = ['blue', 'orange', 'purple', 'teal', '
 /** Every evaluation has this label: the time limit ends a trial as Fail with it. */
 export const TIMEOUT_LABEL = 'Timeout';
 
+/**
+ * Whether the time limit owns ``label``: only it adds Timeout. The run screen never offers it as a chip, and the
+ * editor shows it only to take it off a trial the time limit ended (or put it back there).
+ */
+export const isTimeoutLabel = (label: Pick<SchemaEvaluationLabel, 'builtin'>) => label.builtin === 'timeout';
+
+/** The labels the run screen offers to tap: every label of the evaluation but Timeout. */
+export const tappableLabels = (evaluation: SchemaEvaluation) =>
+    evaluation.labels.filter((label) => !isTimeoutLabel(label));
+
+/**
+ * The labels the editor offers for ``trial``: Timeout only when the trial carries it or the time limit ended it,
+ * so an operator can correct it away (and undo that) but never put it on a Success or an operator's Fail.
+ */
+export const editableLabels = (evaluation: SchemaEvaluation, trial: SchemaEvaluationTrial) =>
+    evaluation.labels.filter(
+        (label) =>
+            !isTimeoutLabel(label) || trial.ended_by === 'time_limit' || (trial.label_ids ?? []).includes(label.id)
+    );
+
 /** The labels the "Pick and place" preset adds, with their default keys (Timeout is always there). */
 export const PICK_AND_PLACE: { name: string; key: string }[] = [
     { name: 'Wrong box', key: 'w' },

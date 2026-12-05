@@ -36,6 +36,8 @@ class TrialWrite:
     notes: str | None = None
     not_interrupted: bool = False
     finish_when_scored: bool = False
+    ended_by: str | None = None
+    """Applies only if the trial ended this way (the time limit, for a write that adds Timeout)."""
 
 
 class SceneSetRepository(ProjectBaseRepository[SceneSet, SceneSetDB]):
@@ -164,6 +166,8 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
                     EvaluationTrialDB.ended_by != "session_closed",
                 )
             )
+        if write.ended_by is not None:
+            guard.append(EvaluationTrialDB.ended_by == write.ended_by)
         sets: dict[str, Any] = dict(write.values)
         if write.notes is not None:
             sets["notes"] = write.notes

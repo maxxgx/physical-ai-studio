@@ -54,7 +54,7 @@ from schemas.runtime_session import (
     TeleopControlConfig,
 )
 from services.dataset_service import DatasetService
-from services.evaluation_service import EvaluationService, check_label_ids
+from services.evaluation_service import EvaluationService, check_label_ids, check_timeout_not_added
 from services.scene_reset import capture_start, follower_joints, move_follower, reset_simulation_objects
 from workers.dataset_worker import RecordingStatus
 
@@ -575,6 +575,8 @@ class EvaluationRunner:
             check_label_ids(evaluation, [*(score.label_ids or []), *score.add_label_ids, *score.remove_label_ids])
             if score.attempt != trial.attempt:
                 raise EvaluationService._refusal(trial, score.attempt)
+            # Before a running trial is stopped: a refused score never stops it, and the operator's stop is no timeout.
+            check_timeout_not_added(evaluation, trial, label_ids=score.label_ids, add_label_ids=score.add_label_ids)
             if score.result is None and trial.status != "scored":
                 raise EvaluationError(
                     f"Trial {trial.index} has no result yet: send Success or Fail.",
