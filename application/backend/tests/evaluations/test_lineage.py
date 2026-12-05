@@ -203,6 +203,8 @@ def test_an_evaluation_of_another_project_is_not_found(client, seeded, family) -
         f"/api/projects/{seeded.other_project_id}/models/lineage", params={"evaluation_id": friday["id"]}
     )
     assert response.status_code == 404
+    # The UI reads this code to refresh its list of evaluations and fall back (lineage-view.tsx).
+    assert response.json()["error_code"] == "Evaluation_not_found"
 
 
 def _set_parent(client: TestClient, model_id: UUID, parent: UUID | None) -> Any:

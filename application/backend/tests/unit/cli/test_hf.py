@@ -1016,24 +1016,50 @@ def test_model_import_refuses_a_parent_of_another_policy(environment):
     assert not env.hub.downloaded
 
 
-def test_a_parent_deleted_at_registration_is_dropped_without_a_foreign_key_error(environment, monkeypatch):
-    """The parent goes right before the insert: registration rechecks it under the write lock."""
+def test_a_parent_cannot_be_deleted_between_the_check_and_the_insert(environment):
+    """Another connection deletes the parent just as the model row is inserted, after registration read the parent.
+
+    Registration holds the database's write lock from before it reads the parent, so that delete waits (here: gives
+    up) and the stored parent id never dangles. Without the lock the delete lands and the row points at nothing.
+    """
+    import sqlite3
+
+    from sqlalchemy import event
+
     env = environment
     parent = _add_model(env)
     env.hub.repos["owner/model"] = model_files()
-    original = storage.register_model_import
+    attempts = []
 
-    async def delete_then_register(state, destination, inspection):
-        async with env.sessions() as session:
-            await session.delete(await session.get(ModelDB, parent))
-            await session.commit()
-        return await original(state, destination, inspection)
+    def delete_parent_elsewhere(_mapper, _connection, target):
+        if target.id == parent:
+            return
+        other = sqlite3.connect(env.tmp / "test.db", timeout=0.2)
+        try:
+            other.execute("DELETE FROM models WHERE id = ?", (parent,))
+            other.commit()
+            attempts.append("deleted")
+        except sqlite3.OperationalError as error:  # database is locked
+            attempts.append(str(error))
+        finally:
+            other.close()
 
-    monkeypatch.setattr(storage, "register_model_import", delete_then_register)
-    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
-    result = invoke(*common, "--parent", parent, "--json")
+    event.listen(ModelDB, "before_insert", delete_parent_elsewhere)
+    try:
+        common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+        result = invoke(*common, "--parent", parent, "--json")
+    finally:
+        event.remove(ModelDB, "before_insert", delete_parent_elsewhere)
+
     assert result.exit_code == 0, result.output
-    assert _imported_parent(env, json.loads(result.stdout)["id"]) is None
+    assert attempts == ["database is locked"]
+    stored = _imported_parent(env, json.loads(result.stdout)["id"])
+
+    async def exists(model_id):
+        async with env.sessions() as session:
+            return await session.get(ModelDB, model_id) is not None
+
+    assert stored == parent and asyncio.run(exists(stored))  # the parent is there, and the link points at it
 
 
 def test_a_resumed_import_keeps_its_parent(environment):
