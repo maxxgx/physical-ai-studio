@@ -851,3 +851,120 @@ async def test_a_control_switch_discards_an_episode_the_session_status_does_not_
     with pytest.raises(BusRequestError) as nothing_open:
         await _save(session)
     assert nothing_open.value.error_code == "no_episode"
+
+
+async def test_a_late_rollback_never_discards_the_episode_that_replaced_it(
+    new_session, fake_cameras, fake_worker, monkeypatch
+) -> None:
+    """Start A opens, its answer is held; a switch discards A and start B opens. A's rollback names A's token, so
+    the worker refuses it and B records on. Neither start named an episode (a manual Start names none)."""
+    dataset = _dataset()
+    session = await new_session()
+    await session.load_environment(make_environment())
+    await session.load_dataset(dataset)
+    await session.set_control(TeleopControlConfig())
+
+    answered = asyncio.Event()
+    release = asyncio.Event()
+    original = session.bus.request_in_loop
+    held: list[RecordingStatus] = []
+
+    async def hold_the_first_answer(key, *args, **kwargs):
+        status = await original(key, *args, **kwargs)
+        if key == dataset_worker.START and not held:
+            held.append(status)
+            answered.set()
+            await release.wait()
+        return status
+
+    monkeypatch.setattr(session.bus, "request_in_loop", hold_the_first_answer)
+    start_a = asyncio.create_task(session.start_episode(StartEpisodeCommand(request_id="", task="A")))
+    await answered.wait()  # the worker has opened A
+    await session.set_control(TeleopControlConfig())  # a new teleop control: the switch discards A
+    started_b = await session.start_episode(StartEpisodeCommand(request_id="", task="B"))
+    assert started_b.is_recording and started_b.start_token not in {None, held[0].start_token}
+    release.set()
+
+    with pytest.raises(RuntimeSessionCommandError) as refused:
+        await start_a
+    assert refused.value.error_code == "control_changed"
+    await asyncio.sleep(0.3)  # B records frames
+    assert (await _save(session)).episodes_recorded == 1  # B was still open: A's rollback did not touch it
+
+
+async def test_a_start_answered_while_the_new_control_loads_is_undone(
+    new_session, fake_cameras, fake_worker, monkeypatch
+) -> None:
+    """The switch's discard finds nothing open; the start opens and is answered while the new control is still
+    loading, so the control slot is empty on both of the start's reads. The fence still catches it."""
+    dataset = _dataset()
+    log = Path(dataset.path) / "recording.jsonl"
+    session = await new_session()
+    await session.load_environment(make_environment())
+    await session.load_dataset(dataset)
+
+    loading = asyncio.Event()
+    loaded = asyncio.Event()
+    slot_load = session._control.load
+
+    async def slow_load(manager):
+        loading.set()
+        await loaded.wait()
+        return await slot_load(manager)
+
+    monkeypatch.setattr(session._control, "load", slow_load)
+    start_asked = asyncio.Event()
+    answer = asyncio.Event()
+    original = session.bus.request_in_loop
+
+    async def answer_mid_load(key, *args, **kwargs):
+        if key == dataset_worker.START:
+            start_asked.set()
+            await loading.wait()  # the worker opens the episode only once the new control is loading
+            status = await original(key, *args, **kwargs)
+            answer.set()
+            return status
+        return await original(key, *args, **kwargs)
+
+    monkeypatch.setattr(session.bus, "request_in_loop", answer_mid_load)
+    start = asyncio.create_task(session.start_episode(StartEpisodeCommand(request_id="", task="pick")))
+    await start_asked.wait()
+    switch = asyncio.create_task(session.set_control(TeleopControlConfig()))
+    await answer.wait()
+    try:
+        assert session._control.value is None  # answered before the new control finished loading
+        with pytest.raises(RuntimeSessionCommandError) as refused:
+            await start
+        assert refused.value.error_code == "control_changed"
+    finally:
+        loaded.set()  # let the switch finish whatever happened, so the session can close
+        await switch
+    with pytest.raises(BusRequestError) as nothing_open:
+        await _save(session)
+    assert nothing_open.value.error_code == "no_episode"
+    await session.unload_dataset()
+    assert not [event for event in recording_log(log) if event["event"] == "save"]
+
+
+async def test_no_episode_starts_while_the_control_changes(new_session, fake_cameras, fake_worker, monkeypatch) -> None:
+    session = await new_session()
+    await session.load_environment(make_environment())
+    await session.load_dataset(_dataset())
+    loaded = asyncio.Event()
+    slot_load = session._control.load
+
+    async def slow_load(manager):
+        await loaded.wait()
+        return await slot_load(manager)
+
+    monkeypatch.setattr(session._control, "load", slow_load)
+    switch = asyncio.create_task(session.set_control(TeleopControlConfig()))
+    try:
+        await _until(lambda: session._control_fence.active > 0)
+        with pytest.raises(RuntimeSessionCommandError) as refused:
+            await session.start_episode(StartEpisodeCommand(request_id="", task="pick"))
+        assert refused.value.error_code == "control_changing"
+    finally:
+        loaded.set()
+        await switch
+    assert (await _start(session, "pick")).is_recording

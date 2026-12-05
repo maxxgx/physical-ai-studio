@@ -102,6 +102,7 @@ from workers.robot_worker import RobotWorker
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from contextlib import AbstractAsyncContextManager
     from uuid import UUID
 
     import httpx
@@ -167,6 +168,44 @@ class LoadedEnvironment:
     """The follower's type, which a new dataset records."""
 
 
+class _ControlFence:
+    """Control transitions under way, and a count bumped as each begins and ends.
+
+    An episode start reads both before it asks the worker and again once the worker answers: a transition that
+    overlapped any of that means the episode may be tagged with a control it does not have.
+    """
+
+    def __init__(self) -> None:
+        self.active = 0
+        self.generation = 0
+
+    @contextmanager
+    def changing(self) -> Iterator[None]:
+        self.active += 1
+        self.generation += 1
+        try:
+            yield
+        finally:
+            self.active -= 1
+            self.generation += 1
+
+
+class _FencedSlot[T](Slot[T]):
+    """The control's slot: every load and unload is a control transition (``_ControlFence``)."""
+
+    def __init__(self, name: str, fence: _ControlFence) -> None:
+        super().__init__(name)
+        self._fence = fence
+
+    async def load(self, manager: AbstractAsyncContextManager[T]) -> T:
+        with self._fence.changing():
+            return await super().load(manager)
+
+    async def unload(self) -> None:
+        with self._fence.changing():
+            await super().unload()
+
+
 class RuntimeSession:
     def __init__(
         self,
@@ -192,7 +231,8 @@ class RuntimeSession:
         self._robot_factory = robot_factory
         self._lock = asyncio.Lock()
         self._environment: Slot[LoadedEnvironment] = Slot("environment")
-        self._control: Slot[Control] = Slot("control")
+        self._control_fence = _ControlFence()
+        self._control: Slot[Control] = _FencedSlot("control", self._control_fence)
         """Uses the environment's store and leader, so it is unloaded before the environment."""
         self._dataset: Slot[Recording] = Slot("dataset")
         """Records the store, so it is unloaded before the store is replaced."""
@@ -565,16 +605,17 @@ class RuntimeSession:
 
     async def _switch_control(self, environment: Environment, config: ControlConfig | None) -> None:
         """Hold the lock. One control at a time, by construction: the old one is joined before the next starts."""
-        await self._stop_autopilot("The control was switched.")
-        # An episode records one way of driving the follower; a switch mid-episode would mix two.
-        await self._stop_recording()
-        await self._control.unload()
-        # Hold: the follower stays where it is now, not where the old control last pointed it.
-        _hold(environment.store)
-        if config is not None:
-            await self._control.load(self._watched_control(config, environment))
-            # Which task and settings a run used, for anyone reading the log afterwards.
-            logger.info("Session {} switched to {} control: {}", self.id, config.type, _describe_control(config))
+        with self._control_fence.changing():
+            await self._stop_autopilot("The control was switched.")
+            # An episode records one way of driving the follower; a switch mid-episode would mix two.
+            await self._stop_recording()
+            await self._control.unload()
+            # Hold: the follower stays where it is now, not where the old control last pointed it.
+            _hold(environment.store)
+            if config is not None:
+                await self._control.load(self._watched_control(config, environment))
+                # Which task and settings a run used, for anyone reading the log afterwards.
+                logger.info("Session {} switched to {} control: {}", self.id, config.type, _describe_control(config))
 
     @asynccontextmanager
     async def _watched_control(self, config: ControlConfig, environment: Environment) -> AsyncIterator[Control]:
@@ -653,14 +694,15 @@ class RuntimeSession:
                 raise RuntimeSessionCommandError(str(error), error_code="autopilot_refused") from error
             control = await recording.open()
             self._autopilot_shown = recording
-            await self._control.unload()
-            _hold(loaded.environment.store)
-            try:
-                await self._control.load(self._autopilot_control(control))
-            except Exception:
-                await recording.abandon()
-                self._emit(StateMessage(data=self.state()))
-                raise
+            with self._control_fence.changing():
+                await self._control.unload()
+                _hold(loaded.environment.store)
+                try:
+                    await self._control.load(self._autopilot_control(control))
+                except Exception:
+                    await recording.abandon()
+                    self._emit(StateMessage(data=self.state()))
+                    raise
             self._autopilot = recording
             recording.start(self._on_autopilot_end)
             name = description.robot_names.get(description.follower.robot_id)
@@ -1087,8 +1129,14 @@ class RuntimeSession:
                 error_code="environment_failed",
             )
         # The control the episode is tagged with. Not sampled under the session's lock, which stopping autopilot
-        # recording holds while that recording may be starting an episode of its own. A switch meanwhile is caught
-        # below.
+        # recording holds while that recording may be starting an episode of its own. The control fence covers the
+        # whole of every transition instead: none may be under way now, and none may overlap the start.
+        fence = self._control_fence
+        if fence.active:
+            raise RuntimeSessionCommandError(
+                "The control is changing. Start the episode once it has.", error_code="control_changing"
+            )
+        generation = fence.generation
         control = self._control.value
         tagged = dataset_rpc.StartTaggedEpisode(**command.model_dump(), kind=self._episode_kind(control))
         try:
@@ -1107,19 +1155,23 @@ class RuntimeSession:
             raise RuntimeSessionCommandError(
                 "start_episode did not finish in time", error_code="command_timeout"
             ) from error
-        if self._control.value is not control:
-            # The control switched while the worker opened the episode: the switch's discard may have come before
-            # the episode opened, and the episode would be tagged with the control it no longer has.
-            await self._discard_open_episode(command)
+        if fence.active or fence.generation != generation:
+            # A control transition overlapped the start: its discard may have come before the episode opened, or the
+            # new control is still loading, and the episode would carry a control it does not have. Undo exactly
+            # this start: by its token, so a later episode that replaced it is never touched.
+            await self._discard_started_episode(command, status.start_token)
             raise RuntimeSessionCommandError(
                 "The control changed while the episode started, so it was not recorded. Start it again.",
                 error_code="control_changed",
             )
         return status
 
-    async def _discard_open_episode(self, command: StartEpisodeCommand) -> None:
-        """Discard the episode ``command`` opened, if it is still the open one."""
-        discard = DiscardEpisodeCommand(request_id="", dataset_id=command.dataset_id, episode_id=command.episode_id)
+    async def _discard_started_episode(self, command: StartEpisodeCommand, token: str | None) -> None:
+        """Discard the episode the start with ``token`` opened, only if it is still the open one."""
+        if token is None:  # the worker opened nothing it can name: nothing of this start to undo
+            logger.warning("Session {} got no start token back; nothing to roll back", self.id)
+            return
+        discard = dataset_rpc.DiscardStartedEpisode(request_id="", dataset_id=command.dataset_id, start_token=token)
         try:
             await self.bus.request(command_key("discard_episode"), discard, RecordingStatus, timeout=5.0)
         except BusRequestError as error:
@@ -1131,8 +1183,8 @@ class RuntimeSession:
     def _episode_kind(self, control: Control | None) -> EpisodeKind:
         """How an episode starting under ``control`` is recorded: on which robot, and what drives it.
 
-        A control switch discards the open episode (``_switch_control``), and a switch during the start discards
-        it there (``start_episode``), so the control at the start holds for the whole episode.
+        A control switch discards the open episode (``_switch_control``), and a start that overlaps any control
+        transition is undone (``start_episode``), so the control at the start holds for the whole episode.
         """
         loaded = self._environment.value
         return EpisodeKind(

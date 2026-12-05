@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from loguru import logger
 from pydantic import BaseModel
@@ -69,6 +70,15 @@ class StartTaggedEpisode(StartEpisodeCommand):
     kind: EpisodeKind | None = None
 
 
+class DiscardStartedEpisode(DiscardEpisodeCommand):
+    """``discard_episode`` with the token of the start it undoes: refused unless that start's episode is still open.
+
+    Clients that named no episode would otherwise discard whichever episode is open by then, maybe another one.
+    """
+
+    start_token: str | None = None
+
+
 class RecordingStatus(BaseModel):
     is_recording: bool
     episodes_recorded: int
@@ -79,6 +89,8 @@ class RecordingStatus(BaseModel):
     """The open episode's id, as its client named it."""
     frames: int = 0
     """Frames in the open episode."""
+    start_token: str | None = None
+    """Unique to the start that opened the open episode, made by the worker; a rollback names it."""
 
 
 @dataclass
@@ -94,6 +106,8 @@ class Recorder:
     episode_id: str | None = None
     """What the client that started the open episode calls it; ending another one by name is refused."""
     task: str | None = None
+    start_token: str | None = None
+    """Made fresh by every start that opens an episode (see ``DiscardStartedEpisode``)."""
     kind: EpisodeKind | None = None
     """How the open episode is recorded, as the session said when it started; saved as the episode's tag."""
     episodes_recorded: int = 0
@@ -113,6 +127,7 @@ class Recorder:
             episodes_recorded=self.episodes_recorded,
             episode_id=self.episode_id if self._open else None,
             frames=self.frames if self._open else 0,
+            start_token=self.start_token if self._open else None,
         )
 
     def _check_dataset(self, request: StartEpisodeCommand | SaveEpisodeCommand | DiscardEpisodeCommand) -> None:
@@ -124,6 +139,11 @@ class Recorder:
     def _check_episode(self, request: SaveEpisodeCommand | DiscardEpisodeCommand) -> None:
         self._check_dataset(request)
         if request.episode_id is not None and (not self._open or request.episode_id != self.episode_id):
+            raise RuntimeSessionCommandError(
+                "The episode this command was for is no longer being recorded.", error_code="episode_changed"
+            )
+        token = request.start_token if isinstance(request, DiscardStartedEpisode) else None
+        if token is not None and (not self._open or token != self.start_token):
             raise RuntimeSessionCommandError(
                 "The episode this command was for is no longer being recorded.", error_code="episode_changed"
             )
@@ -152,6 +172,7 @@ class Recorder:
         self.task, self._open, self.frames = request.task, True, 0
         self.episode_id = request.episode_id
         self.kind = request.kind if isinstance(request, StartTaggedEpisode) else None
+        self.start_token = uuid4().hex
         return self._changed()
 
     def _free(self) -> int | None:
@@ -328,7 +349,7 @@ class DatasetWorker(ProcessWorker[Recorder]):
                     bus.serve(STATUS, Empty, recorder.status)
                     bus.serve(START, StartTaggedEpisode, recorder.start)
                     bus.serve(command_key("save_episode"), SaveEpisodeCommand, recorder.save)
-                    bus.serve(command_key("discard_episode"), DiscardEpisodeCommand, recorder.discard)
+                    bus.serve(command_key("discard_episode"), DiscardStartedEpisode, recorder.discard)
                     yield recorder
                 finally:
                     recorder.finish()
