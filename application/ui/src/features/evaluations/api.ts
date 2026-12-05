@@ -47,6 +47,8 @@ export const evaluationInvalidates = (project_id: string, evaluation_id: string)
     ['get', EVALUATION, { params: { path: { project_id, evaluation_id } } }],
     ['get', RESULTS, { params: { path: { project_id, evaluation_id } } }],
     ['get', EVALUATIONS, { params: { path: { project_id } } }],
+    // The lineage shows an evaluation's scores: every one of its views (a partial key, any evaluation_id).
+    ['get', '/api/projects/{project_id}/models/lineage', { params: { path: { project_id } } }],
 ];
 
 export const sceneSetInvalidates = (project_id: string): QueryKey<paths>[] => [

@@ -56,9 +56,9 @@ export const scoreText = (node: SchemaLineageNode): string => {
 
 const mixText = (mix: SchemaDataMix | null | undefined) =>
     mix
-        ? `${mix.total} episodes (${mix.source}): ` +
+        ? `${mix.total} episodes in its ${mix.source === 'snapshot' ? 'training snapshot' : 'linked dataset now'}: ` +
           MIX_PARTS.map((part) => `${part.label.toLowerCase()} ${mix[part.key] ?? 0}`).join(', ')
-        : 'no dataset on disk';
+        : 'not available (no dataset on disk, or its metadata or episode tags cannot be read)';
 
 const tooltip = (node: SchemaLineageNode, evaluationName: string | null) =>
     [

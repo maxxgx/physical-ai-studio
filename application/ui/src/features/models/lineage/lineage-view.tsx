@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 
-import { DialogContainer, Item, Loading, Picker } from '@geti-ui/ui';
+import { Button, DialogContainer, Flex, Item, Loading, Picker } from '@geti-ui/ui';
 
 import { $api } from '../../../api/client';
+import { getApiErrorMessage } from '../../../api/errors';
 import { SchemaEvaluationSummary } from '../../../api/openapi-spec';
 import { useEvaluations } from '../../evaluations/api';
 import { useProjectId } from '../../projects/use-project';
+import { InlineAlert } from '../../robots/setup-wizard/shared/inline-alert';
 import { LineageTree, MIX_PARTS } from './lineage-tree';
 import { SetParentDialog } from './set-parent-dialog';
 
@@ -49,13 +51,17 @@ export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
     const evaluationsQuery = useEvaluations(project_id);
     const evaluations = useMemo(() => newestFirst(evaluationsQuery.data ?? []), [evaluationsQuery.data]);
     const [picked, setPicked] = useState<string | null>(null);
-    const evaluationId = picked === null ? defaultEvaluationId(evaluations) : picked === NO_EVALUATION ? null : picked;
+    // A picked evaluation that was deleted since falls back to the default, rather than a request that 404s.
+    const pickedExists = picked === NO_EVALUATION || evaluations.some((evaluation) => evaluation.id === picked);
+    const evaluationId =
+        picked === null || !pickedExists ? defaultEvaluationId(evaluations) : picked === NO_EVALUATION ? null : picked;
 
     const lineageQuery = $api.useQuery(
         'get',
         LINEAGE,
         { params: { path: { project_id }, query: evaluationId ? { evaluation_id: evaluationId } : {} } },
-        { enabled: !evaluationsQuery.isPending }
+        // Scores change as trials are scored, models come and go: read it again whenever the view shows.
+        { enabled: !evaluationsQuery.isPending, staleTime: 0 }
     );
     const modelsQuery = $api.useQuery('get', '/api/projects/{project_id}/models', {
         params: { path: { project_id } },
@@ -91,7 +97,24 @@ export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
                         : 'Pick an evaluation to put its scores on the models.'}
                 </span>
             </div>
-            {lineage === null ? (
+            {lineageQuery.isError || evaluationsQuery.isError ? (
+                <Flex direction='column' alignItems='start' gap='size-150' data-testid='lineage-error'>
+                    <InlineAlert variant='error'>
+                        {`The lineage could not be loaded: ${
+                            getApiErrorMessage(lineageQuery.error ?? evaluationsQuery.error) ?? 'the request failed.'
+                        }`}
+                    </InlineAlert>
+                    <Button
+                        variant='secondary'
+                        onPress={() => {
+                            void evaluationsQuery.refetch();
+                            void lineageQuery.refetch();
+                        }}
+                    >
+                        Retry
+                    </Button>
+                </Flex>
+            ) : lineage === null ? (
                 <Loading mode='inline' />
             ) : (
                 <LineageTree
@@ -109,7 +132,10 @@ export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
                         {part.label}
                     </span>
                 ))}
-                <span>Bar: episodes of the dataset (or snapshot) each model was trained on</span>
+                <span>
+                    Bar: episodes of the model&apos;s training snapshot (validation included) or linked dataset now, by
+                    how they were recorded; not what it trained on
+                </span>
                 <span>Edge: child&apos;s dataset · training steps, thicker = more steps, dashed = imported</span>
             </div>
             <DialogContainer onDismiss={() => setParentFor(null)}>

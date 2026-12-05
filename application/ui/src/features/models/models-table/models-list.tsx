@@ -37,7 +37,10 @@ export const ModelsList = ({ models, jobs, focusModelId, onRetrain, onViewLogs, 
     const { project_id } = useProjectId();
     const deleteModelMutation = $api.useMutation('delete', '/api/models/{model_id}', {
         meta: {
-            invalidates: [['get', '/api/projects/{project_id}/models', { params: { path: { project_id } } }]],
+            invalidates: [
+                ['get', '/api/projects/{project_id}/models', { params: { path: { project_id } } }],
+                ['get', '/api/projects/{project_id}/models/lineage', { params: { path: { project_id } } }],
+            ],
         },
     });
 

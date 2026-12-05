@@ -14,6 +14,11 @@ export const RenameModelDialog = ({ model, close }: { model: SchemaModel; close:
             invalidates: [
                 ['get', '/api/models/{model_id}', { params: { path: { model_id: model.id! } } }],
                 ['get', '/api/projects/{project_id}/models', { params: { path: { project_id: model.project_id } } }],
+                [
+                    'get',
+                    '/api/projects/{project_id}/models/lineage',
+                    { params: { path: { project_id: model.project_id } } },
+                ],
             ],
         },
         onSuccess: close,

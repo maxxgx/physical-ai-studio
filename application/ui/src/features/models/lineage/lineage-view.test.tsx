@@ -5,6 +5,7 @@ import { HttpResponse } from 'msw';
 
 import { http } from '../../../api/utils';
 import { server } from '../../../msw-node-setup';
+import { createQueryClient } from '../../../query-client/query-client';
 import {
     getMockedLineage,
     LINEAGE_MODEL_IDS as ID,
@@ -12,6 +13,7 @@ import {
     LINEAGE_MODELS,
 } from '../../../test-utils/mocks/mock-lineage';
 import { render } from '../../../test-utils/render';
+import { evaluationInvalidates } from '../../evaluations/api';
 import { defaultEvaluationId, LineageView } from './lineage-view';
 
 const chip = (name: string) =>
@@ -31,10 +33,11 @@ const mockApi = () => {
     return asked;
 };
 
-const renderView = (onOpen = rs.fn()) =>
+const renderView = (onOpen = rs.fn(), queryClient = createQueryClient()) =>
     render(<LineageView onOpen={onOpen} />, {
         route: '/projects/project-1/models',
         path: '/projects/:project_id/models',
+        queryClient,
     });
 
 describe('defaultEvaluationId', () => {
@@ -140,5 +143,70 @@ describe('LineageView', () => {
         await user.click(within(dialog).getByRole('button', { name: 'Save' }));
 
         await waitFor(() => expect(body).toEqual({ model_id: ID['real 11-20 hf'], parent_model_id: ID['real demos'] }));
+    });
+
+    it('shows why the lineage did not load, and loads it on Retry', async () => {
+        const user = userEvent.setup();
+        mockApi();
+        let fail = true;
+        server.use(
+            http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
+                fail
+                    ? HttpResponse.json({ message: 'database is locked', error_code: 'boom' } as never, { status: 500 })
+                    : HttpResponse.json(getMockedLineage(new URL(request.url).searchParams.get('evaluation_id')))
+            )
+        );
+        renderView();
+
+        expect(await screen.findByText(/The lineage could not be loaded: database is locked/)).toBeInTheDocument();
+        fail = false;
+        await user.click(screen.getByRole('button', { name: 'Retry' }));
+        expect(await screen.findByTestId(`lineage-node-${ID['sim r17']}`)).toBeInTheDocument();
+        expect(screen.queryByTestId('lineage-error')).not.toBeInTheDocument();
+    });
+
+    it('falls back to the default evaluation when the picked one is deleted', async () => {
+        const user = userEvent.setup();
+        let evaluations = LINEAGE_EVALUATIONS;
+        const asked = mockApi();
+        server.use(http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(evaluations)));
+        const queryClient = createQueryClient();
+        renderView(rs.fn(), queryClient);
+        await screen.findByTestId(`lineage-node-${ID['sim r20']}`);
+        await user.click(screen.getByRole('button', { name: /Scores from/ }));
+        await user.click(await screen.findByRole('option', { name: /Sim · 30 seeds/ }));
+        await waitFor(() => expect(chip('sim r20')).toBe('26/30 · 87%'));
+
+        evaluations = LINEAGE_EVALUATIONS.filter((evaluation) => evaluation.id !== 'evaluation-sim-30');
+        await queryClient.invalidateQueries({ queryKey: ['get', '/api/projects/{project_id}/evaluations'] });
+
+        await waitFor(() => expect(chip('r17 + dagger')).toBe('8/10 · 80%'));
+        expect(chip('sim r20')).toBe('—');
+        expect(asked.at(-1)).toBe('evaluation-real-1113');
+        expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Real robot · Nov 13');
+    });
+
+    it('is read again when a trial is scored', async () => {
+        mockApi();
+        const queryClient = createQueryClient();
+        renderView(rs.fn(), queryClient);
+        await screen.findByTestId(`lineage-node-${ID['sim r17']}`);
+        const lineage = () =>
+            queryClient.getQueryCache().findAll({ queryKey: ['get', '/api/projects/{project_id}/models/lineage'] });
+        expect(lineage().length).toBeGreaterThan(0);
+
+        for (const queryKey of evaluationInvalidates('project-1', 'evaluation-real-1113')) {
+            await queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
+        }
+        // Every view of it, whichever evaluation it was scored from.
+        expect(lineage().every((query) => query.state.isInvalidated)).toBe(true);
+    });
+
+    it('calls the bar a composition, not what the model trained on', async () => {
+        mockApi();
+        renderView();
+        await screen.findByTestId(`lineage-node-${ID['sim r17']}`);
+        expect(screen.getByText(/training snapshot \(validation included\) or linked dataset now/)).toBeInTheDocument();
+        expect(screen.getByText(/not what it trained on/)).toBeInTheDocument();
     });
 });
