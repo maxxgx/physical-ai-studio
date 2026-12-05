@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { Button, DialogContainer, Flex, Item, Loading, Picker } from '@geti-ui/ui';
 
@@ -19,6 +19,12 @@ const NO_EVALUATION = 'none';
 
 const newestFirst = (evaluations: readonly SchemaEvaluationSummary[]) =>
     evaluations.toSorted((a, b) => new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime());
+
+/** The backend's 404 for an evaluation id it does not have (``ResourceNotFoundError``: "Evaluation_not_found"). */
+const isEvaluationNotFound = (error: unknown) => {
+    const code = typeof error === 'object' && error !== null ? (error as { error_code?: unknown }).error_code : null;
+    return typeof code === 'string' && code.toLowerCase() === 'evaluation_not_found';
+};
 
 /** The latest evaluation that compares at least two models, else the latest; null without any. */
 export const defaultEvaluationId = (evaluations: readonly SchemaEvaluationSummary[]): string | null => {
@@ -63,6 +69,17 @@ export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
         // Scores change as trials are scored, models come and go: read it again whenever the view shows.
         { enabled: !evaluationsQuery.isPending, staleTime: 0 }
     );
+    // The evaluation was deleted since the list was read (it may be minutes old): read the list again, so the
+    // picker falls back to the default without it, rather than leaving an error that Retry cannot fix.
+    const evaluationGone = evaluationId !== null && lineageQuery.isError && isEvaluationNotFound(lineageQuery.error);
+    const refetchEvaluations = evaluationsQuery.refetch;
+    useEffect(() => {
+        if (!evaluationGone) {
+            return;
+        }
+        setPicked((current) => (current === evaluationId ? null : current));
+        void refetchEvaluations();
+    }, [evaluationGone, evaluationId, refetchEvaluations]);
     const modelsQuery = $api.useQuery('get', '/api/projects/{project_id}/models', {
         params: { path: { project_id } },
     });
@@ -97,7 +114,9 @@ export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
                         : 'Pick an evaluation to put its scores on the models.'}
                 </span>
             </div>
-            {lineageQuery.isError || evaluationsQuery.isError ? (
+            {evaluationGone && evaluationsQuery.isFetching ? (
+                <Loading mode='inline' />
+            ) : lineageQuery.isError || evaluationsQuery.isError ? (
                 <Flex direction='column' alignItems='start' gap='size-150' data-testid='lineage-error'>
                     <InlineAlert variant='error'>
                         {`The lineage could not be loaded: ${

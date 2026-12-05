@@ -5,6 +5,7 @@ import { HttpResponse } from 'msw';
 
 import { http } from '../../api/utils';
 import { server } from '../../msw-node-setup';
+import { createQueryClient } from '../../query-client/query-client';
 import {
     getMockedLineage,
     LINEAGE_MODEL_IDS as ID,
@@ -99,5 +100,36 @@ describe('ModelsPage - Lineage', () => {
         await waitFor(() =>
             expect(body).toEqual({ model_id: ID['real 11-20 hf'], parent_model_id: ID['r17 + dagger'] })
         );
+    });
+
+    it('deleting a model makes every lineage view stale', async () => {
+        const user = userEvent.setup();
+        let deleted: string | undefined;
+        mockApi();
+        server.use(
+            http.delete('/api/models/{model_id}', ({ params }) => {
+                deleted = params.model_id;
+                return new HttpResponse(null, { status: 200 }) as never;
+            })
+        );
+        const queryClient = createQueryClient();
+        const lineageKey = [
+            'get',
+            '/api/projects/{project_id}/models/lineage',
+            { params: { path: { project_id: 'project-1' }, query: { evaluation_id: 'evaluation-sim-30' } } },
+        ] as const;
+        queryClient.setQueryData(lineageKey, getMockedLineage('evaluation-sim-30'));
+        render(<ModelsPage />, {
+            route: '/projects/project-1/models',
+            path: '/projects/:project_id/models',
+            queryClient,
+        });
+
+        const row = await screen.findByTestId(ID['real v2']);
+        await user.click(within(row).getByRole('button', { name: 'options' }));
+        await user.click(await screen.findByRole('menuitem', { name: 'Delete' }));
+
+        await waitFor(() => expect(deleted).toBe(ID['real v2']));
+        await waitFor(() => expect(queryClient.getQueryState(lineageKey)?.isInvalidated).toBe(true));
     });
 });

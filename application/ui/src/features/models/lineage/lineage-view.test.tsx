@@ -186,6 +186,48 @@ describe('LineageView', () => {
         expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Real robot · Nov 13');
     });
 
+    it('reads the list again and falls back when the server no longer has the cached evaluation', async () => {
+        // The list in the cache is fresh by its 5-minute window, but Real robot · Nov 13 was deleted since.
+        const remaining = LINEAGE_EVALUATIONS.filter((evaluation) => evaluation.id !== 'evaluation-real-1113');
+        const asked: (string | null)[] = [];
+        let listReads = 0;
+        server.use(
+            http.get('/api/projects/{project_id}/evaluations', () => {
+                listReads += 1;
+                return HttpResponse.json(remaining);
+            }),
+            http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
+            http.get('/api/projects/{project_id}/models/lineage', ({ request }) => {
+                const evaluationId = new URL(request.url).searchParams.get('evaluation_id');
+                asked.push(evaluationId);
+                if (evaluationId === 'evaluation-real-1113') {
+                    return HttpResponse.json(
+                        {
+                            error_code: 'Evaluation_not_found',
+                            message: 'The requested Evaluation could not be found.',
+                            http_status: 404,
+                        } as never,
+                        { status: 404 }
+                    );
+                }
+                return HttpResponse.json(getMockedLineage(evaluationId));
+            })
+        );
+        const queryClient = createQueryClient();
+        queryClient.setQueryData(
+            ['get', '/api/projects/{project_id}/evaluations', { params: { path: { project_id: 'project-1' } } }],
+            LINEAGE_EVALUATIONS
+        );
+        renderView(rs.fn(), queryClient);
+
+        // Falls back to the newest remaining one with two models or more: Sim · 30 seeds.
+        await waitFor(() => expect(chip('sim r20')).toBe('26/30 · 87%'));
+        expect(asked).toEqual(['evaluation-real-1113', 'evaluation-sim-30']);
+        expect(listReads).toBe(1); // read once, because of the 404
+        expect(screen.queryByTestId('lineage-error')).not.toBeInTheDocument();
+        expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Sim · 30 seeds');
+    });
+
     it('is read again when a trial is scored', async () => {
         mockApi();
         const queryClient = createQueryClient();
