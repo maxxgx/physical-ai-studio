@@ -317,6 +317,27 @@ async def test_a_linked_dataset_with_nothing_recorded_has_no_episodes_not_an_unk
     assert _nodes(client, seeded)["H"]["data_mix"] is None
 
 
+@pytest.mark.parametrize("broken", ["dangling info.json", "dangling meta", "meta not listable", "meta is a file"])
+def test_metadata_there_but_unreadable_is_an_unknown_mix_not_an_empty_dataset(client, seeded, broken) -> None:
+    root = get_settings().datasets_dir / str(seeded.dataset_id)
+    meta = root / "meta"
+    if broken == "dangling info.json":
+        meta.mkdir()
+        (meta / "info.json").symlink_to(root / "gone.json")
+    elif broken == "dangling meta":
+        meta.symlink_to(root / "gone")
+    elif broken == "meta not listable":
+        _info(root, 3)
+        meta.chmod(0o000)
+    else:
+        meta.write_text("not a folder")
+    try:
+        assert _nodes(client, seeded)["F"]["data_mix"] is None
+    finally:
+        if broken == "meta not listable":
+            meta.chmod(0o755)
+
+
 @pytest.mark.parametrize("info", [{"total_episodes": None}, {"total_episodes": "lots"}, {"total_episodes": -3}])
 def test_bad_metadata_costs_that_node_its_data_mix_not_the_tree(client, seeded, family, info) -> None:
     (get_settings().datasets_dir / str(seeded.dataset_id) / "meta" / "info.json").write_text(json.dumps(info))

@@ -8,6 +8,7 @@ and its success in one selected evaluation: the tree never mixes scores from two
 from __future__ import annotations
 
 import asyncio
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,13 +31,34 @@ if TYPE_CHECKING:
     from schemas.model import Model
 
 
+def _never_recorded(root: Path) -> bool:
+    """Whether nothing is there: the dataset folder, ``meta`` or ``meta/info.json`` is truly missing.
+
+    Anything that is there but cannot be read is not "nothing recorded": a dangling or unreadable symlink, a folder
+    it may not list, or a file where a folder should be. ``Path.exists`` would call those missing.
+    """
+    for path in (root, root / "meta", root / "meta" / "info.json"):
+        try:
+            found = path.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:  # there, but not readable (permission denied, not a directory, ...)
+            return False
+        if stat.S_ISLNK(found.st_mode):
+            try:
+                path.stat()
+            except OSError:  # a link to nothing, or to something it may not read
+                return False
+    return False
+
+
 def data_mix(root: Path, source: str) -> DataMix | None:
     """Shares of the dataset at ``root`` by how its episodes were recorded.
 
     A linked dataset with nothing recorded yet (no ``meta/info.json``, often no folder at all) has no episodes: a
     mix of 0, which the lineage tells apart from a composition it cannot read (``None``: bad metadata or tags).
     """
-    if source == "dataset" and not (root / "meta" / "info.json").exists():
+    if source == "dataset" and _never_recorded(root):
         return DataMix(total=0, source="dataset")
     counts = count_buckets(root)
     if counts is None:
