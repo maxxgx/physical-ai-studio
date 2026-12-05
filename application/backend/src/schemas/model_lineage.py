@@ -9,10 +9,14 @@ from schemas.base import UTCDatetime
 
 
 class DataMix(BaseModel):
-    """How the episodes a model was trained on were recorded, counted from their tags (``episode_kinds.py``)."""
+    """How the episodes of the model's dataset were recorded, counted from their tags (``episode_kinds.py``).
+
+    A composition, not training exposure: a snapshot holds the validation episodes too, and the dataset an imported
+    model is linked to may never have trained it.
+    """
 
     total: int
-    """Episodes in the dataset (or its training snapshot)."""
+    """Episodes in the training snapshot, or in the linked dataset as it is now."""
     sim_teleop: int = 0
     """Demonstrations on a simulated robot: teleop, or the simulation's scripted autopilot."""
     real_teleop: int = 0
@@ -52,7 +56,9 @@ class LineageNode(BaseModel):
         None, description="Steps of its training job (last reported step, else the planned maximum); None if imported"
     )
     trained_in_studio: bool = Field(description="Whether a Studio training job made it (else it was imported)")
-    data_mix: DataMix | None = Field(None, description="None without a dataset on disk")
+    data_mix: DataMix | None = Field(
+        None, description="None without a dataset on disk, or when its metadata or episode tags cannot be read"
+    )
     score: LineageScore | None = Field(None, description="None when the model is not in the selected evaluation")
 
 

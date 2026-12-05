@@ -20,6 +20,11 @@ from utils.model_manifest import EXPORT_BACKENDS, manifest_artifact, manifest_po
 _REQUIRED_FILES = ("model.ckpt",)
 
 
+IMPORT_JOB_MESSAGE = "Model import completed"
+"""The message of the completed job an import records for its model. It trained nothing: its ``max_steps`` (100) is
+a placeholder, and the lineage reads such a model as imported."""
+
+
 class ModelReader(Protocol):
     """Abstract reader for model files (ZIP archive or directory)."""
 
@@ -139,7 +144,7 @@ class ModelImportService:
                 device=None,
             ),
             status=JobStatus.COMPLETED,
-            message="Model import completed",
+            message=IMPORT_JOB_MESSAGE,
         )
         model = Model(
             id=UUID(model_dir.name),

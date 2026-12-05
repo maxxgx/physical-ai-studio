@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from db.engine import get_async_db_session
 from db.schema import EvaluationTrialDB, JobDB, ModelDB, SnapshotDB
@@ -256,3 +257,89 @@ async def test_a_parent_from_another_project_or_policy_or_missing_is_refused(cli
     assert _set_parent(client, family["G"], uuid4()).status_code == 404
     assert _set_parent(client, uuid4(), family["F"]).status_code == 404
     assert _nodes(client, seeded)["G"]["parent_model_id"] == str(family["H"])
+
+
+async def test_a_model_from_models_import_dir_is_an_import_without_steps(client, db, seeded, family) -> None:
+    """``models import-dir`` records a completed job with a placeholder ``max_steps`` of 100: not a training."""
+    from schemas.dataset import Dataset
+    from services.job_service import JobService
+    from services.model_import_service import ModelImportService
+    from services.model_service import ModelService
+
+    async def persist(job, model):
+        async with db() as session:
+            saved = await JobService(session).create_job(job)
+            return await ModelService(session).create_model(model.model_copy(update={"train_job_id": saved.id}))
+
+    async def no_lookup(_dataset_id):
+        raise AssertionError("not asked")
+
+    dataset = Dataset(
+        id=seeded.dataset_id,
+        name="Evals",
+        default_task="",
+        project_id=seeded.project_id,
+        environment_id=seeded.environment_id,
+    )
+    model_dir = get_settings().models_dir / str(uuid4())
+    write_export(model_dir)
+    imported = await ModelImportService(get_dataset=no_lookup, persist_import=persist)._finalize_import(
+        model_dir=model_dir,
+        dataset=dataset,
+        model_name="Old import",
+        policy="act",
+        base_model_id=family["F"],
+        version=1,
+    )
+    assert imported.train_job_id is not None  # the placeholder job exists
+
+    node = _nodes(client, seeded)["Old import"]
+    assert (node["trained_in_studio"], node["train_steps"]) == (False, None)
+    assert node["parent_model_id"] == str(family["F"])
+
+
+@pytest.mark.parametrize("info", [{"total_episodes": None}, {"total_episodes": "lots"}, {"total_episodes": -3}])
+def test_bad_metadata_costs_that_node_its_data_mix_not_the_tree(client, seeded, family, info) -> None:
+    (get_settings().datasets_dir / str(seeded.dataset_id) / "meta" / "info.json").write_text(json.dumps(info))
+    nodes = _nodes(client, seeded)
+    assert set(nodes) == {"F", "H", "G", "K"}
+    assert nodes["F"]["data_mix"] is None  # counted over the dataset: no mix
+    assert nodes["H"]["data_mix"]["total"] == 2  # its snapshot is fine
+
+
+async def test_reciprocal_parent_edits_at_once_leave_no_cycle(db, seeded, family, monkeypatch) -> None:
+    """Two sessions on the file-backed database set K's parent to G and G's parent to K at the same time.
+
+    Each check is held open long enough for the other to run: without the write lock taken first, both pass the
+    cycle check against the old graph and together close a loop.
+    """
+    from exceptions import InvalidModelParentError
+    from services.model_lineage import ModelLineageService
+
+    original = ModelLineageService._check_parent
+
+    async def slow_check(self, model, parent_id):
+        await original(self, model, parent_id)
+        await asyncio.sleep(0.3)
+
+    monkeypatch.setattr(ModelLineageService, "_check_parent", slow_check)
+
+    async def set_parent(child: str, parent: str) -> str:
+        async with db() as session:
+            try:
+                await ModelLineageService(session).set_parent(family[child], family[parent])
+            except InvalidModelParentError:
+                return "refused"
+            return "set"
+
+    outcomes = await asyncio.gather(set_parent("K", "G"), set_parent("G", "K"))
+    assert sorted(outcomes) == ["refused", "set"]
+
+    async with db() as session:
+        parents = dict((await session.execute(select(ModelDB.id, ModelDB.parent_model_id))).all())
+    for start in parents:
+        seen, current = set(), start
+        while current is not None:
+            assert current not in seen, "the stored lineage has a cycle"
+            seen.add(current)
+            current = parents.get(current)

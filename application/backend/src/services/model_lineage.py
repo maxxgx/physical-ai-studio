@@ -19,6 +19,7 @@ from internal_datasets.episode_kinds import count_buckets
 from schemas.model_lineage import DataMix, LineageEvaluation, LineageNode, LineageScore, ModelLineage
 from services.evaluation_results import evaluation_results
 from services.evaluation_service import EvaluationService
+from services.model_import_service import IMPORT_JOB_MESSAGE
 from settings import get_settings
 
 if TYPE_CHECKING:
@@ -37,9 +38,15 @@ def data_mix(root: Path, source: str) -> DataMix | None:
     return DataMix(total=sum(counts.values()), source=source, **counts)  # type: ignore[arg-type]
 
 
+def _trained_here(job: JobDB | None) -> bool:
+    """Whether a Studio training job made the model. ``models import-dir`` records a completed job too, which
+    trained nothing (``IMPORT_JOB_MESSAGE``)."""
+    return job is not None and job.message != IMPORT_JOB_MESSAGE
+
+
 def _train_steps(job: JobDB | None) -> int | None:
-    """The last step the job reported, else the steps it planned; ``None`` without a job or either number."""
-    if job is None:
+    """The last step the job reported, else the steps it planned; ``None`` for an import or without either."""
+    if job is None or not _trained_here(job):
         return None
     extra: Any = job.extra_info if isinstance(job.extra_info, dict) else {}
     payload: Any = job.payload if isinstance(job.payload, dict) else {}
@@ -144,7 +151,7 @@ class ModelLineageService:
                 dataset_name=datasets[model.dataset_id].name if model.dataset_id in datasets else None,
                 snapshot_id=model.snapshot_id,
                 train_steps=_train_steps(jobs.get(model.train_job_id) if model.train_job_id else None),
-                trained_in_studio=model.train_job_id is not None,
+                trained_in_studio=_trained_here(jobs.get(model.train_job_id) if model.train_job_id else None),
                 data_mix=by_model.get(model.id),
                 score=scores.get(model.id),
             )
