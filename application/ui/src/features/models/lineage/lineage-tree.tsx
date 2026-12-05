@@ -3,8 +3,10 @@ import { KeyboardEvent, PointerEvent, useCallback, useEffect, useLayoutEffect, u
 import { ActionButton, Text } from '@geti-ui/ui';
 import { clsx } from 'clsx';
 
-import { SchemaDataMix, SchemaLineageNode } from '../../../api/openapi-spec';
+import { SchemaLineageNode } from '../../../api/openapi-spec';
+import { estimateWidth, fitText } from './fit-text';
 import {
+    COLUMN_GAP,
     edgeWidth,
     familyOf,
     formatSteps,
@@ -27,6 +29,13 @@ export const MIX_PARTS = [
 
 const BAR_WIDTH = 76;
 const CHIP_WIDTH = 74;
+/** The name's room in a node, and its font sizes: one step smaller before it is cut in the middle. */
+const NAME_WIDTH = NODE_WIDTH - 24;
+const NAME_SIZES = [17, 14];
+/** An edge label's pill at most as wide as a node and its gap allow (siblings' labels never touch), and its fonts. */
+const EDGE_LABEL_WIDTH = NODE_WIDTH + COLUMN_GAP - 8;
+const EDGE_LABEL_PADDING = 14;
+const EDGE_LABEL_SIZES = [11, 10];
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 3;
 const FIT_PADDING = 30;
@@ -41,8 +50,6 @@ const ROOT_COPY: Record<RootReason, { text: string; action?: string }> = {
     loop: { text: 'Parent links loop', action: 'Set parent' },
 };
 
-const cut = (text: string, length: number) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
-
 export const scoreText = (node: SchemaLineageNode): string => {
     const score = node.score;
     if (!score) {
@@ -54,20 +61,52 @@ export const scoreText = (node: SchemaLineageNode): string => {
     return `${score.successes}/${score.n} · ${Math.round((score.success_rate ?? 0) * 100)}%`;
 };
 
-const mixText = (mix: SchemaDataMix | null | undefined) =>
-    mix
-        ? `${mix.total} episodes in its ${mix.source === 'snapshot' ? 'training snapshot' : 'linked dataset now'}: ` +
-          MIX_PARTS.map((part) => `${part.label.toLowerCase()} ${mix[part.key] ?? 0}`).join(', ')
-        : 'not available (no dataset on disk, or its metadata or episode tags cannot be read)';
+/** The dataset a node is linked to, by name (its id if the project has no such dataset). */
+const linkedDataset = (node: SchemaLineageNode) => node.dataset_name ?? node.dataset_id ?? null;
+
+/** Whether the node's linked dataset has no episodes: nothing recorded there, as imports often are. */
+export const hasNoEpisodes = (node: SchemaLineageNode) => node.data_mix?.total === 0;
+
+const mixText = (node: SchemaLineageNode) => {
+    const mix = node.data_mix;
+    const dataset = linkedDataset(node);
+    if (!mix) {
+        return dataset === null
+            ? 'none: no linked dataset'
+            : `composition unknown: the metadata or episode tags of “${dataset}” cannot be read`;
+    }
+    if (mix.total === 0) {
+        return `no episodes in its linked dataset “${dataset ?? '—'}” (nothing recorded there)`;
+    }
+    return (
+        `${mix.total} episodes in its ${mix.source === 'snapshot' ? 'training snapshot' : 'linked dataset now'}: ` +
+        MIX_PARTS.map((part) => `${part.label.toLowerCase()} ${mix[part.key] ?? 0}`).join(', ')
+    );
+};
+
+/** The edge's label: the child's dataset, cut in the middle if it must be, and its training steps whole. */
+export const edgeLabel = (child: SchemaLineageNode) => {
+    const steps = child.train_steps ? ` · ${formatSteps(child.train_steps)}` : '';
+    const room = EDGE_LABEL_WIDTH - EDGE_LABEL_PADDING;
+    const dataset = child.dataset_name ?? 'no dataset';
+    for (const size of EDGE_LABEL_SIZES) {
+        if (estimateWidth(`${dataset}${steps}`, size, true) <= room) {
+            return { text: `${dataset}${steps}`, fontSize: size, full: `${dataset}${steps}` };
+        }
+    }
+    const fontSize = EDGE_LABEL_SIZES[EDGE_LABEL_SIZES.length - 1];
+    const fitted = fitText(dataset, room - estimateWidth(steps, fontSize, true), [fontSize], true);
+    return { text: `${fitted.text}${steps}`, fontSize, full: `${dataset}${steps}` };
+};
 
 const tooltip = (node: SchemaLineageNode, evaluationName: string | null) =>
     [
         `${node.name} · v${node.version} · ${node.policy}`,
         `id ${node.model_id}`,
-        `dataset: ${node.dataset_name ?? '—'}${node.train_steps ? ` · ${node.train_steps} steps` : ''}${
+        `linked dataset: ${linkedDataset(node) ?? '—'}${node.train_steps ? ` · ${node.train_steps} steps` : ''}${
             node.trained_in_studio ? '' : ' · imported'
         }`,
-        `data: ${mixText(node.data_mix)}`,
+        `data: ${mixText(node)}`,
         evaluationName
             ? node.score
                 ? `${evaluationName}: ${node.score.successes}/${node.score.n} succeeded · ${node.score.aborted} aborted`
@@ -317,9 +356,8 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
                     })}
                     {layout.edges.map((edge) => {
                         const child = byId.get(edge.childId)!;
-                        const steps = child.train_steps ? ` · ${formatSteps(child.train_steps)}` : '';
-                        const label = `${cut(child.dataset_name ?? 'no dataset', 18)}${steps}`;
-                        const width = label.length * 6.7 + 14;
+                        const label = edgeLabel(child);
+                        const width = estimateWidth(label.text, label.fontSize, true) + EDGE_LABEL_PADDING;
                         return (
                             <g
                                 key={`label-${edge.childId}`}
@@ -327,10 +365,17 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
                                     classes.edgeLabel,
                                     family?.has(edge.childId) && family.has(edge.parentId) && classes.on
                                 )}
+                                data-testid={`edge-label-${edge.childId}`}
                             >
+                                <title>{label.full}</title>
                                 <rect x={edge.x2 - width / 2} y={edge.y2 - 30} width={width} height={18} rx={9} />
-                                <text x={edge.x2} y={edge.y2 - 17.5} textAnchor='middle'>
-                                    {label}
+                                <text
+                                    x={edge.x2}
+                                    y={edge.y2 - 17.5}
+                                    textAnchor='middle'
+                                    style={{ fontSize: `${label.fontSize}px` }}
+                                >
+                                    {label.text}
                                 </text>
                             </g>
                         );
@@ -341,6 +386,7 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
                         const mix = node.data_mix;
                         let barX = x + 12;
                         const total = mix?.total ?? 0;
+                        const name = fitText(node.name, NAME_WIDTH, NAME_SIZES);
                         return (
                             <g
                                 key={position.id}
@@ -352,7 +398,9 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
                                 data-testid={`lineage-node-${position.id}`}
                                 role='button'
                                 tabIndex={0}
-                                aria-label={`${node.name}, version ${node.version}, score ${scoreText(node)}`}
+                                aria-label={`${node.name}, version ${node.version}, score ${scoreText(node)}${
+                                    hasNoEpisodes(node) ? ', no episodes in its linked dataset' : ''
+                                }`}
                                 onMouseEnter={() => setHovered(position.id)}
                                 onMouseLeave={() => setHovered(null)}
                                 onFocus={() => setHovered(position.id)}
@@ -372,13 +420,40 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
                                 <text className={classes.meta} x={x + 12} y={y + 20}>
                                     {`${node.policy} · v${node.version}${node.trained_in_studio ? '' : ' · imported'}`}
                                 </text>
-                                <text className={classes.name} x={x + 12} y={y + 45}>
-                                    {cut(node.name, 15)}
+                                <text
+                                    className={classes.name}
+                                    x={x + 12}
+                                    y={y + 45}
+                                    style={{ fontSize: `${name.fontSize}px` }}
+                                    data-testid='node-name'
+                                >
+                                    {name.text}
                                 </text>
                                 <text className={classes.id} x={x + 12} y={y + 62}>
                                     {node.model_id.slice(0, 8)}
                                 </text>
-                                <rect className={classes.barTrack} x={x + 12} y={y + 74} width={BAR_WIDTH} height={8} />
+                                {hasNoEpisodes(node) ? (
+                                    // Not an empty track, which reads as "composition unknown": nothing is recorded.
+                                    <text
+                                        className={classes.noEpisodes}
+                                        x={x + 12}
+                                        y={y + 75.5}
+                                        data-testid='no-episodes'
+                                    >
+                                        <tspan x={x + 12}>No episodes in</tspan>
+                                        <tspan x={x + 12} dy={11}>
+                                            linked dataset
+                                        </tspan>
+                                    </text>
+                                ) : (
+                                    <rect
+                                        className={classes.barTrack}
+                                        x={x + 12}
+                                        y={y + 74}
+                                        width={BAR_WIDTH}
+                                        height={8}
+                                    />
+                                )}
                                 {total > 0 &&
                                     MIX_PARTS.map((part) => {
                                         const count = mix?.[part.key] ?? 0;

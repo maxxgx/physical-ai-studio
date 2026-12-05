@@ -16,7 +16,8 @@ class DataMix(BaseModel):
     """
 
     total: int
-    """Episodes in the training snapshot, or in the linked dataset as it is now."""
+    """Episodes in the training snapshot, or in the linked dataset as it is now; 0 when nothing was ever recorded in
+    the linked dataset (no ``meta/info.json``), which is where ``models import-dir`` and HF imports usually point."""
     sim_teleop: int = 0
     """Demonstrations on a simulated robot: teleop, or the simulation's scripted autopilot."""
     real_teleop: int = 0
@@ -57,7 +58,11 @@ class LineageNode(BaseModel):
     )
     trained_in_studio: bool = Field(description="Whether a Studio training job made it (else it was imported)")
     data_mix: DataMix | None = Field(
-        None, description="None without a dataset on disk, or when its metadata or episode tags cannot be read"
+        None,
+        description=(
+            "None without a linked dataset, or when its metadata or episode tags cannot be read; a linked dataset "
+            "with nothing recorded counts 0 episodes"
+        ),
     )
     score: LineageScore | None = Field(None, description="None when the model is not in the selected evaluation")
 

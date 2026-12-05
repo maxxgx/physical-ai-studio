@@ -234,3 +234,36 @@ export const LINEAGE_MODELS: SchemaModel[] = SEEDS.map((seed) =>
         available_backends: ['openvino'],
     })
 );
+
+/** The placeholder dataset ``models import-dir`` and HF imports are usually linked to: nothing recorded in it. */
+export const IMPORT_PLACEHOLDER_DATASET = 'bucket sort sim (model link)';
+
+/**
+ * The same tree as a project of imports would show it: long names, two imports linked to the placeholder dataset (no
+ * episodes), and one model whose episode tags cannot be read (composition unknown).
+ */
+export const LONG_NAMES: Record<string, string> = {
+    'r17 + dagger': 'pi05 r15+r25 (s26b)',
+    'r17 + real': 'bucket v2 ft_r3 + dagger round 2 (SPS final)',
+};
+
+export const getMockedImportLineage = (evaluationId: string | null): SchemaModelLineage => {
+    const lineage = getMockedLineage(evaluationId);
+    return {
+        ...lineage,
+        nodes: lineage.nodes.map((node) => {
+            if (node.name === 'real v2' || node.name === 'real 11-20 hf') {
+                return {
+                    ...node,
+                    dataset_id: 'dataset-placeholder',
+                    dataset_name: IMPORT_PLACEHOLDER_DATASET,
+                    data_mix: { ...mix(0, 0, 0, 0, 'dataset') },
+                };
+            }
+            if (node.name === 'sim r20') {
+                return { ...node, dataset_name: 'bucket sim r20 · held-out seeds 2026-12-05', data_mix: null };
+            }
+            return { ...node, name: LONG_NAMES[node.name] ?? node.name };
+        }),
+    };
+};

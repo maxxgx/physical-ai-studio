@@ -31,7 +31,13 @@ if TYPE_CHECKING:
 
 
 def data_mix(root: Path, source: str) -> DataMix | None:
-    """Shares of the dataset at ``root`` by how its episodes were recorded; ``None`` when nothing is recorded."""
+    """Shares of the dataset at ``root`` by how its episodes were recorded.
+
+    A linked dataset with nothing recorded yet (no ``meta/info.json``, often no folder at all) has no episodes: a
+    mix of 0, which the lineage tells apart from a composition it cannot read (``None``: bad metadata or tags).
+    """
+    if source == "dataset" and not (root / "meta" / "info.json").exists():
+        return DataMix(total=0, source="dataset")
     counts = count_buckets(root)
     if counts is None:
         return None

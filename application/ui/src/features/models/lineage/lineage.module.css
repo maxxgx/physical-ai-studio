@@ -158,6 +158,13 @@
     fill: var(--spectrum-global-color-gray-200);
 }
 
+/* In the bar's place when the linked dataset has no episodes (an empty track means "composition unknown"). */
+.noEpisodes {
+    fill: var(--spectrum-global-color-gray-800);
+    font-size: 10px;
+    font-style: italic;
+}
+
 /* Data-mix colours: sim cool, real warm, model-driven violet, unknown grey (the hub's split). */
 .simTeleop {
     fill: var(--spectrum-global-color-blue-500);

@@ -7,10 +7,13 @@ import { http } from '../../../api/utils';
 import { server } from '../../../msw-node-setup';
 import { createQueryClient } from '../../../query-client/query-client';
 import {
+    getMockedImportLineage,
     getMockedLineage,
     LINEAGE_MODEL_IDS as ID,
+    IMPORT_PLACEHOLDER_DATASET,
     LINEAGE_EVALUATIONS,
     LINEAGE_MODELS,
+    LONG_NAMES,
 } from '../../../test-utils/mocks/mock-lineage';
 import { render } from '../../../test-utils/render';
 import { evaluationInvalidates } from '../../evaluations/api';
@@ -111,6 +114,62 @@ describe('LineageView', () => {
         // Only sim demos: one part.
         const sim = screen.getByTestId(`lineage-node-${ID['sim r20']}`);
         expect(within(sim).queryByTestId('mix-real_teleop')).not.toBeInTheDocument();
+    });
+
+    it("says a linked dataset has no episodes in the bar's place, and which dataset it is, apart from an unknown mix", async () => {
+        server.use(
+            http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
+            http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
+            http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
+                HttpResponse.json(getMockedImportLineage(new URL(request.url).searchParams.get('evaluation_id')))
+            )
+        );
+        renderView();
+        const imported = await screen.findByTestId(`lineage-node-${ID['real v2']}`);
+        expect(within(imported).getByTestId('no-episodes')).toHaveTextContent('No episodes inlinked dataset');
+        expect(within(imported).queryByTestId(/^mix-/)).not.toBeInTheDocument();
+        const tip = imported.querySelector('title')?.textContent ?? '';
+        expect(tip).toContain(`linked dataset: ${IMPORT_PLACEHOLDER_DATASET} · imported`);
+        expect(tip).toContain(`data: no episodes in its linked dataset “${IMPORT_PLACEHOLDER_DATASET}”`);
+        expect(imported).toHaveAttribute('aria-label', expect.stringContaining('no episodes in its linked dataset'));
+
+        // Tags it cannot read: the empty track stays, and the tooltip says the composition is unknown.
+        const unknown = screen.getByTestId(`lineage-node-${ID['sim r20']}`);
+        expect(within(unknown).queryByTestId('no-episodes')).not.toBeInTheDocument();
+        expect(unknown.querySelector('title')).toHaveTextContent('data: composition unknown');
+    });
+
+    it('fits long names: a font step smaller first, then cut in the middle, the full name in the tooltip', async () => {
+        server.use(
+            http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
+            http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
+            http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
+                HttpResponse.json(getMockedImportLineage(new URL(request.url).searchParams.get('evaluation_id')))
+            )
+        );
+        renderView();
+        const nameOf = (id: string) => within(screen.getByTestId(`lineage-node-${id}`)).getByTestId('node-name');
+
+        await screen.findByTestId(`lineage-node-${ID['r17 + dagger']}`);
+        const smaller = nameOf(ID['r17 + dagger']);
+        expect(smaller).toHaveTextContent(LONG_NAMES['r17 + dagger']);
+        expect(smaller).toHaveStyle({ fontSize: '14px' });
+        expect(nameOf(ID['sim r17'])).toHaveStyle({ fontSize: '17px' });
+
+        const cut = nameOf(ID['r17 + real']);
+        expect(cut.textContent).toMatch(/^bucket v2.*….*final\)$/);
+        expect(cut.textContent).not.toBe(LONG_NAMES['r17 + real']);
+        const node = screen.getByTestId(`lineage-node-${ID['r17 + real']}`);
+        expect(node.querySelector('title')).toHaveTextContent(LONG_NAMES['r17 + real']);
+
+        // The edge into an import linked to the placeholder: its whole name, a step smaller, the full one as title.
+        const edge = screen.getByTestId(`edge-label-${ID['real v2']}`);
+        expect(edge.querySelector('text')).toHaveTextContent(IMPORT_PLACEHOLDER_DATASET);
+        expect(edge.querySelector('title')).toHaveTextContent(IMPORT_PLACEHOLDER_DATASET);
+        // A longer dataset name and its steps: the name is cut in the middle, the steps stay whole.
+        const long = screen.getByTestId(`edge-label-${ID['sim r20']}`);
+        expect(long.querySelector('text')?.textContent).toMatch(/^bucket sim.*….* · 16k$/);
+        expect(long.querySelector('title')).toHaveTextContent('bucket sim r20 · held-out seeds 2026-12-05 · 16k');
     });
 
     it('opens a clicked model', async () => {

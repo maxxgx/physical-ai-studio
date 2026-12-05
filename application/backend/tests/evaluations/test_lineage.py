@@ -300,6 +300,23 @@ async def test_a_model_from_models_import_dir_is_an_import_without_steps(client,
     assert node["parent_model_id"] == str(family["F"])
 
 
+async def test_a_linked_dataset_with_nothing_recorded_has_no_episodes_not_an_unknown_mix(client, db, seeded) -> None:
+    """Imports usually point at a dataset nothing was recorded in: 0 episodes, told apart from an unreadable mix."""
+    empty = {"total": 0, "sim_teleop": 0, "real_teleop": 0, "model": 0, "unknown": 0, "source": "dataset"}
+    root = get_settings().datasets_dir / str(seeded.dataset_id)
+    assert root.is_dir() and not (root / "meta").exists()  # the seeded dataset: its folder made, nothing recorded
+    assert _nodes(client, seeded)["F"]["data_mix"] == empty
+    root.rmdir()  # never recorded into: Studio has not even made its folder
+    nodes = _nodes(client, seeded)
+    assert nodes["F"]["data_mix"] == empty
+    assert nodes["F"]["dataset_name"] == "Evals"
+    # A model linked to no dataset has no mix at all.
+    async with db() as session:
+        await session.execute(update(ModelDB).where(ModelDB.name == "H").values(dataset_id=None))
+        await session.commit()
+    assert _nodes(client, seeded)["H"]["data_mix"] is None
+
+
 @pytest.mark.parametrize("info", [{"total_episodes": None}, {"total_episodes": "lots"}, {"total_episodes": -3}])
 def test_bad_metadata_costs_that_node_its_data_mix_not_the_tree(client, seeded, family, info) -> None:
     (get_settings().datasets_dir / str(seeded.dataset_id) / "meta" / "info.json").write_text(json.dumps(info))
