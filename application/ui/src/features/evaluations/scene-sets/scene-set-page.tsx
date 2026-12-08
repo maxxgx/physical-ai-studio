@@ -5,6 +5,7 @@ import {
     AlertDialog,
     Button,
     DialogContainer,
+    Icon,
     Item,
     Loading,
     Picker,
@@ -132,8 +133,10 @@ const SceneList = ({
             );
         })}
         <button type='button' className={classes.add} onClick={onAdd}>
-            <Add />
-            Add scene
+            <Icon>
+                <Add />
+            </Icon>
+            <Text>Add scene</Text>
         </button>
     </aside>
 );
@@ -193,7 +196,9 @@ const PhotoView = ({
                 <span className={classes.spacer} />
                 {scene && (
                     <Button variant='secondary' isDisabled={!canCapture} isPending={isCapturing} onPress={onCapture}>
-                        <Refresh />
+                        <Icon>
+                            <Refresh />
+                        </Icon>
                         <Text>{scene.photo ? 'Retake' : 'Take photo'}</Text>
                     </Button>
                 )}
@@ -482,7 +487,9 @@ const SceneSetEditor = ({ initial }: { initial: SchemaSceneSet | null }) => {
                 ) : (
                     <aside className={clsx(classes.card, classes.form)} aria-label='Scene'>
                         <Button variant='accent' onPress={addScene}>
-                            <Add />
+                            <Icon>
+                                <Add />
+                            </Icon>
                             <Text>Add scene</Text>
                         </Button>
                     </aside>

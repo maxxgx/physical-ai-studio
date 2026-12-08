@@ -1,6 +1,6 @@
 import { Suspense } from 'react';
 
-import { Button, Flex, Heading, Loading, Text } from '@geti-ui/ui';
+import { Button, Flex, Heading, Icon, Loading, Text } from '@geti-ui/ui';
 import { Add } from '@geti-ui/ui/icons';
 import { clsx } from 'clsx';
 import { Navigate, NavLink, Outlet, useMatch, useParams } from 'react-router';
@@ -74,7 +74,9 @@ export const EvaluationsLayout = () => {
         <div className={classes.layout}>
             <nav className={classes.rail} aria-label='Evaluations'>
                 <Button variant='secondary' href={newEvaluationUrl(project_id)} width='100%'>
-                    <Add />
+                    <Icon>
+                        <Add />
+                    </Icon>
                     <Text>New evaluation</Text>
                 </Button>
                 <div className={classes.list}>

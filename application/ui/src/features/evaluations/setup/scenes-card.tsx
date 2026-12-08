@@ -1,4 +1,4 @@
-import { Button, Item, Picker, Text } from '@geti-ui/ui';
+import { Button, Icon, Item, Picker, Text } from '@geti-ui/ui';
 import { Add, Edit } from '@geti-ui/ui/icons';
 
 import { $api } from '../../../api/client';
@@ -116,12 +116,16 @@ export const ScenesCard = ({
                 <span className={classes.spacer} />
                 {shownSetId && (
                     <Button variant='secondary' isQuiet href={sceneSetEditorUrl(project_id, shownSetId, returnTo)}>
-                        <Edit />
+                        <Icon>
+                            <Edit />
+                        </Icon>
                         <Text>Edit</Text>
                     </Button>
                 )}
                 <Button variant='secondary' isQuiet href={sceneSetEditorUrl(project_id, 'new', returnTo)}>
-                    <Add />
+                    <Icon>
+                        <Add />
+                    </Icon>
                     <Text>New scene set</Text>
                 </Button>
             </div>

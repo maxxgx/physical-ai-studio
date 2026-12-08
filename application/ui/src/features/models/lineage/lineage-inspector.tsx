@@ -1,4 +1,4 @@
-import { ActionButton, Button, DialogTrigger, Link, Text } from '@geti-ui/ui';
+import { ActionButton, Button, DialogTrigger, Icon, Link, Text } from '@geti-ui/ui';
 import { Close, List, Play, ScoreMetric } from '@geti-ui/ui/icons';
 import { useNavigate } from 'react-router';
 
@@ -208,21 +208,27 @@ export const LineageInspector = ({
                         )
                     }
                 >
-                    <ScoreMetric />
+                    <Icon>
+                        <ScoreMetric />
+                    </Icon>
                     <Text>{parentId ? `Evaluate vs ${names.get(parentId) ?? 'parent'}` : 'Evaluate'}</Text>
                 </Button>
                 <div className={classes.actionPair}>
                     {model && (
                         <DialogTrigger>
                             <Button variant='secondary'>
-                                <Play />
+                                <Icon>
+                                    <Play />
+                                </Icon>
                                 <Text>Run model</Text>
                             </Button>
                             {(close) => <StartInferenceDialog close={close} model={model} />}
                         </DialogTrigger>
                     )}
                     <Button variant='secondary' onPress={onShowInList}>
-                        <List />
+                        <Icon>
+                            <List />
+                        </Icon>
                         <Text>Show in list</Text>
                     </Button>
                 </div>

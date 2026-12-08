@@ -5,6 +5,7 @@ import {
     AlertDialog,
     Button,
     DialogContainer,
+    Icon,
     Item,
     Loading,
     Menu,
@@ -401,7 +402,9 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     aria-pressed={isResultsOpen}
                     onPress={() => setResultsOpen(!isResultsOpen)}
                 >
-                    <List />
+                    <Icon>
+                        <List />
+                    </Icon>
                     <Text>Results</Text>
                 </Button>
                 <MenuTrigger>

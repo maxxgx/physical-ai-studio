@@ -11,6 +11,7 @@ import {
     DialogTrigger,
     Divider,
     Heading,
+    Icon,
     Item,
     Menu,
     MenuTrigger,
@@ -55,17 +56,7 @@ export const ModelScore = ({ trials, finishedEarly }: { trials: SchemaEvaluation
     return (
         <span className={classes.modelScore} data-testid='model-score'>
             {finishedEarly && <span className={classes.tag}>Finished early</span>}
-            <ScoreDots
-                successes={successes}
-                n={scored.length}
-                planned={planned}
-                isFinished={isComplete}
-                results={trials
-                    .filter((trial) => trial.status !== 'skipped')
-                    .map((trial) =>
-                        trial.status === 'scored' ? (trial.result === 'success' ? 'success' : 'fail') : null
-                    )}
-            />
+            <ScoreDots successes={successes} n={scored.length} planned={planned} isFinished={isComplete} />
         </span>
     );
 };
@@ -457,7 +448,9 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                             isQuiet
                             href={paths.project.datasets.recording({ project_id, dataset_id: evaluation.dataset_id })}
                         >
-                            <Datasets />
+                            <Icon>
+                                <Datasets />
+                            </Icon>
                             <Text>Recordings · {recorded}</Text>
                         </Button>
                     )}
@@ -477,7 +470,9 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                         </Button>
                     ) : (
                         <Button variant='secondary' onPress={() => void onRunAgain()}>
-                            <Refresh />
+                            <Icon>
+                                <Refresh />
+                            </Icon>
                             <Text>Run again</Text>
                         </Button>
                     )}

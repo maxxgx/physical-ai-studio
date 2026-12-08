@@ -7,6 +7,7 @@ import {
     Checkbox,
     DialogContainer,
     DialogTrigger,
+    Icon,
     Item,
     Key,
     Menu,
@@ -168,7 +169,9 @@ export const ModelRow = ({
             <div onClick={(e) => e.stopPropagation()}>
                 <DialogTrigger>
                     <Button variant='secondary'>
-                        <Play />
+                        <Icon>
+                            <Play />
+                        </Icon>
                         <Text>Run model</Text>
                     </Button>
                     {(close) => <StartInferenceDialog close={close} model={model} />}

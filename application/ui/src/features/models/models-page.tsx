@@ -6,6 +6,7 @@ import {
     DialogContainer,
     DialogTrigger,
     Flex,
+    Icon,
     Item,
     SearchField,
     Text,
@@ -53,7 +54,9 @@ const EvaluateButton = ({ selection }: { selection: string[] }) => {
             isDisabled={tooMany}
             onPress={() => navigate(newEvaluationUrl(project_id, { modelIds: selection }))}
         >
-            <ScoreMetric />
+            <Icon>
+                <ScoreMetric />
+            </Icon>
             <Text>{label}</Text>
         </Button>
     );
@@ -143,11 +146,15 @@ export const ModelsPage = () => {
                                 }}
                             >
                                 <Item key='list' textValue='List'>
-                                    <List />
+                                    <Icon>
+                                        <List />
+                                    </Icon>
                                     <Text>List</Text>
                                 </Item>
                                 <Item key='lineage' textValue='Lineage'>
-                                    <ScoreMetric />
+                                    <Icon>
+                                        <ScoreMetric />
+                                    </Icon>
                                     <Text>Lineage</Text>
                                 </Item>
                             </ActionGroup>
@@ -162,7 +169,9 @@ export const ModelsPage = () => {
                             <span className={classes.spacer} />
                             {view === 'list' && <EvaluateButton selection={selection} />}
                             <Button variant='secondary' onPress={() => setIsImporting(true)}>
-                                <Import />
+                                <Icon>
+                                    <Import />
+                                </Icon>
                                 <Text>Import</Text>
                             </Button>
                             <DialogTrigger>

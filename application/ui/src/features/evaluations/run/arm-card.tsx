@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
-import { Button } from '@geti-ui/ui';
+import { Button, Icon, Text } from '@geti-ui/ui';
 import { Checkmark, Refresh } from '@geti-ui/ui/icons';
 
 import { SchemaAlignment, SchemaObservationMessage, SchemaScene } from '../../../api/openapi-spec';
@@ -144,8 +144,10 @@ export const ArmSteps = ({
                 <BigNumber value={null} label='' />
                 <div className={classes.armFoot}>
                     <Button variant='secondary' onPress={onReconnect}>
-                        <Refresh />
-                        Reconnect
+                        <Icon>
+                            <Refresh />
+                        </Icon>
+                        <Text>Reconnect</Text>
                     </Button>
                 </div>
             </div>

@@ -61,17 +61,25 @@
 }
 
 .cardModel {
-    display: grid;
-    grid-template-columns: 10px minmax(0, 1fr) auto;
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    column-gap: 8px;
+    row-gap: 2px;
     font-size: var(--spectrum-global-dimension-font-size-75);
 }
 
+/* The name keeps its room; a long count wraps under it, lined up with the name. */
 .cardModelName {
+    flex: 1 1 auto;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.cardModel > :last-child {
+    margin-left: auto;
 }
 
 .tag {

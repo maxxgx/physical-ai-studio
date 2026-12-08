@@ -1,4 +1,4 @@
-import { ActionButton, Item, Picker, Text, Tooltip, TooltipTrigger } from '@geti-ui/ui';
+import { ActionButton, Icon, Item, Picker, Text, Tooltip, TooltipTrigger } from '@geti-ui/ui';
 import { Add, Close } from '@geti-ui/ui/icons';
 
 import { SchemaDraftModel, SchemaDraftProblem, SchemaModel } from '../../../api/openapi-spec';
@@ -194,7 +194,9 @@ export const ModelsCard = ({
                     parents.map((id) => (
                         <TooltipTrigger key={id}>
                             <ActionButton onPress={() => add(byId.get(id))} aria-label={`Add ${byId.get(id)?.name}`}>
-                                <Add />
+                                <Icon>
+                                    <Add />
+                                </Icon>
                                 <Text>{byId.get(id)?.name}</Text>
                             </ActionButton>
                             <Tooltip>Parent</Tooltip>

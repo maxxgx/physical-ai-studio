@@ -1,4 +1,4 @@
-import { Button, Text } from '@geti-ui/ui';
+import { Button, Icon, Text } from '@geti-ui/ui';
 import { Checkmark, Copy } from '@geti-ui/ui/icons';
 
 import { $api } from '../../../api/client';
@@ -54,7 +54,9 @@ export const SubmittedDraft = ({
                     Open
                 </Button>
                 <Button variant='accent' onPress={onDuplicate}>
-                    <Copy />
+                    <Icon>
+                        <Copy />
+                    </Icon>
                     <Text>Duplicate</Text>
                 </Button>
             </div>

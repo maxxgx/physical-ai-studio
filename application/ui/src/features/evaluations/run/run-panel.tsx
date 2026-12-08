@@ -1,6 +1,6 @@
 import { ReactNode, useEffect, useState } from 'react';
 
-import { Button, Checkbox, ProgressCircle } from '@geti-ui/ui';
+import { Button, Checkbox, Icon, ProgressCircle, Text } from '@geti-ui/ui';
 import { AlertCircle, Checkmark, Close, Edit, Play, Refresh } from '@geti-ui/ui/icons';
 import { clsx } from 'clsx';
 
@@ -204,8 +204,10 @@ const ModelStep = ({ run }: { run: RunController }) => {
                     actions={
                         <>
                             <Button variant='secondary' onPress={run.retryLoad}>
-                                <Refresh />
-                                Retry
+                                <Icon>
+                                    <Refresh />
+                                </Icon>
+                                <Text>Retry</Text>
                             </Button>
                             <Button variant='secondary' isQuiet onPress={() => void run.skipModel(model.model_id)}>
                                 Skip its trials
@@ -287,8 +289,10 @@ const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: Run
                                     .catch(() => undefined)
                             }
                         >
-                            <Refresh />
-                            Reset
+                            <Icon>
+                                <Refresh />
+                            </Icon>
+                            <Text>Reset</Text>
                         </Button>
                     )
                 }
@@ -445,9 +449,6 @@ const finishedParts = (project_id: string, evaluation: SchemaEvaluation, panel: 
                                 successes={done.filter((trial) => trial.result === 'success').length}
                                 n={done.length}
                                 planned={own.length}
-                                results={own.map((trial) =>
-                                    trial.status === 'scored' ? (trial.result === 'success' ? 'success' : 'fail') : null
-                                )}
                             />
                         </div>
                     );
@@ -465,8 +466,10 @@ const finishedParts = (project_id: string, evaluation: SchemaEvaluation, panel: 
                     Open results
                 </Button>
                 <Button variant='secondary' onPress={panel.onRunAgain}>
-                    <Refresh />
-                    Run again
+                    <Icon>
+                        <Refresh />
+                    </Icon>
+                    <Text>Run again</Text>
                 </Button>
             </>
         ),

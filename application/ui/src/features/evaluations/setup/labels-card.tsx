@@ -9,6 +9,7 @@ import {
     DialogTrigger,
     Divider,
     Heading,
+    Icon,
     Item,
     Picker,
     Text,
@@ -204,7 +205,9 @@ export const LabelsCard = ({
                     onOpenChange={(isOpen) => setEditing(isOpen ? { index: null, name: '', key: '' } : null)}
                 >
                     <ActionButton isQuiet>
-                        <Add />
+                        <Icon>
+                            <Add />
+                        </Icon>
                         <Text>Label</Text>
                     </ActionButton>
                     {editing?.index === null ? (
