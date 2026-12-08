@@ -29,6 +29,15 @@ ENGAGE_AFTER_S = 0.3
 _DEGREE_TYPES = ("rebot",)
 """Robot types whose drivers report every joint in degrees (the reBot B601's driver, and its simulation)."""
 
+VERIFIED_DEGREE_TYPES = frozenset(
+    {"OpenArm_Follower", "OpenArm_Leader", "BimanualOpenArm_Follower", "BimanualOpenArm_Leader"}
+)
+"""Types whose units were read from their driver, not guessed. OpenArm (physicalai-openarm-plugin, release 8e17e78):
+``OpenArmFollower.joint_names`` is "Fixed arm-first joint order in degrees" (7 arm joints, then ``gripper``); the
+Damiao transport converts radians to degrees both ways (``damiao.py``: ``math.degrees`` on feedback,
+``math.radians`` on commands); the gripper's limits are degrees too (0 to 65). The bimanual follower and the KER
+leader prefix the same names with ``left_`` / ``right_``."""
+
 
 def joint_units(robot_type: str, joint_names: Sequence[str], driver: object = None) -> list[SessionJoint]:
     """The follower's joints with their unit and role, in its own order.
@@ -42,7 +51,8 @@ def joint_units(robot_type: str, joint_names: Sequence[str], driver: object = No
         by_name = {str(name): unit for name, unit in declared.items()}
     elif isinstance(declared, (list, tuple)) and len(declared) == len(joint_names):
         by_name = dict(zip(joint_names, declared, strict=True))
-    default: JointUnit = "deg" if any(tag in robot_type.lower() for tag in _DEGREE_TYPES) else "unknown"
+    degrees = robot_type in VERIFIED_DEGREE_TYPES or any(tag in robot_type.lower() for tag in _DEGREE_TYPES)
+    default: JointUnit = "deg" if degrees else "unknown"
 
     def unit(name: str) -> JointUnit:
         found = by_name.get(name, by_name.get(name.removesuffix(".pos"), default))

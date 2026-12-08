@@ -127,3 +127,24 @@ def test_the_command_refuses_a_threshold_over_three_degrees() -> None:
     with pytest.raises(ValidationError):
         TakeOverWhenAlignedCommand(request_id="", within_deg=30)
     assert TakeOverWhenAlignedCommand(request_id="", within_deg=3).within_deg == 3
+
+
+OPENARM = ["shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_yaw", "wrist_pitch", "wrist_roll"]
+
+
+def test_openarm_reports_seven_arm_joints_and_a_gripper_in_degrees() -> None:
+    """Review #13: OpenArm's driver reports degrees (verified in its source); its gripper never gates."""
+    names = [f"{name}.pos" for name in [*OPENARM, "gripper"]]
+    for robot_type in ("OpenArm_Follower", "OpenArm_Leader"):
+        joints = joint_units(robot_type, names)
+        assert [(joint.unit, joint.role) for joint in joints] == [("deg", "arm")] * 7 + [("deg", "gripper")]
+    bimanual = [f"{side}_{name}.pos" for side in ("left", "right") for name in [*OPENARM, "gripper"]]
+    joints = joint_units("BimanualOpenArm_Follower", bimanual)
+    assert [joint.name for joint in joints if joint.role == "gripper"] == ["left_gripper.pos", "right_gripper.pos"]
+    assert {joint.unit for joint in joints} == {"deg"}
+    assert len([joint for joint in joints if joint.role == "arm"]) == 14
+    # Leader and follower of one OpenArm compare: the takeover card works.
+    follower = dict.fromkeys(names, 10.0)
+    assert compare(joint_units("OpenArm_Follower", names), follower, 0.05, follower, 0.05).comparable
+    # An unverified type stays unknown: never guessed.
+    assert {joint.unit for joint in joint_units("SomeArm_Follower", names)} == {"unknown"}
