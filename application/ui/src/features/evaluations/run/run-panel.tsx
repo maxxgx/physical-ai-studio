@@ -53,8 +53,8 @@ const PILL: Record<ArmPillKind, string> = {
     starting: 'Starting…',
     stopping: 'Stopping…',
     ending: 'Ending session…',
-    off: 'Disconnected',
-    checking: 'Checking arm state',
+    off: 'Arm state unknown',
+    checking: 'Arm state unknown',
 };
 
 export const ArmPill = ({ kind }: { kind: ArmPillKind }) => (

@@ -157,11 +157,11 @@ describe('Leaving the run page', () => {
         expect(view.requests.filter(({ path }) => path.startsWith('end'))).toHaveLength(2);
     }, 15_000);
 
-    it('says Checking arm state when the session is gone, and leaves once the server ends the trial', async () => {
+    it('says Arm state unknown when the session is gone, and leaves once the server ends the trial', async () => {
         const view = renderRunPage({ evaluation: evaluationWith(RUNNING, true), state: state(false), simulated: true });
         await userEvent.click(await screen.findByRole('button', { name: 'Back' }));
 
-        expect(await screen.findByText('Checking arm state')).toBeInTheDocument();
+        expect(await screen.findAllByText('Arm state unknown')).not.toHaveLength(0);
         expect(location()).toBe(RUN_PATH);
 
         await view.setEvaluation(evaluationWith({ status: 'stopped', attempt: 1, ended_by: 'session_closed' }, false));
@@ -393,5 +393,72 @@ describe('Leaving the run page', () => {
         held = true;
         await finishEarly();
         await waitFor(() => expect(view.requests.some(({ path }) => path === 'patch evaluation')).toBe(true));
+    });
+
+    it('keeps a lost session between trials unknown: Back waits for End of the session that drove the arm', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(SCORED('2026-12-08T10:00:00Z'), false),
+            state: teleopState(),
+            simulated: true,
+        });
+        expect(await screen.findByRole('button', { name: 'Back' })).toBeInTheDocument();
+        // The socket drops: the leader drove the arm a moment ago, and the server may still be tearing down.
+        act(() => view.session.setState(null));
+        expect(await screen.findAllByText('Arm state unknown')).not.toHaveLength(0);
+
+        await userEvent.click(screen.getByRole('button', { name: 'Back' }));
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(location()).toBe(RUN_PATH);
+        expect(view.session.sent.some(({ command }) => command === 'release_and_hold')).toBe(false);
+
+        await userEvent.click(await screen.findByRole('button', { name: 'End session…' }));
+        await userEvent.click(
+            within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'End session' })
+        );
+        // The session that drove the arm is the one ended.
+        await waitFor(() => expect(view.requests.map(({ path }) => path)).toContain('end session-1'));
+        await waitFor(() => expect(location()).toBe('/projects/project-1/evaluations/evaluation-1'));
+    });
+
+    it('takes a reconnected session back only on its own hold receipt', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(SCORED('2026-12-08T10:00:00Z'), false),
+            state: teleopState(),
+            simulated: true,
+        });
+        expect(await screen.findByRole('button', { name: 'Back' })).toBeInTheDocument();
+        act(() => view.session.setState(null));
+        act(() => view.session.setState({ ...teleopState(), control: null, takeover: null }));
+
+        await userEvent.click(screen.getByRole('button', { name: 'Back' }));
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'release_and_hold' }));
+        await waitFor(() => expect(location()).not.toBe(RUN_PATH));
+    });
+
+    it('Esc after a refused Start names the trial another session started, not the old Start id', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith({ status: 'pending', attempt: 0 }, false),
+            state: state(),
+            simulated: true,
+            answers: { start: () => apiError(409, 'start_failed', 'Did not start') },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await userEvent.click(await screen.findByRole('button', { name: /^Start trial 01/ }));
+        expect(await screen.findByText(/Did not start/)).toBeInTheDocument();
+
+        // Another session starts the same trial.
+        await view.setEvaluation(
+            getMockedEvaluation({
+                ...evaluationWith(RUNNING, false),
+                live: getMockedLiveTrial({ index: 0, phase: 'running', attempt: 1, session_id: 'session-2' }),
+            })
+        );
+        await userEvent.click(await screen.findByRole('button', { name: /Stop trial/ }));
+        await waitFor(() =>
+            expect(view.requests.find(({ path }) => path === 'abort 0')?.body).toEqual({
+                attempt: 1,
+                session_id: 'session-2',
+            })
+        );
     });
 });

@@ -15,7 +15,7 @@ import {
     getMockedSessionState,
     REBOT_JOINTS,
 } from '../../../test-utils/mocks/mock-observation';
-import { renderRunPage } from '../../../test-utils/run-page-harness';
+import { defaultAck, gate, renderRunPage } from '../../../test-utils/run-page-harness';
 import { jointName } from './arm-card';
 
 /** The follower stands at 0, 10, 20, 30, 40, 50 (and the gripper at 60) in the mocked observation. */
@@ -50,8 +50,12 @@ const LEADER = {
     gripper: -40,
 };
 
-const render = (start: SchemaSceneStart | null = START, control: SchemaSessionState['control'] = null) => {
-    const view = renderRunPage({ evaluation: evaluationWith(start), state: realArm(control) });
+const render = (
+    start: SchemaSceneStart | null = START,
+    control: SchemaSessionState['control'] = null,
+    ackCommand?: Parameters<typeof renderRunPage>[0]['ackCommand']
+) => {
+    const view = renderRunPage({ evaluation: evaluationWith(start), state: realArm(control), ackCommand });
     const publish = (overrides = {}, deltas: Record<string, number> = LEADER) =>
         act(() => view.session.observations.publish(getMockedObservation(overrides, deltas)));
     return { ...view, publish };
@@ -378,5 +382,60 @@ describe('Real arm between trials', () => {
         await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
         expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
         expect(view.session.sent.some(({ command }) => command === 'take_over_when_aligned')).toBe(false);
+    });
+});
+
+describe('Departing', () => {
+    const TELEOP = { type: 'teleop', hz: 30, grace_s: 3 } as never;
+    const gatedHold = () => {
+        const receipt = gate();
+        const ackCommand = async (command: Parameters<typeof defaultAck>[0]) =>
+            command.command === 'release_and_hold' ? (await receipt.promise, defaultAck(command)) : defaultAck(command);
+        return { receipt, ackCommand };
+    };
+    const armed = (view: ReturnType<typeof render>) =>
+        view.session.sent.filter(({ command }) => command === 'take_over_when_aligned').length;
+
+    it('never re-arms the takeover, nor offers Take over or Start, while Finish early holds the arm', async () => {
+        const { receipt, ackCommand } = gatedHold();
+        const view = render(START, TELEOP, ackCommand);
+        view.publish({}, {});
+        await userEvent.click(await screen.findByRole('checkbox', { name: /Scene 1 matches photo/ }));
+        await waitFor(async () => expect(await startButton()).toBeEnabled());
+
+        await userEvent.click(screen.getByRole('button', { name: 'More' }));
+        await userEvent.click(await screen.findByRole('menuitem', { name: 'Finish early…' }));
+        await userEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: /Finish/ }));
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'release_and_hold' }));
+
+        // The hold unloads teleop and says so before its receipt: the page is still between trials, readings aligned.
+        act(() => view.session.setState(realArm()));
+        view.publish({}, { shoulder_lift: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(armed(view)).toBe(0);
+        expect(screen.queryByRole('button', { name: 'Take over now…' })).toBeNull();
+        expect(await startButton()).toBeDisabled();
+
+        await act(async () => receipt.release());
+        await waitFor(() => expect(view.requests.some(({ path }) => path === 'patch evaluation')).toBe(true));
+        expect(armed(view)).toBe(0);
+    });
+
+    it('disables Start while an at-rest leave waits for its hold', async () => {
+        const { receipt, ackCommand } = gatedHold();
+        const view = render(START, TELEOP, ackCommand);
+        view.publish({}, {});
+        await userEvent.click(await screen.findByRole('checkbox', { name: /Scene 1 matches photo/ }));
+        await waitFor(async () => expect(await startButton()).toBeEnabled());
+
+        await userEvent.click(screen.getByRole('button', { name: 'Back' }));
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'release_and_hold' }));
+        act(() => view.session.setState(realArm()));
+        view.publish({}, { shoulder_lift: 1 });
+        expect(await startButton()).toBeDisabled();
+        await userEvent.keyboard(' ');
+        expect(view.requests.some(({ path }) => path.startsWith('start'))).toBe(false);
+        expect(armed(view)).toBe(0);
+        await act(async () => receipt.release());
     });
 });

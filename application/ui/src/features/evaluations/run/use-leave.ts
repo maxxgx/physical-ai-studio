@@ -43,14 +43,39 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
     const [leave, setLeave] = useState<{ state: LeaveState; target: string | null }>({ state: 'idle', target: null });
     const end = $api.useMutation('post', '/api/runtime/sessions/{session_id}/end');
     const isConnected = state?.environment != null;
-    const isLive = evaluation.live != null || run.phase.kind !== 'between';
-    /** The session is gone while the server still has a trial live: what the arm does is not known. */
-    const isUnknown = !isConnected && isLive && run.phase.kind !== 'finished';
+    const current = isConnected ? (state?.session_id ?? null) : null;
+    // The session that could last drive the arm. Losing it (the socket dropped, or a new session took its place)
+    // says nothing about the arm: the server may still be tearing it down with the leader or the model driving.
+    // Only its own hold receipt (back on the same session), its confirmed End, or the server clearing the trial it
+    // drove (``live`` clears only once the teardown is confirmed) settles it.
+    const [owner, setOwner] = useState<string | null>(null);
+    useEffect(() => {
+        if (owner === null && current !== null) {
+            setOwner(current);
+        }
+    }, [owner, current]);
+    const isLost = owner !== null && current !== owner;
+    const ownedLive = useRef(false);
+    useEffect(() => {
+        if (evaluation.live != null) {
+            ownedLive.current = evaluation.live.session_id === owner;
+        } else if (isLost && ownedLive.current) {
+            ownedLive.current = false;
+            setOwner(null);
+        }
+    }, [evaluation.live, owner, isLost]);
+    /** What the arm does is not known: the session that drove it is gone, and nothing confirmed it holds. */
+    const isUnknown = isLost || (!isConnected && evaluation.live != null);
     const atRest = isAtRest(run.phase);
     /** The ``release_and_hold`` of this leave: not sent, in flight, held (its receipt came), or refused. */
     const [release, setRelease] = useState<'idle' | 'sending' | 'held' | 'failed'>('idle');
-    /** Free to go now without asking the session: no session to hold anything. */
-    const isFree = !isConnected && !isLive;
+    /**
+     * Departing (a leave or Finish early under way): nothing may start or hand the arm to the leader, from before the
+     * hold is sent until the page goes or the operator chooses to stay.
+     */
+    const [isDeparting, setIsDeparting] = useState(false);
+    /** Free to go now without asking any session: none could drive the arm, and nothing is live. */
+    const isFree = !isConnected && !isLost && evaluation.live == null && atRest;
     const isBusy = !isFree || leave.state === 'leaving' || leave.state === 'ending';
 
     // Browser back and in-app links are held up the same way as Back.
@@ -98,6 +123,7 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
             go(target);
             return;
         }
+        setIsDeparting(true);
         setRelease('idle');
         setLeave({ state: 'leaving', target });
     };
@@ -121,19 +147,28 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
             go(leave.target);
             return;
         }
-        if (atRest && isConnected && release === 'idle') {
+        // Only the session that drove the arm can say it holds: a lost one needs End (offered at once).
+        if (atRest && isConnected && !isLost && release === 'idle') {
             void releaseAndHold();
         }
-    }, [leave, atRest, isConnected, isFree, release, releaseAndHold, go, run.phase]);
+    }, [leave, atRest, isConnected, isLost, isFree, release, releaseAndHold, go, run.phase]);
 
     /** Stop and leave: the trial is stopped like Esc (held, discarded, unscored), then held at rest, then it goes. */
     const stopAndLeave = () => {
-        setLeave((current) => ({ state: 'leaving', target: current.target }));
+        setIsDeparting(true);
+        setLeave((previous) => ({ state: 'leaving', target: previous.target }));
         void run.abortTrial();
     };
 
     /** Finish early: the arm is held first (the leader may drive it), then the evaluation is finished. */
     const finishEarly = async () => {
+        // Departing before the hold is sent: nothing re-arms the takeover or starts while it is in flight, or after.
+        setIsDeparting(true);
+        if (isLost) {
+            // The session that drove the arm is gone: only its End settles it.
+            setRelease('failed');
+            return;
+        }
         if (isConnected && (await releaseAndHold()) === null) {
             return;
         }
@@ -149,6 +184,13 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         }
     };
 
+    /** Stay after a hold that was not confirmed: the explicit resume (Start and takeover come back). */
+    const stay = () => {
+        setIsDeparting(false);
+        setRelease('idle');
+        keepRunning();
+    };
+
     // Still stopping after 5 s, or a hold the session could not confirm (it waited 15 s): End session… is offered.
     const isStopping = run.phase.kind === 'stopping' && !isStopHeld(run.phase);
     const [isStuck, setIsStuck] = useState(false);
@@ -160,21 +202,23 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         const timer = window.setTimeout(() => setIsStuck(true), STUCK_AFTER_MS);
         return () => window.clearTimeout(timer);
     }, [isStopping]);
-    // End the session that drives the trial (it may be another tab's), not this page's own.
-    const session_id = evaluation.live?.session_id ?? state?.session_id ?? null;
+    // End the session that drives the trial (it may be another tab's), else the one that last could drive the arm.
+    const session_id = evaluation.live?.session_id ?? owner ?? state?.session_id ?? null;
     const endSession = useCallback(async () => {
         if (session_id === null) {
             return;
         }
-        setLeave((current) => ({ state: 'ending', target: current.target }));
+        setLeave((previous) => ({ state: 'ending', target: previous.target }));
         try {
             await end.mutateAsync({ params: { path: { session_id } } });
+            setOwner(null);
             go(leave.target);
         } catch (error) {
             const status =
                 typeof error === 'object' && error !== null && 'http_status' in error ? error.http_status : null;
             if (status === 404) {
                 // Already gone: nothing holds the session any more.
+                setOwner(null);
                 go(leave.target);
             }
             // 504: the teardown is not confirmed; stay on Ending session… and ask again.
@@ -193,8 +237,10 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         request,
         stopAndLeave,
         keepRunning,
-        isStuck: isStuck || release === 'failed',
+        isStuck: isStuck || release === 'failed' || (isLost && leave.state === 'leaving'),
         isUnknown,
+        isDeparting,
+        stay,
         finishEarly,
         endSession,
     };

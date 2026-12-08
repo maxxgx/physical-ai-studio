@@ -171,6 +171,10 @@ export const useRun = (evaluation: SchemaEvaluation) => {
                 return started;
             })
             .catch((error: unknown) => {
+                // A refused Start is no trial of ours: a later stop must not name it.
+                if (ourStart.current?.request_id === request_id) {
+                    ourStart.current = null;
+                }
                 const code = errorCode(error);
                 if (code === 'session_busy') {
                     setIsWaitingForSave(true);
@@ -258,15 +262,18 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         const index = trial.index;
         const live = evaluation.live?.index === index ? evaluation.live : null;
         const attempt = live?.attempt ?? trial.attempt ?? 0;
-        const own = ourStart.current;
-        const body =
-            own !== null &&
-            own.index === index &&
-            (own.attempt === null || live === null || own.attempt === live.attempt)
-                ? { request_id: own.request_id, session_id: own.session_id }
-                : attempt >= 1
-                  ? { attempt }
-                  : null;
+        const own = ourStart.current?.index === index ? ourStart.current : null;
+        // Our Start still in flight (the server shows no other session's): its request id wins even before it lands.
+        // Once the server shows the live attempt and session, those name the trial, whoever started it.
+        const isOwnInFlight =
+            own !== null && own.attempt === null && (live === null || live.session_id === own.session_id);
+        const body = isOwnInFlight
+            ? { request_id: own.request_id, session_id: own.session_id }
+            : live !== null && live.attempt >= 1
+              ? { attempt: live.attempt, session_id: live.session_id }
+              : attempt >= 1
+                ? { attempt }
+                : null;
         return stop(
             () =>
                 body === null

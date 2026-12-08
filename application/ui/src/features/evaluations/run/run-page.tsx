@@ -279,6 +279,11 @@ const StoppingBanner = ({
                     {isStopping ? 'Still stopping' : 'Arm not confirmed held'}
                     <small>If the arm moves, use its emergency stop</small>
                 </span>
+                {!isStopping && (
+                    <Button variant='secondary' onPress={leave.stay}>
+                        Stay
+                    </Button>
+                )}
                 <Button variant='negative' onPress={onEnd}>
                     End session…
                 </Button>
@@ -336,7 +341,8 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const fresh = readings.freshFor(hasLeader && !isLeaderInControl);
     const followerKey = `${state?.environment?.environment_id ?? ''}:${state?.environment?.robot_id ?? ''}`;
     // A real arm starts only on a fresh robot reading: a missing reference pose warns, a missing reading blocks.
-    const armReady = state?.environment != null && (!isRealArm || fresh);
+    // A leave or Finish early under way starts nothing.
+    const armReady = state?.environment != null && (!isRealArm || fresh) && !leave.isDeparting;
     const [takeoverError, setTakeoverError] = useState<string | null>(null);
     const [isTakingOver, setIsTakingOver] = useState(false);
     const between = run.phase.kind === 'between';
@@ -344,6 +350,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const armKey =
         isRealArm &&
         between &&
+        !leave.isDeparting &&
         hasLeader &&
         !isLeaderInControl &&
         fresh &&
@@ -461,6 +468,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     armSteps={
                         isRealArm && between ? (
                             <ArmSteps
+                                canTakeOver={!leave.isDeparting}
                                 scene={trialScene(evaluation, run.trial)}
                                 isLeaderInControl={isLeaderInControl}
                                 onTakeOverNow={() => setIsTakingOver(true)}
@@ -513,7 +521,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                 )}
             </DialogContainer>
             <DialogContainer onDismiss={() => setIsTakingOver(false)}>
-                {isTakingOver && (
+                {isTakingOver && !leave.isDeparting && (
                     <TakeoverDialog
                         jump={takeoverJump(readings.alignment)}
                         fresh={fresh}

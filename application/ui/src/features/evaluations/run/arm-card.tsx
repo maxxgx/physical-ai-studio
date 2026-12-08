@@ -193,6 +193,8 @@ export interface ArmStepsProps {
     isLeaderInControl: boolean;
     /** Take over now…: with the jump when the positions compare, else ``null`` (how far is not known). */
     onTakeOverNow: () => void;
+    /** Whether Take over now… is offered: not while the page departs (the arm is being held). */
+    canTakeOver?: boolean;
     onReconnect: () => void;
     /** Why the last Take over now… failed (the arm was not released), on the step. */
     error?: string | null;
@@ -213,6 +215,7 @@ export const ArmSteps = ({
     scene,
     isLeaderInControl,
     onTakeOverNow,
+    canTakeOver = true,
     onReconnect,
     error = null,
     alignment,
@@ -290,11 +293,13 @@ export const ArmSteps = ({
                         </span>
                     )}
                     <span className={classes.dim}>{armJoints.map(jointName).join(' · ')}</span>
-                    <div className={classes.armFoot}>
-                        <Button variant='secondary' isQuiet onPress={onTakeOverNow}>
-                            Take over now…
-                        </Button>
-                    </div>
+                    {canTakeOver && (
+                        <div className={classes.armFoot}>
+                            <Button variant='secondary' isQuiet onPress={onTakeOverNow}>
+                                Take over now…
+                            </Button>
+                        </div>
+                    )}
                 </div>
                 {pose === null && poseStep}
             </>
@@ -313,16 +318,18 @@ export const ArmSteps = ({
                     )}
                     <BigNumber value={max} label='leader to arm' />
                     <Joints joints={leaderJoints} />
-                    <div className={classes.armFoot}>
-                        <Button
-                            variant='secondary'
-                            isQuiet
-                            isDisabled={takeoverJump(alignment) === null}
-                            onPress={onTakeOverNow}
-                        >
-                            Take over now…
-                        </Button>
-                    </div>
+                    {canTakeOver && (
+                        <div className={classes.armFoot}>
+                            <Button
+                                variant='secondary'
+                                isQuiet
+                                isDisabled={takeoverJump(alignment) === null}
+                                onPress={onTakeOverNow}
+                            >
+                                Take over now…
+                            </Button>
+                        </div>
+                    )}
                 </div>
                 {pose === null && poseStep}
             </>
