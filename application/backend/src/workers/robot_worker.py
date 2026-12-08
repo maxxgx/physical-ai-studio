@@ -10,10 +10,11 @@ because drivers may ignore ``goal_time`` (SO-101 does).
 
 Asked to hold (``hold_key``), the worker latches: from its next tick it sends the measured position as the
 target and ignores ``action`` (a late write from a revoked control never moves the arm) until the session releases
-it (``release_key``) for a new control. It answers the hold only once the hold is applied, not merely queued:
-``HOLD_CONFIRM_SAMPLES`` fresh measurements, each stamped after the hold was sent, within ``near`` of the target and
-moving less than ``settle`` from the one before (per joint, from the session). A worker that is frozen or dead, or a
-driver whose feedback stops, never answers.
+it (``release_key``) for a new control, after which the next command starts from the measured position. It
+answers a hold only on a current window of feedback (see ``_Hold``): fresh measurements stamped after the hold and
+after the request, without gaps, near the target and with a small per-joint excursion over the window. It keeps
+evaluating feedback for as long as it is latched, so a later request never gets an earlier answer. Each answer names
+the robot and the latch. A worker that is frozen or dead, or a driver whose feedback stops, never answers.
 
 Any exception ends the worker. Nothing retries silently.
 """
@@ -30,11 +31,11 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 from loguru import logger
 
-from exceptions import RobotDeviceAlreadyOwnedError
+from exceptions import RobotDeviceAlreadyOwnedError, RuntimeSessionCommandError
 from robots.features import feature_names
 from runtime_session.bus import Bus, publish_status
 from runtime_session.store import ACTION, STATE, FeatureSpec, Store
-from schemas.runtime_session import CommandDone, HeldReply, HoldRequest
+from schemas.runtime_session import CommandDone, HoldReceipt, HoldRequest
 from workers.base import ProcessWorker
 from workers.rate import Rate
 
@@ -70,24 +71,35 @@ def release_key(component: str) -> str:
 
 
 class _Hold:
-    """A latched hold, in the child: its target and the window of measurements that may confirm it.
+    """A latched hold, in the child: its target, and the rolling window of measurements that may confirm it.
 
-    The window holds consecutive fresh measurements, each stamped after the hold was sent, with no gap longer than
-    ``HOLD_GAP_PERIODS`` sample periods. Every one must be within ``near`` of the target, and over the whole window
-    no joint may move more than ``settle`` in total (which bounds the velocity too: ``settle`` over
-    ``HOLD_CONFIRM_S``). Any gap, stale sample or excess starts the window again from the next measurement.
+    Feedback is evaluated for as long as the hold is latched, not just until a first confirmation. The window holds
+    consecutive fresh measurements, each stamped after the hold was sent, with no gap longer than
+    ``HOLD_GAP_PERIODS`` sample periods, and slides to the last ``HOLD_CONFIRM_S``. Every measurement must be within
+    ``near`` of the target, and each joint's excursion over the window (its max - min) within ``settle``. Any gap,
+    stale sample or excess starts the window again. A request is answered only by a qualifying window that includes
+    a measurement taken after the request arrived: an old confirmation is never handed out again.
     """
 
-    def __init__(self, request: HoldRequest, hz: float) -> None:
+    def __init__(self, request: HoldRequest, hz: float, latch: int = 0) -> None:
         self.near = np.asarray(request.near, dtype=np.float64)
         self.settle = np.asarray(request.settle, dtype=np.float64)
         self.max_gap = HOLD_GAP_PERIODS / hz
+        self.latch = latch
+        """Which latch of this worker it is (one per hold, from 1)."""
         self.target: np.ndarray | None = None
         self.sent_at = 0.0
         self.window: list[tuple[float, np.ndarray]] = []
         self.last_stamp: float | None = None
-        self.confirmed: HeldReply | None = None
-        self.waiting: list[asyncio.Future[HeldReply]] = []
+        self.qualifies = False
+        """Whether the window ending at the latest measurement proves the hold right now."""
+        self.waiting: list[tuple[float, asyncio.Future[datetime.datetime]]] = []
+
+    def ask(self, at: float) -> asyncio.Future[datetime.datetime]:
+        """When the hold is proven by a window that includes a measurement stamped after ``at`` (monotonic)."""
+        future: asyncio.Future[datetime.datetime] = asyncio.get_running_loop().create_future()
+        self.waiting.append((at, future))
+        return future
 
     def _fits(self, positions: np.ndarray) -> bool:
         return (
@@ -98,8 +110,8 @@ class _Hold:
         )
 
     def observe(self, positions: np.ndarray, stamp: float) -> None:
-        """Add a measurement to the window, or start the window again."""
-        if self.confirmed is not None or self.target is None:
+        """Add a measurement to the window, or start the window again; answer what it proves."""
+        if self.target is None:
             return
         if stamp <= self.sent_at or (self.last_stamp is not None and stamp <= self.last_stamp):
             # Not a new measurement since the hold or since the last one: never counted. A driver repeating its
@@ -107,23 +119,32 @@ class _Hold:
             return
         gap = self.last_stamp is not None and stamp - self.last_stamp > self.max_gap
         self.last_stamp = stamp
+        self.qualifies = False
         if gap or not self._fits(positions):
             # A gap in feedback, or a measurement away from the target: the window starts again.
             self.window = [(stamp, positions.copy())] if self._fits(positions) else []
             return
         self.window.append((stamp, positions.copy()))
-        first = self.window[0][1]
-        if not bool(np.all(np.abs(positions - first) <= self.settle)):
-            # Moved too far over the window (still moving, or drifting): start again from here.
+        while len(self.window) > HOLD_CONFIRM_SAMPLES and self.window[-1][0] - self.window[1][0] >= HOLD_CONFIRM_S:
+            self.window.pop(0)  # slides: the window still spans HOLD_CONFIRM_S without it
+        values = np.stack([sample for _, sample in self.window])
+        if not bool(np.all(values.max(axis=0) - values.min(axis=0) <= self.settle)):
+            # Moved too far within the window (still moving, drifting or oscillating): start again from here.
             self.window = [(stamp, positions.copy())]
             return
         lasted = self.window[-1][0] - self.window[0][0] >= HOLD_CONFIRM_S
-        if len(self.window) >= HOLD_CONFIRM_SAMPLES and lasted:
-            self.confirmed = HeldReply(held_at=datetime.datetime.now(tz=datetime.UTC))
-            for request in self.waiting:
-                if not request.done():
-                    request.set_result(self.confirmed)
-            self.waiting = []
+        self.qualifies = len(self.window) >= HOLD_CONFIRM_SAMPLES and lasted
+        if self.qualifies:
+            now = datetime.datetime.now(tz=datetime.UTC)
+            still: list[tuple[float, asyncio.Future[datetime.datetime]]] = []
+            for at, future in self.waiting:
+                if future.done():
+                    continue
+                if at < stamp:
+                    future.set_result(now)
+                else:
+                    still.append((at, future))
+            self.waiting = still
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +243,9 @@ class RobotWorker(ProcessWorker["Robot"]):
         self._bus: Bus | None = None
         self._hold: _Hold | None = None
         """The latched hold, in the child; ``None`` while ``action`` is followed."""
+        self._latches = 0
+        self._resync = False
+        """Set by a release: the next command starts from the measured position, not the last one sent."""
 
     @asynccontextmanager
     async def lifecycle(self) -> AsyncIterator[Robot]:
@@ -261,24 +285,33 @@ class RobotWorker(ProcessWorker["Robot"]):
                 publish_status(self._bus, self.component, "failed", str(error))
             raise
 
-    async def _on_hold(self, request: HoldRequest) -> HeldReply:
-        """Latch (once), and answer once the hold is applied; asking again waits for the same hold."""
+    async def _on_hold(self, request: HoldRequest) -> HoldReceipt:
+        """Latch (once), and answer once a current window proves the hold applied; never an earlier answer.
+
+        Raises:
+            RuntimeSessionCommandError: ``follower_changed``: this worker drives another robot than the one named.
+        """
+        robot_id = str(self.recipe.robot_id)
+        if request.robot_id is not None and request.robot_id != robot_id:
+            raise RuntimeSessionCommandError(
+                "Another follower is connected than the one asked to hold.", error_code="follower_changed"
+            )
         if self._hold is None:
-            self._hold = _Hold(request, self.hz)
-        if self._hold.confirmed is not None:
-            return self._hold.confirmed
-        waiting: asyncio.Future[HeldReply] = asyncio.get_running_loop().create_future()
-        self._hold.waiting.append(waiting)
-        return await waiting
+            self._latches += 1
+            self._hold = _Hold(request, self.hz, latch=self._latches)
+        hold = self._hold
+        held_at = await hold.ask(time.monotonic())
+        return HoldReceipt(held_at=held_at, robot_id=robot_id, latch=hold.latch)
 
     async def _on_release(self, _request: CommandDone) -> CommandDone:
         """Follow ``action`` again: a new control was granted. Anything still waiting for the hold is refused."""
         hold, self._hold = self._hold, None
+        self._resync = True
         if hold is not None and hold.target is not None:
             # Whatever ``action`` holds now was written while latched (a late writer): start from the held target.
             self._store.write(ACTION, hold.target, timestamp=time.monotonic())
         if hold is not None:
-            for request in hold.waiting:
+            for _at, request in hold.waiting:
                 if not request.done():
                     request.set_exception(RuntimeError("The hold was released before it was confirmed"))
         return CommandDone()
@@ -303,8 +336,10 @@ class RobotWorker(ProcessWorker["Robot"]):
                 continue
             action = None if self.observe_only else self._store.read(ACTION)
             if action is not None:
-                if command is None:
+                if command is None or self._resync:
+                    # After a hold, a new control eases in from where the arm measures now.
                     command = observation.joint_positions
+                    self._resync = False
                 remaining = action.timestamp - time.monotonic()
                 command = command + (action.value - command) * (tick / remaining) if remaining > tick else action.value
                 context.send_action(command, goal_time=tick * 3)

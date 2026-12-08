@@ -49,9 +49,9 @@ def test_teleop_commands_the_leader_due_at_the_end_of_the_grace_period(store: St
     # The leader's position, due once the grace period is over: the robot worker closes the gap over it.
     action = store.read(ACTION)
     assert action.value.tolist() == [5.0, 6.0]
-    assert action.timestamp == pytest.approx(control.started_at + 1.0)
+    assert action.timestamp == pytest.approx(control.gate.delivered_at + 1.0)
 
-    control.started_at = time.monotonic() - 2.0  # past it: due one reading from now
+    control.gate.delivered_at = time.monotonic() - 2.0  # past it: due one reading from now
     control.on_tick()
     assert store.read(ACTION).timestamp == pytest.approx(time.monotonic() + 1 / control.hz, abs=0.01)
 
@@ -113,4 +113,5 @@ def test_a_slow_first_reading_does_not_use_up_the_grace_period(store: Store, tmp
     control = TeleopControl(store, leader, TeleopControlConfig(grace_s=1.0))
     before = time.monotonic()
     control.on_start()
-    assert control.started_at - before >= 0.2  # the grace period starts once the leader read
+    control.on_tick()
+    assert control.gate.delivered_at - before >= 0.4  # the grace period starts with the first delivered command

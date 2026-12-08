@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -20,8 +19,8 @@ if TYPE_CHECKING:
 class TeleopControl(Control):
     """Command the follower whatever the leader measures, due by the leader's next reading.
 
-    The leader can be anywhere when teleop starts, so for the first ``grace_s``
-    each command is stamped due at the end of the grace period: the robot worker
+    The leader can be anywhere when teleop starts, so for the first ``grace_s`` after
+    its first command reaches the arm, each command is stamped due at the end of the grace period: the robot worker
     closes the gap over it rather than jumping. It tracks the leader the whole
     time, so the follower is on it when the grace period ends.
     """
@@ -35,7 +34,6 @@ class TeleopControl(Control):
         super().__init__(store, config, name="TeleopControl", hz=config.hz, bus=bus)
         self.leader = leader
         self.grace_s = config.grace_s
-        self.started_at = 0.0
 
     def on_start(self) -> None:
         # A leader that reads over a connection idle since it connected (a simulation's virtual
@@ -46,10 +44,14 @@ class TeleopControl(Control):
         except ConnectionError as error:
             logger.info("The leader's first reading failed ({}); reading it again", error)
             self.leader.get_observation()
-        # The grace period starts once the leader reads: a slow first read must not use it up.
-        self.started_at = time.monotonic()
 
     def on_tick(self) -> None:
         observation = self.leader.get_observation()
-        due = max(observation.timestamp + 1 / self.hz, self.started_at + self.grace_s)
-        self.store.write(ACTION, observation.joint_positions, timestamp=due)
+        # Stamped with the leader's capture time, so a guard can tell how old the command's evidence is.
+        self.gate.write(
+            ACTION,
+            observation.joint_positions,
+            timestamp=observation.timestamp + 1 / self.hz,
+            observed_at=observation.timestamp,
+            ease_s=self.grace_s,
+        )

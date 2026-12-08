@@ -244,9 +244,9 @@ def test_the_models_actions_are_due_at_the_end_of_the_grace_period() -> None:
         # The model's action, due once the grace period is over: the robot worker closes the gap over it.
         action = store.read(ACTION)
         np.testing.assert_allclose(action.value, [50.0, 50.0])
-        assert action.timestamp == pytest.approx(control.started_at + 1.0)
+        assert action.timestamp == pytest.approx(control.gate.delivered_at + 1.0)
 
-        control.started_at = time.monotonic() - 2.0  # past it: due one tick from now
+        control.gate.delivered_at = time.monotonic() - 2.0  # past it: due one tick from now
         control.on_tick()
         assert store.read(ACTION).timestamp == pytest.approx(time.monotonic() + 1 / control.hz, abs=0.01)
         control.on_stop()

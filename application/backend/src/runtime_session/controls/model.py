@@ -42,8 +42,9 @@ class ModelControl(Control):
     own thread while the queue keeps playing.
 
     A model can command a pose far from where the follower is (its rest pose,
-    say), so for the first ``grace_s`` each action is stamped due at the end of
-    it: the robot worker closes the gap over that time rather than jumping. The
+    say), so for the first ``grace_s`` after its first action reaches the arm (granted, past start-up and the
+    first inference) each action is stamped due at the end of it: the robot worker closes the gap over that time,
+    from where the arm measures, rather than jumping. The
     model keeps running on the measured state meanwhile.
     """
 
@@ -65,12 +66,10 @@ class ModelControl(Control):
         )
         self.step = 0
         self.grace_s = config.grace_s
-        self.started_at = 0.0
         self._observer = observer
         self._events: _ModelEvents | None = None
 
     def on_start(self) -> None:
-        self.started_at = time.monotonic()
         self._events = self._observer.control_events(self.hz, self.grace_s) if self._observer is not None else None
         session_id = self._observer.session_id if self._observer is not None else ""
         self.source.connect(bus=cast("Any", self._events), session_id=session_id)
@@ -87,8 +86,10 @@ class ModelControl(Control):
         if self._events is not None:
             self._events.step = self.step
         action = self.source.update(observation, {}, self.step)
-        due = max(time.monotonic() + 1 / self.hz, self.started_at + self.grace_s)
-        self.store.write(ACTION, action, timestamp=due)
+        # Eased in from the first action that reaches the arm, however long start-up and the first inference took.
+        self.gate.write(
+            ACTION, action, timestamp=time.monotonic() + 1 / self.hz, observed_at=state.timestamp, ease_s=self.grace_s
+        )
         if self._events is not None:
             duration = time.monotonic() - started
             self._events.emit_tick(
