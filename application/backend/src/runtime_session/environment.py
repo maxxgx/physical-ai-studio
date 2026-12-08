@@ -199,6 +199,8 @@ class Environment:
         self.store = store
         self.leader: Robot | None = None
         """Connected, for controls to borrow; ``None`` while the devices are not connected."""
+        self.follower_instance: str | None = None
+        """The installed follower worker's instance id; ``None`` while none is connected (a reconnect between)."""
         self.failure: str | None = None
         """Why the devices are not running, from when one failed until the next connect."""
         self._bus: Bus | None = None
@@ -317,12 +319,13 @@ class Environment:
             handler = asyncio.create_task(self._handle_failures(devices))
             stack.callback(handler.cancel)
             self.leader = started.get("leader")
+            self.follower_instance = follower.instance_id
             self._devices = stack.pop_all()
         publish_status(self.bus, COMPONENT, "running")
 
     async def _disconnect(self) -> None:
         """Release the devices, if they are connected, and wait for any close in progress to finish."""
-        devices, self._devices, self.leader = self._devices, None, None
+        devices, self._devices, self.leader, self.follower_instance = self._devices, None, None, None
         if devices is not None:
             self._closing = asyncio.ensure_future(self._close(devices))
         closing = self._closing

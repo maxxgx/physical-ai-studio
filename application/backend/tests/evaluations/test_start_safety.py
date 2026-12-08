@@ -375,3 +375,91 @@ async def test_a_lost_episode_before_the_grant_never_moves_the_arm(
     assert session.follower_reading()[0] == pytest.approx(before, abs=0.05)
     trial = (await _read(db_factory, seeded, evaluation)).trials[0]
     assert (trial.status, trial.attempt) == ("pending", 0)
+
+
+async def test_the_time_limit_stops_the_arm_while_the_trial_is_still_being_written(
+    session, runner, db_factory, seeded, monkeypatch
+) -> None:
+    """Review r4 #5: the time limit is a motion deadline, not a database event."""
+    from services.evaluation_service import EvaluationService
+
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=0.5)
+    await _until(lambda: session.follower_reading()[0] is not None)
+    writing, written = asyncio.Event(), asyncio.Event()
+    trial_started = EvaluationService.trial_started
+
+    async def slow_write(self, *args, **kwargs):
+        writing.set()
+        await written.wait()
+        return await trial_started(self, *args, **kwargs)
+
+    monkeypatch.setattr(EvaluationService, "trial_started", slow_write)
+    starting = asyncio.create_task(_start(runner, seeded, evaluation, 0, session, 0))
+    await asyncio.wait_for(writing.wait(), 30)
+    control = session._control.value
+    assert control is not None and not control.gate.revoked
+    await asyncio.sleep(1.0)  # past the limit; the Start still holds the evaluation's lock
+    assert control.gate.revoked  # stopped at the deadline
+    written.set()
+    await starting
+    await _until(lambda: runner.live(evaluation.id) is None, within=30)
+    trial = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert (trial.result, trial.ended_by) == ("fail", "time_limit")
+
+
+async def test_a_recording_lost_after_the_grant_stops_the_arm_and_interrupts_the_attempt(
+    session, runner, db_factory, seeded
+) -> None:
+    """Review r4 #7: a frame write fails after the grant; the recorder discards the episode."""
+    from .test_runner import _dataset
+
+    evaluation = await _prepared(session, runner, db_factory, seeded)
+    await _start(runner, seeded, evaluation, 0, session, 0)
+    control = session._control.value
+    await _until(lambda: session.state().dataset.is_recording)
+    (Path(_dataset(seeded).path) / "fail_frame").touch()
+    await _until(lambda: control.gate.revoked, within=10)
+    await _until(lambda: runner.live(evaluation.id) is None, within=30)
+    trial = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert (trial.status, trial.ended_by, trial.result) == ("stopped", "recording_lost", None)
+    assert trial.held_at is not None
+
+
+async def test_a_start_that_timed_out_during_control_startup_leaves_no_episode_open(
+    session, runner, db_factory, seeded, monkeypatch
+) -> None:
+    """Review r4 #8: cancelled while the model control started (gate shut): held first, then that exact episode
+    discarded, so Start again works."""
+    evaluation = await _prepared(session, runner, db_factory, seeded)
+    monkeypatch.setattr(evaluation_runner, "START_BUDGET_S", 0.5)
+    monkeypatch.setattr(evaluation_runner, "_START_GRACE_S", 0.2)
+    check = session._check_episode_open
+    slow = [True]
+
+    async def slow_startup(token, command):
+        if slow[0]:
+            slow[0] = False
+            await asyncio.sleep(5)  # the control's start-up outlives the Start's budget
+        await check(token, command)
+
+    monkeypatch.setattr(session, "_check_episode_open", slow_startup)
+    with pytest.raises(EvaluationError) as refused:
+        await _start(runner, seeded, evaluation, 0, session, 0)
+    assert refused.value.error_code == "start_failed"
+    assert not session.state().dataset.is_recording  # the opened episode was discarded
+    assert session.state().control is None
+    started = await _start(runner, seeded, evaluation, 0, session, 0)  # and Start again works
+    assert started.status == "running"
+
+
+async def test_a_stop_naming_another_trial_latches_nothing(session, runner, db_factory, seeded) -> None:
+    """Review r4 (r3 #8): a delayed Esc for trial 0 while trial 1 runs is refused before anything is latched."""
+    evaluation = await _prepared(session, runner, db_factory, seeded)
+    await runner.prepare_trial(seeded.project_id, evaluation.id, 1, session.id)
+    await _start(runner, seeded, evaluation, 1, session, 0, request_id="start-trial-1")
+    control = session._control.value
+    with pytest.raises(EvaluationError) as refused:
+        await runner.abort_trial(seeded.project_id, evaluation.id, 0, request_id="start-trial-0", session_id=session.id)
+    assert refused.value.error_code == "start_mismatch"
+    assert not control.gate.revoked

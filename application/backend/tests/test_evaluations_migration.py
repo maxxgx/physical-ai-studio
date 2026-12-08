@@ -294,3 +294,35 @@ def test_v1_upgrade_keeps_every_prototype_row_and_makes_every_dataset_training(t
     assert not columns & {"kind", "origin"}
     command.upgrade(configuration, "head")  # and up again
     assert _counts(database) == before
+
+
+def test_draft_hash_is_backfilled_from_the_consumed_draft_and_dropped(tmp_path: Path) -> None:
+    """Review r4 #6: an evaluation keeps the hash of the body it was started from."""
+    from services.evaluation_drafts import body_hash
+
+    settings = Settings(STORAGE_DIR=tmp_path, DATABASE_FILE="test.db")
+    configuration = MigrationManager(settings).get_alembic_config()
+    command.upgrade(configuration, "c9d3f1a7e254")
+    database = settings.data_dir / settings.database_file
+    body = {"models": [], "trials_per_scene": 2, "environment_id": "env"}
+    with sqlite3.connect(database) as connection:
+        connection.execute("INSERT INTO projects (id, name) VALUES ('p', 'P')")
+        for evaluation_id, draft_id in (("started", "d1"), ("plain", None)):
+            connection.execute(
+                "INSERT INTO evaluations (id, project_id, name, scenes, models, trials_per_scene, trial_order, "
+                "control, after_trial, operator, notes, status, draft_id) "
+                "VALUES (?, 'p', 'E', '[]', '[]', 1, 'blocked', '{}', 'hold', '', '', 'planned', ?)",
+                (evaluation_id, draft_id),
+            )
+        connection.execute(
+            "INSERT INTO evaluation_drafts (id, project_id, body, submitted_evaluation_id) VALUES ('d1', 'p', ?, ?)",
+            (json.dumps(body), "started"),
+        )
+    command.upgrade(configuration, "head")
+    with sqlite3.connect(database) as connection:
+        hashes = dict(connection.execute("SELECT id, draft_hash FROM evaluations").fetchall())
+    assert hashes == {"started": body_hash(body), "plain": None}
+    command.downgrade(configuration, "c9d3f1a7e254")
+    with sqlite3.connect(database) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(evaluations)")}
+    assert "draft_hash" not in columns

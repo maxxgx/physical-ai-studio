@@ -641,6 +641,8 @@ class HoldRequest(BaseModel):
     settle: list[float]
     robot_id: str | None = None
     """The follower to hold: a worker driving another robot refuses (``follower_changed``)."""
+    instance: str | None = None
+    """The robot worker to hold (its instance id): another worker, a reconnect's say, refuses (``follower_changed``)."""
 
 
 class HeldReply(BaseModel):
@@ -654,6 +656,10 @@ class HoldReceipt(HeldReply):
 
     robot_id: str
     latch: int
+    instance: str
+    """Which worker answered (a reconnect makes a new one)."""
+    releases: int
+    """How many releases that worker had taken when it answered: its latch belongs to that release generation."""
 
 
 class SessionEnded(BaseModel):

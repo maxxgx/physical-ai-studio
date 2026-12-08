@@ -317,6 +317,8 @@ class EvaluationDB(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     draft_id: Mapped[str | None] = mapped_column(Text, nullable=True, unique=True, index=True, default=None)
     """The setup draft it was started from: Start's idempotency key."""
+    draft_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    """The ``body_hash`` of that draft as Start consumed it: a repeated Start is this evaluation only with it."""
     clone_of: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     scene_set_origin_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     """The scene set it was made from; unlike ``scene_set_id``, kept when the set is deleted."""

@@ -27,6 +27,7 @@ import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 import numpy as np
 from loguru import logger
@@ -77,8 +78,8 @@ class _Hold:
     consecutive fresh measurements, each stamped after the hold was sent, with no gap longer than
     ``HOLD_GAP_PERIODS`` sample periods, and slides to the last ``HOLD_CONFIRM_S``. Every measurement must be within
     ``near`` of the target, and each joint's excursion over the window (its max - min) within ``settle``. Any gap,
-    stale sample or excess starts the window again. A request is answered only by a qualifying window that includes
-    a measurement taken after the request arrived: an old confirmation is never handed out again.
+    stale sample or excess starts the window again. A request is answered only by a qualifying window made entirely
+    of measurements taken after the request arrived: an old confirmation is never handed out again.
     """
 
     def __init__(self, request: HoldRequest, hz: float, latch: int = 0) -> None:
@@ -96,7 +97,8 @@ class _Hold:
         self.waiting: list[tuple[float, asyncio.Future[datetime.datetime]]] = []
 
     def ask(self, at: float) -> asyncio.Future[datetime.datetime]:
-        """When the hold is proven by a window that includes a measurement stamped after ``at`` (monotonic)."""
+        """When the hold is proven by a full window of measurements all stamped after ``at`` (monotonic): history
+        from before the request never counts towards its answer."""
         future: asyncio.Future[datetime.datetime] = asyncio.get_running_loop().create_future()
         self.waiting.append((at, future))
         return future
@@ -140,7 +142,7 @@ class _Hold:
             for at, future in self.waiting:
                 if future.done():
                     continue
-                if at < stamp:
+                if at < self.window[0][0]:
                     future.set_result(now)
                 else:
                     still.append((at, future))
@@ -234,6 +236,8 @@ class RobotWorker(ProcessWorker["Robot"]):
         """Pass ``session_id`` and ``component`` to report a failure on that session's bus."""
         super().__init__(name=f"RobotWorker-{recipe.robot_id}")
         self.recipe = recipe
+        self.instance_id = uuid4().hex
+        """This worker, not another one for the same robot (a reconnect makes a new one): hold receipts name it."""
         self.store_name = store_name
         self.spec = spec
         self.hz = hz
@@ -244,6 +248,8 @@ class RobotWorker(ProcessWorker["Robot"]):
         self._hold: _Hold | None = None
         """The latched hold, in the child; ``None`` while ``action`` is followed."""
         self._latches = 0
+        self._released = 0
+        """Releases this worker took: the receipt says which release generation its latch belongs to."""
         self._resync = False
         """Set by a release: the next command starts from the measured position, not the last one sent."""
 
@@ -292,7 +298,9 @@ class RobotWorker(ProcessWorker["Robot"]):
             RuntimeSessionCommandError: ``follower_changed``: this worker drives another robot than the one named.
         """
         robot_id = str(self.recipe.robot_id)
-        if request.robot_id is not None and request.robot_id != robot_id:
+        if (request.robot_id is not None and request.robot_id != robot_id) or (
+            request.instance is not None and request.instance != self.instance_id
+        ):
             raise RuntimeSessionCommandError(
                 "Another follower is connected than the one asked to hold.", error_code="follower_changed"
             )
@@ -301,11 +309,14 @@ class RobotWorker(ProcessWorker["Robot"]):
             self._hold = _Hold(request, self.hz, latch=self._latches)
         hold = self._hold
         held_at = await hold.ask(time.monotonic())
-        return HoldReceipt(held_at=held_at, robot_id=robot_id, latch=hold.latch)
+        return HoldReceipt(
+            held_at=held_at, robot_id=robot_id, latch=hold.latch, instance=self.instance_id, releases=self._released
+        )
 
     async def _on_release(self, _request: CommandDone) -> CommandDone:
         """Follow ``action`` again: a new control was granted. Anything still waiting for the hold is refused."""
         hold, self._hold = self._hold, None
+        self._released += 1
         self._resync = True
         if hold is not None and hold.target is not None:
             # Whatever ``action`` holds now was written while latched (a late writer): start from the held target.
