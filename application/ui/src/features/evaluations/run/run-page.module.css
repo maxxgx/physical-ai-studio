@@ -692,3 +692,13 @@
     text-transform: uppercase;
     color: var(--spectrum-global-color-gray-700);
 }
+
+.bannerText {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+}
+
+.bannerText small {
+    color: var(--spectrum-global-color-gray-800);
+}

@@ -537,14 +537,20 @@ export const RunPanel = (panel: PanelProps) => {
         };
     } else if (trial !== null) {
         const busy = phase.kind !== 'running';
+        const override: ArmPillKind | null = ['checking', 'off', 'ending'].includes(panel.restPill)
+            ? panel.restPill
+            : null;
         const pill: ArmPillKind =
-            phase.kind === 'starting'
+            override ??
+            (phase.kind === 'starting'
                 ? 'starting'
                 : phase.kind === 'running'
                   ? 'model'
                   : phase.kind === 'saving'
                     ? panel.restPill
-                    : 'stopping';
+                    : panel.restPill === 'ending'
+                      ? 'ending'
+                      : 'stopping');
         parts =
             phase.kind === 'saving'
                 ? {
@@ -594,7 +600,11 @@ export const RunPanel = (panel: PanelProps) => {
                       bottom: (
                           <>
                               <ScoreButtons run={run} busy={busy} />
-                              <StopButton run={run} busy={phase.kind === 'stopping'} />
+                              <StopButton
+                                  run={run}
+                                  busy={phase.kind === 'stopping'}
+                                  label={panel.restPill === 'ending' ? 'Ending session…' : undefined}
+                              />
                           </>
                       ),
                   };

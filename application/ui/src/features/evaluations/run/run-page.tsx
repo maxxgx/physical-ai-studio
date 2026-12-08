@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import {
     ActionButton,
@@ -33,6 +33,7 @@ import { isNotFound, useEvaluationId } from '../use-evaluation-id';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
 import { RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
 import { ArmPillKind, RunPanel } from './run-panel';
+import { LeaveController, useLeave } from './use-leave';
 import { RunController, useRun } from './use-run';
 
 import classes from './run-page.module.css';
@@ -248,28 +249,32 @@ const ResultsSoFar = ({ evaluation, onClose }: { evaluation: SchemaEvaluation; o
     );
 };
 
-export interface RunExits {
-    /** Back, browser back and Leave, resume later: once the arm is held. */
-    leave: () => void;
-    finishEarly: () => void;
-    /** What the panel shows while stopping (still stopping, ending the session, leaving once held). */
-    stoppingBanner?: ReactNode;
-    /** The arm's state between trials. */
-    restPill: ArmPillKind;
-}
-
-/** The run page's exits; U7 makes them wait for the arm's hold. */
-const useRunExits = (evaluation: SchemaEvaluation, _run: RunController, onFinish: () => void): RunExits => {
-    const { project_id } = useProjectId();
-    const navigate = useNavigate();
-    const { state } = useRuntimeSession();
-    const results = paths.project.evaluations.show({ project_id, evaluation_id: evaluation.id ?? '' });
-    return {
-        leave: () => navigate(results),
-        finishEarly: onFinish,
-        restPill: state?.environment == null ? 'off' : state.control?.type === 'teleop' ? 'leader' : 'held',
-    };
-};
+/** What the panel says while a stop is unacknowledged: leaving once held, still stopping, ending the session. */
+const StoppingBanner = ({ leave, onEnd }: { leave: LeaveController; onEnd: () => void }) => (
+    <>
+        {leave.leave === 'leaving' && (
+            <div className={classes.banner} data-tone='info' role='status'>
+                Leaving once the arm is held
+            </div>
+        )}
+        {leave.isStuck && leave.leave !== 'ending' && (
+            <div className={classes.banner} data-tone='bad' role='alert'>
+                <span className={classes.bannerText}>
+                    Still stopping
+                    <small>If the arm moves, use its emergency stop</small>
+                </span>
+                <Button variant='negative' onPress={onEnd}>
+                    End session…
+                </Button>
+            </div>
+        )}
+        {leave.leave === 'ending' && (
+            <div className={classes.banner} data-tone='bad' role='status'>
+                Ending session…
+            </div>
+        )}
+    </>
+);
 
 const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const { project_id } = useProjectId();
@@ -279,7 +284,18 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const [isResultsOpen, setResultsOpen] = useState(false);
     const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
     const [isFinishing, setIsFinishing] = useState(false);
-    const exits = useRunExits(evaluation, run, () => setIsFinishing(true));
+    const [isEnding, setIsEnding] = useState(false);
+    const leave = useLeave(evaluation, run);
+    const restPill: ArmPillKind =
+        leave.leave === 'ending'
+            ? 'ending'
+            : leave.isUnknown
+              ? leave.leave === 'leaving'
+                  ? 'checking'
+                  : 'off'
+              : state?.control?.type === 'teleop'
+                ? 'leader'
+                : 'held';
     const runAgain = $api.useMutation('post', RUN_AGAIN);
     const guarded = isGuarded(run.phase);
     const trials = evaluation.trials ?? [];
@@ -303,7 +319,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     return (
         <>
             <WorkspaceHeader
-                onBack={exits.leave}
+                onBack={() => leave.request(null)}
                 title={evaluation.scene_set_name || evaluation.name}
                 subtitle={formatWhen(evaluationWhen(evaluation))}
                 robot={
@@ -338,7 +354,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     </ActionButton>
                     <Menu
                         disabledKeys={guarded ? ['leave', 'finish'] : run.phase.kind === 'finished' ? ['finish'] : []}
-                        onAction={(key) => (key === 'leave' ? exits.leave() : exits.finishEarly())}
+                        onAction={(key) => (key === 'leave' ? leave.request(null) : setIsFinishing(true))}
                     >
                         <Item key='leave'>Leave, resume later</Item>
                         <Item key='finish'>Finish early…</Item>
@@ -357,19 +373,46 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                 <RunPanel
                     evaluation={evaluation}
                     run={run}
-                    restPill={exits.restPill}
+                    restPill={restPill}
                     armReady={state?.environment != null}
                     isCovered={isResultsOpen}
                     onUncover={() => setResultsOpen(false)}
                     onEdit={setEditing}
                     onNote={setEditing}
-                    stoppingBanner={exits.stoppingBanner}
+                    stoppingBanner={<StoppingBanner leave={leave} onEnd={() => setIsEnding(true)} />}
                     onRunAgain={() => void onRunAgain()}
                 />
             </main>
             <DialogContainer onDismiss={() => setEditing(null)}>
                 {editing !== null && (
                     <TrialEditorDialog evaluation={evaluation} trial={editing} close={() => setEditing(null)} />
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={leave.keepRunning}>
+                {leave.leave === 'confirm' && run.trial !== null && (
+                    <AlertDialog
+                        title={`Stop trial ${trialNumber(run.trial.index)} and leave?`}
+                        variant='warning'
+                        primaryActionLabel='Stop and leave'
+                        cancelLabel='Keep running'
+                        onPrimaryAction={leave.stopAndLeave}
+                        onCancel={leave.keepRunning}
+                    >
+                        {trialModel(evaluation, run.trial)?.name}
+                    </AlertDialog>
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={() => setIsEnding(false)}>
+                {isEnding && (
+                    <AlertDialog
+                        title='End session?'
+                        variant='destructive'
+                        primaryActionLabel='End session'
+                        cancelLabel='Cancel'
+                        onPrimaryAction={() => void leave.endSession()}
+                    >
+                        {`Trial ${run.trial ? trialNumber(run.trial.index) : ''} isn’t saved`}
+                    </AlertDialog>
                 )}
             </DialogContainer>
             <DialogContainer onDismiss={() => setIsFinishing(false)}>

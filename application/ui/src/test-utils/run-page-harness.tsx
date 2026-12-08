@@ -1,6 +1,6 @@
 import { act } from '@testing-library/react';
 import { HttpResponse } from 'msw';
-import { Route, Routes, useLocation } from 'react-router';
+import { Link, Route, Routes, useLocation } from 'react-router';
 
 import { SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionState } from '../api/openapi-spec';
 import { http } from '../api/utils';
@@ -45,6 +45,8 @@ interface Answers {
     prepare?: (index: number) => unknown;
     result?: (index: number, body: { result: string; attempt: number }) => unknown;
     abort?: (index: number) => unknown;
+    /** End session; ``undefined`` answers 200. */
+    end?: () => unknown;
 }
 
 /**
@@ -98,7 +100,7 @@ export const renderRunPage = ({
                 const index = Number(params.index);
                 requests.push({ path: `start ${index}`, body: await request.json() });
                 const started = { ...trialAt(index), status: 'running' as const, started_at: new Date().toISOString() };
-                return answers.start ? (answers.start(started) as never) : json(started);
+                return ((await answers.start?.(started)) ?? json(started)) as never;
             }
         ),
         http.post(
@@ -117,7 +119,7 @@ export const renderRunPage = ({
             async ({ params, request }) => {
                 const index = Number(params.index);
                 requests.push({ path: `abort ${index}`, body: await request.json() });
-                return answers.abort ? (answers.abort(index) as never) : json({ ...trialAt(index), status: 'pending' });
+                return ((await answers.abort?.(index)) ?? json({ ...trialAt(index), status: 'pending' })) as never;
             }
         ),
         http.patch(
@@ -150,9 +152,9 @@ export const renderRunPage = ({
             current = { ...current, status: 'finished', finished_early: true };
             return json(current);
         }),
-        http.post('/api/runtime/sessions/{session_id}/end', ({ params }) => {
+        http.post('/api/runtime/sessions/{session_id}/end', async ({ params }) => {
             requests.push({ path: `end ${params.session_id}`, body: null });
-            return json({ ended_at: new Date().toISOString() });
+            return ((await answers.end?.()) ?? json({ ended_at: new Date().toISOString() })) as never;
         })
     );
 
@@ -166,6 +168,7 @@ export const renderRunPage = ({
                     <Route path='models' element={<h1>Models page</h1>} />
                 </Routes>
                 <Location />
+                <Link to={`/projects/${RUN_PROJECT}/models`}>Go to models</Link>
             </session.Provider>
         </WorkspaceRobotProvider>,
         {
