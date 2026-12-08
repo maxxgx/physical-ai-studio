@@ -8,11 +8,17 @@ the last command ``1/hz / time left`` of the way to the action, so it arrives at
 the stamp. Anything stamped within a tick is sent as is. The worker interpolates
 because drivers may ignore ``goal_time`` (SO-101 does).
 
+Asked to hold (``hold_key``), the worker stops following ``action`` at its next tick: it sends the measured
+position, writes it as the new ``action``, and only then answers. That answer is the session's proof that the arm
+holds; a worker that is frozen or dead never gives it.
+
 Any exception ends the worker. Nothing retries silently.
 """
 
 from __future__ import annotations
 
+import asyncio
+import datetime
 import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -24,6 +30,7 @@ from exceptions import RobotDeviceAlreadyOwnedError
 from robots.features import feature_names
 from runtime_session.bus import Bus, publish_status
 from runtime_session.store import ACTION, STATE, FeatureSpec, Store
+from schemas.runtime_session import CommandDone, HeldReply
 from workers.base import ProcessWorker
 from workers.rate import Rate
 
@@ -34,6 +41,11 @@ if TYPE_CHECKING:
     from physicalai.robot import Robot
 
 DEFAULT_ROBOT_HZ = 100.0
+
+
+def hold_key(component: str) -> str:
+    """Where a session's robot worker for ``component`` (``environment/follower``) answers a hold."""
+    return f"rpc/{component}/hold"
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +142,8 @@ class RobotWorker(ProcessWorker["Robot"]):
         self.session_id = session_id
         self.component = component
         self._bus: Bus | None = None
+        self._holds: list[asyncio.Future[HeldReply]] = []
+        """Hold requests waiting for the next tick (in the child)."""
 
     @asynccontextmanager
     async def lifecycle(self) -> AsyncIterator[Robot]:
@@ -145,6 +159,9 @@ class RobotWorker(ProcessWorker["Robot"]):
                     if not self.observe_only:
                         observation = driver.get_observation()
                         self._store.write(ACTION, observation.joint_positions, timestamp=observation.timestamp)
+                        if self._bus is not None and self.component is not None:
+                            self._holds = []
+                            self._bus.serve(hold_key(self.component), CommandDone, self._on_hold)
                     yield driver
                 finally:
                     driver.disconnect()
@@ -165,6 +182,12 @@ class RobotWorker(ProcessWorker["Robot"]):
                 publish_status(self._bus, self.component, "failed", str(error))
             raise
 
+    async def _on_hold(self, _request: CommandDone) -> HeldReply:
+        """Answer once the drive loop holds the measured position (its next tick)."""
+        waiting: asyncio.Future[HeldReply] = asyncio.get_running_loop().create_future()
+        self._holds.append(waiting)
+        return await waiting
+
     async def _drive(self, context: Robot) -> None:
         rate = Rate(self.hz, name=self.name)
         tick = 1.0 / self.hz
@@ -172,6 +195,18 @@ class RobotWorker(ProcessWorker["Robot"]):
         while not self.should_stop():
             observation = context.get_observation()
             self._store.write(STATE, observation.joint_positions, timestamp=observation.timestamp)
+            if self._holds:
+                # Hold where the arm is now: the measured position becomes the command and the action.
+                command = observation.joint_positions
+                self._store.write(ACTION, command, timestamp=time.monotonic())
+                context.send_action(command, goal_time=tick * 3)
+                held = HeldReply(held_at=datetime.datetime.now(tz=datetime.UTC))
+                waiting, self._holds = self._holds, []
+                for request in waiting:
+                    if not request.done():
+                        request.set_result(held)
+                await rate.sleep()
+                continue
             action = None if self.observe_only else self._store.read(ACTION)
             if action is not None:
                 if command is None:

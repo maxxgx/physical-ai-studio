@@ -112,7 +112,7 @@ from settings import get_settings
 from workers import dataset_worker as dataset_rpc
 from workers.base import WorkerStartupError
 from workers.dataset_worker import RecordingStatus
-from workers.robot_worker import RobotWorker
+from workers.robot_worker import RobotWorker, hold_key
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -143,6 +143,9 @@ _RELEASE_S = 10.0
 
 _PARK_S = RobotWorker.stop_timeout_s + 5.0
 """How long a load waits for a closing session that holds one of its robots, which may park first."""
+
+_HOLD_ASK_S = 2.0
+"""How long one ask for the follower's hold waits before asking again."""
 
 _COMMAND_WAIT_S = 600.0
 """How long a command passed on to a worker may take: as long as the socket waits for any command."""
@@ -1390,9 +1393,32 @@ class RuntimeSession:
                     _hold(loaded.environment.store)
             finally:
                 self._emit(StateMessage(data=self.state()))
-            held = datetime.datetime.now(tz=datetime.UTC)
+            held = await self._robot_holds()
         logger.info("Session {} holds the follower before ending episode {}", self.id, episode_id)
-        return HeldReply(held_at=held)
+        return held
+
+    async def _robot_holds(self) -> HeldReply:
+        """Ask the follower's robot worker to hold, and wait for its answer: the only proof the arm holds.
+
+        A frozen or dead worker never answers: this keeps asking until it does or the session closes.
+
+        Raises:
+            RuntimeSessionCommandError: ``session_closed``; or what the worker refused.
+        """
+        key = hold_key(f"{ENVIRONMENT}/follower")
+        warned = False
+        while not self.closed.is_set():
+            try:
+                return await self.bus.request(key, CommandDone(), HeldReply, timeout=_HOLD_ASK_S)
+            except (TimeoutError, NoResponderError) as error:
+                if not warned:
+                    logger.warning("Session {}: the follower has not confirmed its hold yet ({})", self.id, error)
+                    warned = True
+                with contextlib.suppress(TimeoutError):  # nothing serves it (yet): ask again shortly
+                    await asyncio.wait_for(self.closed.wait(), 0.2)
+            except BusRequestError as error:
+                raise RuntimeSessionCommandError(error.message, error_code=error.error_code) from error
+        raise RuntimeSessionCommandError("The session closed.", error_code="session_closed")
 
     async def hold_and_end(
         self, dataset_id: UUID, episode_id: str, *, save: bool

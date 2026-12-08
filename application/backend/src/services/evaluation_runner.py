@@ -49,7 +49,6 @@ from schemas.runtime_session import (
     LoadDatasetCommand,
     LoadModelCommand,
     ModelEpisodeStarted,
-    SetControlCommand,
     StartModelEpisodeCommand,
 )
 from services.dataset_service import DatasetService
@@ -534,15 +533,16 @@ class EvaluationRunner:
             running.ending = None
             running.enter("saving")
             return
-        except Exception:
-            logger.exception(
-                "Evaluation {} trial {}: the hold failed; holding another way", running.evaluation_id, running.index
-            )
-            with contextlib.suppress(Exception):
-                await _command(
-                    session, "set_control", SetControlCommand(request_id="", control=None), timeout=_STOP_COMMAND_S
-                )
-            running.held_at = _now()
+        except Exception as error:
+            # Only the robot worker's answer proves a hold: without it the trial stays Stopping…, held_at null,
+            # until the arm answers a later stop or End session ends the session.
+            logger.exception("Evaluation {} trial {}: the hold failed", running.evaluation_id, running.index)
+            running.held_at = None
+            running.enter("running")
+            raise EvaluationError(
+                f"The arm did not confirm it holds: {error}. Try again, or end the session.",
+                error_code="hold_unconfirmed",
+            ) from error
         running.enter("saving")
 
     async def _ended(self, running: _Running) -> tuple[int | None, str | None]:
