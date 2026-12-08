@@ -469,6 +469,15 @@ class EvaluationService:
             evaluation,
             [*(score.label_ids or []), *score.add_label_ids, *score.remove_label_ids, *(add_label_ids or [])],
         )
+        await self._check_editable(project_id, evaluation.id, trial.index)
+        _check_timeout_success(
+            evaluation,
+            trial,
+            result=score.result or trial.result,
+            label_ids=score.label_ids,
+            add_label_ids=[*score.add_label_ids, *(add_label_ids or [])],
+            remove_label_ids=score.remove_label_ids,
+        )
         adds_timeout = check_timeout_not_added(
             evaluation, trial, label_ids=score.label_ids, add_label_ids=score.add_label_ids
         )
@@ -515,6 +524,16 @@ class EvaluationService:
             raise EvaluationError(
                 "A label cannot be put on and taken off at once.", error_code="label_conflict", http_status=400
             )
+        if evaluation.trials[index].status != "running":
+            await self._check_editable(project_id, evaluation_id, index)
+            _check_timeout_success(
+                evaluation,
+                evaluation.trials[index],
+                result=evaluation.trials[index].result,
+                label_ids=None,
+                add_label_ids=annotation.add_label_ids,
+                remove_label_ids=annotation.remove_label_ids,
+            )
         adds_timeout = check_timeout_not_added(
             evaluation, evaluation.trials[index], label_ids=None, add_label_ids=annotation.add_label_ids
         )
@@ -536,6 +555,21 @@ class EvaluationService:
                 check_timeout_not_added(evaluation, fresh, label_ids=None, add_label_ids=annotation.add_label_ids)
             raise self._refusal(fresh, annotation.attempt)
         return await self._read_trial(project_id, evaluation_id, index)
+
+    async def _check_editable(self, project_id: UUID, evaluation_id: UUID, index: int) -> None:
+        """Refuse changing a result unless it is the latest, with no Start since. A trial that stopped without a
+        result can always get its first one (the time limit's save failed, say).
+
+        Raises:
+            EvaluationError: ``trial_locked`` (409).
+        """
+        fresh = await self.get_evaluation(project_id, evaluation_id)
+        trial = fresh.trials[index]
+        if trial.status == "scored" and not trial.editable:
+            raise EvaluationError(
+                f"Trial {index} is locked: only the latest result can change, until the next trial starts.",
+                error_code="trial_locked",
+            )
 
     @staticmethod
     def _refusal(trial: EvaluationTrial, attempt: int) -> EvaluationError:
@@ -758,6 +792,33 @@ def check_timeout_not_added(
             http_status=400,
         )
     return adds
+
+
+def _check_timeout_success(
+    evaluation: Evaluation,
+    trial: EvaluationTrial,
+    *,
+    result: str | None,
+    label_ids: list[UUID] | None,
+    add_label_ids: list[UUID],
+    remove_label_ids: list[UUID],
+) -> None:
+    """Refuse Success on a trial that keeps Timeout: a timed-out trial is a Fail unless Timeout is taken off.
+
+    Raises:
+        EvaluationError: ``timeout_success`` (400).
+    """
+    timeout = timeout_label(evaluation)
+    if timeout is None or result != "success":
+        return
+    labels = set(label_ids) if label_ids is not None else (set(trial.label_ids) | set(add_label_ids))
+    labels -= set(remove_label_ids)
+    if timeout.id in labels:
+        raise EvaluationError(
+            f"A trial carrying {timeout.name} cannot be a Success; take {timeout.name} off first.",
+            error_code="timeout_success",
+            http_status=400,
+        )
 
 
 def check_hotkey_conflicts(keys: list[str | None]) -> None:

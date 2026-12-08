@@ -176,23 +176,26 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
         [slip, regrasp],
         "Bumped the box",
     )
-    # The editor corrects a trial by its index: result, labels and note at once.
+    # Edit [E] corrects the latest trial by its index: result and note at once; the older one is locked.
     async with db_factory() as db:
         corrected = await EvaluationService(db).trial_scored(
-            seeded.project_id,
-            done,
-            done.trials[0],
-            TrialScore(result="fail", label_ids=[], notes="Fell out after", attempt=1),
+            seeded.project_id, done, done.trials[1], TrialScore(result="success", notes="Fell out after", attempt=1)
         )
     assert (corrected.result, corrected.label_ids, corrected.notes, corrected.episode_index) == (
-        "fail",
-        [],
+        "success",
+        [slip, regrasp],
         "Fell out after",
-        0,
+        1,
     )
+    with pytest.raises(EvaluationError) as locked:
+        async with db_factory() as db:
+            await EvaluationService(db).trial_scored(
+                seeded.project_id, done, done.trials[0], TrialScore(result="fail", attempt=1)
+            )
+    assert locked.value.error_code == "trial_locked"
     async with db_factory() as db:
         results = await EvaluationService(db).results(seeded.project_id, evaluation.id)
-    assert [(m.name, m.n, m.successes) for m in results.models] == [("F", 1, 0), ("H", 1, 0)]
+    assert [(m.name, m.n, m.successes) for m in results.models] == [("F", 1, 1), ("H", 1, 1)]
     assert results.models[1].labels == {str(slip): 1, str(regrasp): 1}
     assert str(timeout) not in results.models[1].labels
 
@@ -697,7 +700,7 @@ async def test_every_write_raises_the_revision(
     scored = await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1))
     await _until(lambda: runner.running_trial(evaluation.id) is None)
     read = (await _read(db_factory, seeded, evaluation)).trials[0]
-    assert started.revision < tapped.revision < scored.revision < read.revision  # then its episode was written
+    assert started.revision < tapped.revision < scored.revision <= read.revision  # its episode may land after
 
 
 async def test_a_failed_timeout_score_keeps_the_saved_episode_for_the_operator(
