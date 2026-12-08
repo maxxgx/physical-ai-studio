@@ -32,9 +32,10 @@ import { TrialEditorDialog } from '../trial-editor';
 import { newEvaluationUrl } from '../urls';
 import { isNotFound, useEvaluationId } from '../use-evaluation-id';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
-import { ArmSteps, jointName, poseOffsets, TAKEOVER_MAX_DEG, useArmReadings, WITHIN_DEG } from './arm-card';
+import { ArmSteps, poseOffsets, TAKEOVER_MAX_DEG, takeoverJump, useArmReadings, WITHIN_DEG } from './arm-card';
 import { latestScored, RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
 import { ArmPillKind, isReadyToStart, RunPanel, useIsSimulatedRobot } from './run-panel';
+import { TakeoverDialog } from './takeover-dialog';
 import { LeaveController, useLeave } from './use-leave';
 import { RunController, useRun } from './use-run';
 import { useRunKeys } from './use-run-keys';
@@ -42,11 +43,6 @@ import { useRunKeys } from './use-run-keys';
 import classes from './run-page.module.css';
 
 /** What Take over now… warns of: the largest jump when the positions compare, else that it is not known. */
-const jumpText = (jump: { degrees: number; joint: string } | null) =>
-    jump
-        ? `The arm jumps up to ${jump.degrees}° (${jointName(jump.joint).toLowerCase()})`
-        : 'The arm jumps to the leader’s pose, however far';
-
 const RUN_AGAIN = '/api/projects/{project_id}/evaluations/{evaluation_id}/run-again';
 
 /** While the model drives or a start, stop or save is unresolved, the page is guarded: no Results, no ⋮ exits. */
@@ -262,7 +258,15 @@ const ResultsSoFar = ({ evaluation, onClose }: { evaluation: SchemaEvaluation; o
 };
 
 /** What the panel says while a stop is unacknowledged: leaving once held, still stopping, ending the session. */
-const StoppingBanner = ({ leave, onEnd }: { leave: LeaveController; onEnd: () => void }) => (
+const StoppingBanner = ({
+    leave,
+    onEnd,
+    isStopping,
+}: {
+    leave: LeaveController;
+    onEnd: () => void;
+    isStopping: boolean;
+}) => (
     <>
         {leave.leave === 'leaving' && (
             <div className={classes.banner} data-tone='info' role='status'>
@@ -272,7 +276,7 @@ const StoppingBanner = ({ leave, onEnd }: { leave: LeaveController; onEnd: () =>
         {leave.isStuck && leave.leave !== 'ending' && (
             <div className={classes.banner} data-tone='bad' role='alert'>
                 <span className={classes.bannerText}>
-                    Still stopping
+                    {isStopping ? 'Still stopping' : 'Arm not confirmed held'}
                     <small>If the arm moves, use its emergency stop</small>
                 </span>
                 <Button variant='negative' onPress={onEnd}>
@@ -327,16 +331,20 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         .filter(({ role }) => (role ?? 'arm') === 'arm')
         .map(({ name }) => name);
     const isLeaderInControl = state?.control?.type === 'teleop';
-    const fresh = readings.freshFor(isLeaderInControl);
+    // A follower-only arm (no leader configured) has nothing to match: its follower reading alone gates Start.
+    const hasLeader = state?.environment?.leader_id != null;
+    const fresh = readings.freshFor(hasLeader && !isLeaderInControl);
+    const followerKey = `${state?.environment?.environment_id ?? ''}:${state?.environment?.robot_id ?? ''}`;
     // A real arm starts only on a fresh robot reading: a missing reference pose warns, a missing reading blocks.
     const armReady = state?.environment != null && (!isRealArm || fresh);
     const [takeoverError, setTakeoverError] = useState<string | null>(null);
-    const [takeOver, setTakeOver] = useState<{ jump: { degrees: number; joint: string } | null } | null>(null);
+    const [isTakingOver, setIsTakingOver] = useState(false);
     const between = run.phase.kind === 'between';
     // Armed once per trial in hand: the server hands the arm to the leader within 3° on fresh readings, by itself.
     const armKey =
         isRealArm &&
         between &&
+        hasLeader &&
         !isLeaderInControl &&
         fresh &&
         readings.alignment?.comparable &&
@@ -455,11 +463,12 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                             <ArmSteps
                                 scene={trialScene(evaluation, run.trial)}
                                 isLeaderInControl={isLeaderInControl}
-                                onTakeOverNow={(jump) => setTakeOver({ jump })}
+                                onTakeOverNow={() => setIsTakingOver(true)}
                                 onReconnect={() => void send({ command: 'reload_environment' })}
                                 alignment={readings.alignment}
                                 observation={readings.observation}
-                                fresh={fresh}
+                                fresh={readings.isFollowerFresh}
+                                hasLeader={hasLeader}
                                 armJoints={armJoints}
                                 error={takeoverError}
                             />
@@ -474,7 +483,13 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     onUncover={() => setResultsOpen(false)}
                     onEdit={setEditing}
                     onNote={setEditing}
-                    stoppingBanner={<StoppingBanner leave={leave} onEnd={() => setIsEnding(true)} />}
+                    stoppingBanner={
+                        <StoppingBanner
+                            leave={leave}
+                            onEnd={() => setIsEnding(true)}
+                            isStopping={run.phase.kind === 'stopping'}
+                        />
+                    }
                     onRunAgain={() => void onRunAgain()}
                 />
             </main>
@@ -497,22 +512,19 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     </AlertDialog>
                 )}
             </DialogContainer>
-            <DialogContainer onDismiss={() => setTakeOver(null)}>
-                {takeOver !== null && (
-                    <AlertDialog
-                        title='Take over now?'
-                        variant='warning'
-                        primaryActionLabel='Take over'
-                        cancelLabel='Cancel'
-                        onPrimaryAction={() =>
+            <DialogContainer onDismiss={() => setIsTakingOver(false)}>
+                {isTakingOver && (
+                    <TakeoverDialog
+                        jump={takeoverJump(readings.alignment)}
+                        fresh={fresh}
+                        followerKey={followerKey}
+                        onTakeOver={() =>
                             void send({ command: 'set_control', control: { type: 'teleop' } as never }).then((ack) =>
                                 // The arm could not be released to the leader (``release_failed``): said on the step.
                                 setTakeoverError(ack.ok ? null : (ack.error?.message ?? 'The arm was not released'))
                             )
                         }
-                    >
-                        {jumpText(takeOver.jump)}
-                    </AlertDialog>
+                    />
                 )}
             </DialogContainer>
             <DialogContainer onDismiss={() => setIsEnding(false)}>
@@ -524,7 +536,9 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                         cancelLabel='Cancel'
                         onPrimaryAction={() => void leave.endSession()}
                     >
-                        {`Trial ${run.trial ? trialNumber(run.trial.index) : ''} isn’t saved`}
+                        {run.phase.kind === 'stopping'
+                            ? `Trial ${run.trial ? trialNumber(run.trial.index) : ''} isn’t saved`
+                            : 'The robot’s session ends'}
                     </AlertDialog>
                 )}
             </DialogContainer>

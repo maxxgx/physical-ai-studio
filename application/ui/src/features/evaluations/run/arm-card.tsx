@@ -97,9 +97,9 @@ export const useArmReadings = () => {
         typeof age === 'number' &&
         Number.isFinite(age) &&
         age <= FRESH_S;
-    /** Fresh enough to act on: with the leader in control the follower alone; otherwise the alignment as well. */
-    const freshFor = (isLeaderInControl: boolean) => fresh && (isLeaderInControl || alignment?.fresh === true);
-    return { observation: observation ?? null, alignment, freshFor };
+    /** Fresh enough to act on: the follower, and the leader's alignment too when a leader is to be matched. */
+    const freshFor = (needsLeader: boolean) => fresh && (!needsLeader || alignment?.fresh === true);
+    return { observation: observation ?? null, alignment, freshFor, isFollowerFresh: fresh };
 };
 
 interface Offset {
@@ -128,6 +128,21 @@ export const poseOffsets = (
 };
 
 const round = (value: number) => Math.round(Math.abs(value));
+
+export interface Jump {
+    degrees: number;
+    joint: string;
+}
+
+/** How far the arm jumps to the leader on a takeover, by its worst arm joint; ``null`` when they can't be compared. */
+export const takeoverJump = (alignment: SchemaAlignment | null): Jump | null => {
+    if (alignment === null || alignment.comparable === false || alignment.unit !== 'deg') {
+        return null;
+    }
+    const worst = (alignment.joints ?? []).find(({ role }) => role === 'arm');
+    const max = alignment.max_arm ?? null;
+    return worst === undefined || max === null ? null : { degrees: round(max), joint: worst.name };
+};
 
 const JointList = ({ joints, label }: { joints: Offset[]; label: string }) => (
     <div className={classes.joints} role='list' aria-label={label}>
@@ -177,13 +192,16 @@ export interface ArmStepsProps {
     /** Whether the leader drives the follower now. */
     isLeaderInControl: boolean;
     /** Take over now…: with the jump when the positions compare, else ``null`` (how far is not known). */
-    onTakeOverNow: (jump: { degrees: number; joint: string } | null) => void;
+    onTakeOverNow: () => void;
     onReconnect: () => void;
     /** Why the last Take over now… failed (the arm was not released), on the step. */
     error?: string | null;
     alignment: SchemaAlignment | null;
     observation: SchemaObservationMessage | null;
+    /** A fresh follower reading. */
     fresh: boolean;
+    /** Whether a leader is configured; without one, a follower-only arm is gated on the follower alone. */
+    hasLeader: boolean;
     armJoints: string[];
 }
 
@@ -200,12 +218,14 @@ export const ArmSteps = ({
     alignment,
     observation,
     fresh,
+    hasLeader,
     armJoints,
 }: ArmStepsProps) => {
-    if (!fresh) {
+    const isLeaderStale = fresh && hasLeader && !isLeaderInControl && alignment?.fresh !== true;
+    if (!fresh || isLeaderStale) {
         return (
             <div className={classes.armCard} data-tone='bad' data-testid='arm-card'>
-                <div className={classes.armHead}>No joint readings</div>
+                <div className={classes.armHead}>{fresh ? 'No leader reading' : 'No joint readings'}</div>
                 <BigNumber value={null} label='' />
                 <div className={classes.armFoot}>
                     <Button variant='secondary' onPress={onReconnect}>
@@ -244,6 +264,20 @@ export const ArmSteps = ({
             </div>
         );
 
+    // No leader configured: nothing to match or take over; the follower's reading alone gates Start.
+    if (!hasLeader) {
+        return (
+            <>
+                <div className={classes.step} data-state='ok' data-testid='arm-card'>
+                    <span className={classes.stepIcon}>
+                        <Checkmark />
+                    </span>
+                    <span className={classes.stepText}>No leader · follower only</span>
+                </div>
+                {poseStep}
+            </>
+        );
+    }
     // The leader and the arm can't be compared (other joints, or units that aren't degrees): said, never skipped.
     if (!isLeaderInControl && (alignment?.comparable === false || (alignment !== null && alignment.unit !== 'deg'))) {
         return (
@@ -257,7 +291,7 @@ export const ArmSteps = ({
                     )}
                     <span className={classes.dim}>{armJoints.map(jointName).join(' · ')}</span>
                     <div className={classes.armFoot}>
-                        <Button variant='secondary' isQuiet onPress={() => onTakeOverNow(null)}>
+                        <Button variant='secondary' isQuiet onPress={onTakeOverNow}>
                             Take over now…
                         </Button>
                     </div>
@@ -268,7 +302,6 @@ export const ArmSteps = ({
     }
     if (!isLeaderInControl) {
         const max = alignment?.max_arm ?? null;
-        const worst = leaderJoints[0];
         return (
             <>
                 <div className={classes.armCard} data-tone='warn' data-testid='arm-card'>
@@ -284,8 +317,8 @@ export const ArmSteps = ({
                         <Button
                             variant='secondary'
                             isQuiet
-                            isDisabled={max === null || worst === undefined}
-                            onPress={() => worst && onTakeOverNow({ degrees: round(max ?? 0), joint: worst.name })}
+                            isDisabled={takeoverJump(alignment) === null}
+                            onPress={onTakeOverNow}
                         >
                             Take over now…
                         </Button>

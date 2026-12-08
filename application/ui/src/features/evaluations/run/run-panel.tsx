@@ -505,6 +505,7 @@ const finishedParts = (project_id: string, evaluation: SchemaEvaluation, panel: 
                     );
                 })}
                 <SavedBar evaluation={evaluation} onEdit={panel.onEdit} onNote={panel.onNote} />
+                {panel.stoppingBanner}
             </>
         ),
         bottom: (
@@ -561,6 +562,7 @@ export const RunPanel = (panel: PanelProps) => {
             ),
             mid: (
                 <>
+                    {panel.stoppingBanner}
                     <Who evaluation={evaluation} trial={trial} />
                     <hr className={classes.rule} />
                     {/* While the session ends, nothing loads or resets: no step (a failed load included) shows. */}

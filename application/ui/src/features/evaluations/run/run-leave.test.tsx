@@ -41,6 +41,23 @@ const state = (connected = true) =>
     });
 
 const location = () => screen.getByTestId('location').textContent;
+
+/** A scored trial whose stop the follower confirmed at ``held_at``. */
+const SCORED = (held_at: string): Partial<SchemaEvaluationTrial> => ({
+    status: 'scored',
+    result: 'success',
+    attempt: 1,
+    held_at,
+});
+
+/** Between trials, the leader drives the follower and a takeover is armed. */
+const teleopState = () =>
+    getMockedSessionState({
+        environment: getMockedSessionEnvironment({ cameras: [] }),
+        model: { model_id: 'model-a', name: 'a', backend: 'openvino', device: 'auto', variant: 'original', tasks: [] },
+        control: { type: 'teleop', hz: 30, grace_s: 3 } as never,
+        takeover: { within_deg: 3, since: new Date().toISOString() },
+    });
 const RUN_PATH = '/projects/project-1/evaluations/evaluation-1/run';
 
 afterEach(() => {
@@ -256,28 +273,97 @@ describe('Leaving the run page', () => {
         ]);
     }, 15_000);
 
-    it('between trials, holds a follower the leader drives before it leaves, and disarms a waiting takeover', async () => {
-        const teleop = getMockedSessionState({
-            environment: getMockedSessionEnvironment({ cameras: [] }),
-            model: {
-                model_id: 'model-a',
-                name: 'a',
-                backend: 'openvino',
-                device: 'auto',
-                variant: 'original',
-                tasks: [],
-            },
-            control: { type: 'teleop', hz: 30, grace_s: 3 } as never,
-            takeover: { within_deg: 3, since: new Date().toISOString() },
-        });
-        const view = renderRunPage({ evaluation: evaluationWith({}, false), state: teleop, simulated: true });
+    it('between trials, leaves a follower the leader drove only on a fresh hold receipt, never on set_control(null)', async () => {
+        const before = '2026-12-08T10:00:00Z';
+        const evaluation = evaluationWith(SCORED(before), false);
+        const view = renderRunPage({ evaluation, state: teleopState(), simulated: true });
         await userEvent.click(await screen.findByRole('button', { name: 'Back' }));
 
         await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'set_control', control: null }));
-        expect(view.session.sent).toContainEqual({ command: 'cancel_takeover' });
+        // The takeover is disarmed first, and its acknowledgement awaited.
+        expect(view.session.sent.findIndex(({ command }) => command === 'cancel_takeover')).toBeLessThan(
+            view.session.sent.findIndex(({ command }) => command === 'set_control')
+        );
+        act(() => view.session.setState({ ...teleopState(), control: null, takeover: null }));
+        // set_control(null) only writes a target: no receipt yet, so the page stays.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(location()).toBe(RUN_PATH);
+        expect(screen.getByText('Leaving once the arm is held')).toBeInTheDocument();
+
+        // A hold receipt newer than the request: the page goes.
+        await view.setEvaluation(evaluationWith(SCORED('2026-12-08T10:05:00Z'), false));
+        await waitFor(() => expect(location()).not.toBe(RUN_PATH));
+    });
+
+    it('between trials, offers End session when no hold receipt comes, and leaves on the confirmed teardown', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(SCORED('2026-12-08T10:00:00Z'), false),
+            state: teleopState(),
+            simulated: true,
+        });
+        await userEvent.click(await screen.findByRole('button', { name: 'Back' }));
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'set_control', control: null }));
+        act(() => view.session.setState({ ...teleopState(), control: null, takeover: null }));
+
+        await userEvent.click(
+            await screen.findByRole('button', { name: 'End session…' }, { timeout: STUCK_AFTER_MS + 2000 })
+        );
+        await userEvent.click(
+            within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'End session' })
+        );
+        await waitFor(() => expect(location()).toBe('/projects/project-1/evaluations/evaluation-1'));
+        expect(view.requests.filter(({ path }) => path.startsWith('end'))).toHaveLength(1);
+    }, 15_000);
+
+    it('waits for the cancel_takeover acknowledgement before it leaves, and stays when it is refused', async () => {
+        const armed = { ...teleopState(), control: null };
+        const view = renderRunPage({
+            evaluation: evaluationWith(SCORED('2026-12-08T10:00:00Z'), false),
+            state: armed,
+            simulated: true,
+            ackCommand: ({ command }) => ({ type: 'ack', request_id: 'r', ok: command !== 'cancel_takeover' }),
+        });
+        await userEvent.click(await screen.findByRole('button', { name: 'Back' }));
+
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'cancel_takeover' }));
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(location()).toBe(RUN_PATH);
+        // Nothing drove the arm: no control to drop.
+        expect(view.session.sent.some(({ command }) => command === 'set_control')).toBe(false);
+    });
+
+    it('leaves once a disarmed takeover is acknowledged and the session shows it gone', async () => {
+        const armed = { ...teleopState(), control: null };
+        const view = renderRunPage({
+            evaluation: evaluationWith(SCORED('2026-12-08T10:00:00Z'), false),
+            state: armed,
+            simulated: true,
+        });
+        await userEvent.click(await screen.findByRole('button', { name: 'Back' }));
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'cancel_takeover' }));
         expect(location()).toBe(RUN_PATH);
 
-        act(() => view.session.setState({ ...teleop, control: null, takeover: null }));
+        act(() => view.session.setState({ ...armed, takeover: null }));
         await waitFor(() => expect(location()).not.toBe(RUN_PATH));
+    });
+
+    it('holds every link after Finish early while the leader still drives the arm', async () => {
+        const finished = getMockedEvaluation({
+            models: MODELS,
+            scenes: SCENES,
+            status: 'finished',
+            trials: [getMockedEvaluationTrial({ index: 0, scene_id: 's1', ...SCORED('2026-12-08T10:00:00Z') })],
+            live: null,
+        });
+        const view = renderRunPage({ evaluation: finished, state: teleopState(), simulated: true });
+        // Open results goes through the app's router like this link (the test providers have no Spectrum router).
+        expect(await screen.findByText('Open results')).toBeInTheDocument();
+        await userEvent.click(screen.getByRole('link', { name: 'Go to models' }));
+
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'set_control', control: null }));
+        act(() => view.session.setState({ ...teleopState(), control: null, takeover: null }));
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(location()).toBe(RUN_PATH);
+        expect(screen.getByText('Leaving once the arm is held')).toBeInTheDocument();
     });
 });

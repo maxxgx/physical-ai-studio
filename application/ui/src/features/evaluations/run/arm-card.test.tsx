@@ -86,7 +86,7 @@ describe('Real arm between trials', () => {
 
     it('shows no number, no takeover and Reconnect when the readings are stale, and Start waits', async () => {
         const view = render();
-        view.publish({ alignment: { ...getMockedObservation().alignment, fresh: false } });
+        view.publish({ state_age_s: 2 });
 
         const card = await screen.findByTestId('arm-card');
         expect(within(card).getByText('No joint readings')).toBeInTheDocument();
@@ -153,6 +153,75 @@ describe('Real arm between trials', () => {
             within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Take over' })
         );
         expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
+    });
+
+    it('keeps the jump live in Take over now…, and asks again when it grows past what was shown', async () => {
+        const view = render();
+        view.publish({}, { shoulder_lift: 4 });
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        const dialog = await screen.findByRole('alertdialog');
+        expect(dialog).toHaveTextContent('The arm jumps up to 4° (shoulder)');
+
+        // The leader moves while the operator reads: the number follows, and the old bound is not confirmed.
+        view.publish({}, { shoulder_lift: 9 });
+        await waitFor(() => expect(dialog).toHaveTextContent('The arm jumps up to 9° (shoulder)'));
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Check again' }));
+        expect(view.session.sent.some(({ command }) => command === 'set_control')).toBe(false);
+
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
+        expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
+    });
+
+    it('refuses Take over while the readings are stale, and asks again when the follower changes', async () => {
+        const view = render();
+        view.publish({}, { shoulder_lift: 4 });
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        const dialog = await screen.findByRole('alertdialog');
+
+        view.publish({ state_age_s: 2 }, { shoulder_lift: 4 });
+        await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Take over' })).toBeDisabled());
+        view.publish({}, { shoulder_lift: 4 });
+        await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Take over' })).toBeEnabled());
+
+        act(() =>
+            view.session.setState({
+                ...realArm(),
+                environment: getMockedSessionEnvironment({ cameras: [], robot_id: 'robot-2' }),
+            })
+        );
+        await userEvent.click(await within(dialog).findByRole('button', { name: 'Check again' }));
+        expect(view.session.sent.some(({ command }) => command === 'set_control')).toBe(false);
+        expect(within(dialog).getByRole('button', { name: 'Take over' })).toBeEnabled();
+    });
+
+    it('starts a follower-only arm (no leader configured) on the follower reading alone, without takeover', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(START),
+            state: {
+                ...realArm(),
+                environment: getMockedSessionEnvironment({ name: 'OpenArm (real)', cameras: [], leader_id: null }),
+            },
+        });
+        view.session.observations.publish(getMockedObservation({ leader: null, leader_age_s: null, alignment: null }));
+
+        const card = await screen.findByTestId('arm-card');
+        expect(card).toHaveTextContent('No leader');
+        expect(screen.queryByText('No joint readings')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Take over now…' })).not.toBeInTheDocument();
+        await userEvent.click(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ }));
+        await waitFor(async () => expect(await startButton()).toBeEnabled());
+        expect(view.session.sent.some(({ command }) => command === 'take_over_when_aligned')).toBe(false);
+    });
+
+    it('tells a configured leader that went stale apart from a stale follower', async () => {
+        const view = render();
+        view.publish({ alignment: { ...getMockedObservation().alignment, fresh: false } as never });
+
+        const card = await screen.findByTestId('arm-card');
+        expect(card).toHaveTextContent('No leader reading');
+        expect(within(card).getByRole('button', { name: /Reconnect/ })).toBeInTheDocument();
+        await userEvent.click(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ }));
+        expect(await startButton()).toBeDisabled();
     });
 
     it("reads the store's joint names (shoulder_pan.pos, …) by the names an operator knows", async () => {
@@ -274,17 +343,17 @@ describe('Real arm between trials', () => {
     });
 
     it.each([
-        ['no follower state', { state: null }],
-        ['no age for the reading', { state_age_s: null }],
-        ['no alignment', { alignment: null }],
-        ['a reading that is not a number', { state: { shoulder_pan: Number.NaN } }],
-    ])('blocks Start on a real arm with %s, and offers Reconnect', async (_, overrides) => {
+        ['no follower state', { state: null }, 'No joint readings'],
+        ['no age for the reading', { state_age_s: null }, 'No joint readings'],
+        ['no alignment from the configured leader', { alignment: null }, 'No leader reading'],
+        ['a reading that is not a number', { state: { shoulder_pan: Number.NaN } }, 'No joint readings'],
+    ])('blocks Start on a real arm with %s, and offers Reconnect', async (_, overrides, head) => {
         const view = render();
         view.publish(overrides);
         await userEvent.click(await screen.findByRole('checkbox', { name: /Scene 1 matches photo/ }));
 
         const card = await screen.findByTestId('arm-card');
-        expect(within(card).getByText('No joint readings')).toBeInTheDocument();
+        expect(within(card).getByText(head)).toBeInTheDocument();
         expect(within(card).getByRole('button', { name: /Reconnect/ })).toBeInTheDocument();
         expect(await startButton()).toBeDisabled();
     });
