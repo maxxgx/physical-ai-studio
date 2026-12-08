@@ -39,6 +39,20 @@ class Slot[T]:
         self.value = value
         return value
 
+    def adopt(self, stack: AsyncExitStack, value: T) -> None:
+        """Hold ``value``, already entered by its owner on ``stack``; unloading closes ``stack``.
+
+        For a part slow to enter (a model loading), entered without the session's lock and placed under it.
+
+        Raises:
+            RuntimeSessionCommandError: Something is loaded already.
+        """
+        if self._stack is not None:
+            raise RuntimeSessionCommandError(
+                f"An {self.name} is already loaded; unload it first.", error_code=f"{self.name}_already_loaded"
+            )
+        self._stack, self.value = stack, value
+
     async def unload(self) -> None:
         """Exit what is loaded. A no-op when empty."""
         # Cleared before the teardown awaits, so no reader sees a value being released.

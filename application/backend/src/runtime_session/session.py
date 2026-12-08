@@ -27,7 +27,7 @@ import asyncio
 import contextlib
 import datetime
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID, uuid4
@@ -287,6 +287,7 @@ class RuntimeSession:
         self._takeover: TakeoverState | None = None
         self._takeover_task: asyncio.Task[None] | None = None
         self._forced: asyncio.Task[None] | None = None
+        self._model_loading = asyncio.Lock()  # model loads queue here, holding the session's lock only briefly
         """``end``'s teardown, which does not wait for the lock."""
 
     async def __aenter__(self) -> Self:
@@ -1134,12 +1135,31 @@ class RuntimeSession:
             ValueError: The model has no such export, or does not fit the environment.
             WorkerStartupError: The model could not be loaded.
         """
-        async with self._lock:
-            environment = self._environment.require("Load an environment first.")
-            with self._registry.reading_model_export(model.id, backend, variant):
-                candidate = self._process_model(model, backend, device, variant)
+        async with self._model_loading:  # one model load at a time
+            async with self._lock:
+                environment = self._environment.require("Load an environment first.")
+                generation = self._generation
+                with self._registry.reading_model_export(model.id, backend, variant):
+                    candidate = self._process_model(model, backend, device, variant)
                 await self._unload_model(environment.environment)
-                await self._model.load(self._leased_model(candidate))
+            self._emit(StateMessage(data=self.state()))
+            # The slow part (a model can take minutes to load) runs without the session's lock, so a hold, a stop,
+            # a takeover or End session never waits behind it.
+            stack = AsyncExitStack()
+            try:
+                await stack.enter_async_context(self._leased_model(candidate))
+                async with self._lock:
+                    if self.closed.is_set() or self._generation != generation or self._environment.value is None:
+                        raise RuntimeSessionCommandError(
+                            "The environment changed while the model loaded; load it again.",
+                            error_code="environment_changed",
+                        )
+                    await self._model.unload()  # nothing else loads one meanwhile; never two
+                    self._model.adopt(stack, candidate)
+            except BaseException:
+                with anyio.CancelScope(shield=True):
+                    await stack.aclose()
+                raise
             logger.info("Session {} loaded model {!r} ({}, {})", self.id, model.name, backend, device)
         self._emit(StateMessage(data=self.state()))
 
