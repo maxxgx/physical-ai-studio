@@ -24,14 +24,20 @@ const JOINT_NAMES: Record<string, string> = {
     gripper: 'Gripper',
 };
 
-export const jointName = (name: string) =>
-    JOINT_NAMES[name] ?? name.replaceAll('_', ' ').replace(/^./, (first) => first.toUpperCase());
+/** A joint's driver name without the store's ``.pos`` feature suffix (``shoulder_pan.pos`` → ``shoulder_pan``). */
+export const bareJoint = (name: string) => name.replace(/\.pos$/, '');
+
+export const jointName = (name: string) => {
+    const bare = bareJoint(name);
+    return JOINT_NAMES[bare] ?? bare.replaceAll('_', ' ').replace(/^./, (first) => first.toUpperCase());
+};
 
 /** Which way to move a joint, as an arrow: turns for pan, yaw and roll; up and down for lift and flex. */
-export const jointArrow = (name: string, move: '+' | '-' | null) => {
+export const jointArrow = (joint: string, move: '+' | '-' | null) => {
     if (move === null) {
         return '';
     }
+    const name = bareJoint(joint);
     if (/pan|yaw|roll/.test(name)) {
         return move === '+' ? '↺' : '↻';
     }

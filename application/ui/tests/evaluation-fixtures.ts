@@ -252,7 +252,7 @@ export const loadedModel = (model_id: string) => ({
     device: 'GPU',
     variant: 'original' as const,
     tasks: [],
-    resolved_device: 'GPU',
+    resolved_device: null,
 });
 
 const image = (name: string) => {

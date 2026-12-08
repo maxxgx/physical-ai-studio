@@ -14,6 +14,9 @@ const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
 
 export type TrialResult = 'success' | 'fail';
 
+/** After the live trial clears, how long Start still waits for a refused start's save to finish. */
+export const SAVE_SETTLE_MS = 1500;
+
 /** The model the next trial needs: loading, loaded, or why it could not load. */
 export type ModelLoad =
     | { status: 'idle' }
@@ -123,8 +126,26 @@ export const useRun = (evaluation: SchemaEvaluation) => {
             ? { status: 'loading', since: null }
             : { status: 'idle' };
 
+    // The session still saves the last episode (``409 session_busy``): Start waits, quietly, until the server's live
+    // trial has cleared and a moment has passed for the save to finish.
+    const [isWaitingForSave, setIsWaitingForSave] = useState(false);
+    const liveCleared = evaluation.live == null;
+    useEffect(() => {
+        if (!isWaitingForSave || !liveCleared) {
+            return;
+        }
+        const timer = window.setTimeout(() => setIsWaitingForSave(false), SAVE_SETTLE_MS);
+        return () => window.clearTimeout(timer);
+    }, [isWaitingForSave, liveCleared]);
+
     const startTrial = async () => {
-        if (phase.kind !== 'between' || trial === null || session_id === null || inFlight.starting !== null) {
+        if (
+            phase.kind !== 'between' ||
+            trial === null ||
+            session_id === null ||
+            inFlight.starting !== null ||
+            isWaitingForSave
+        ) {
             return;
         }
         const index = trial.index;
@@ -139,7 +160,11 @@ export const useRun = (evaluation: SchemaEvaluation) => {
                 setAcked({ index, attempt: started.attempt ?? 0, at: started.started_at });
             }
         } catch (error) {
-            setStartError(errorMessage(error, 'The trial did not start'));
+            if (errorCode(error) === 'session_busy') {
+                setIsWaitingForSave(true);
+            } else {
+                setStartError(errorMessage(error, 'The trial did not start'));
+            }
         } finally {
             setInFlight((current) => ({ ...current, starting: null }));
         }
@@ -220,6 +245,8 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         sceneReady,
         setSceneReady,
         startError,
+        /** Start was refused while the last episode still saves: it waits, pending, until the save is done. */
+        isWaitingForSave,
         startedAt: phase.kind === 'running' || phase.kind === 'stopping' ? startedAt : null,
         startTrial,
         scoreTrial,

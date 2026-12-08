@@ -2,6 +2,9 @@ import { $api } from '../../api/client';
 import { SchemaDatasetOutput, SchemaEvaluationRecording } from '../../api/openapi-spec';
 import { formatWhen } from '../evaluations/format';
 
+/** A dataset as the project lists it (``read_only`` is on the dataset's own read only). */
+export type ProjectDataset = Omit<SchemaDatasetOutput, 'read_only'>;
+
 export const RECORDINGS = '/api/projects/{project_id}/evaluation-recordings';
 
 /** The project's evaluation recordings, newest first (as the server orders them). */
@@ -19,7 +22,7 @@ const startedFromName = (name: string): string | null => {
 };
 
 /** When the recording's evaluation started: from its origin, else from Studio's name for it. */
-export const recordingWhen = (dataset: SchemaDatasetOutput) =>
+export const recordingWhen = (dataset: ProjectDataset) =>
     dataset.origin?.evaluation_started_at ?? startedFromName(dataset.name);
 
 /** "7 Dec, 21:00 · Desk twin", "From deleted 7 Dec, 21:00 · Desk twin", "4 Dec, 10:20 · not part of an evaluation". */
@@ -35,7 +38,7 @@ export const recordingTitle = ({ dataset, status }: Pick<SchemaEvaluationRecordi
 };
 
 /** "7 Dec, 21:00 · Desk twin": a recording's name in the Train picker. */
-export const recordingOptionName = (dataset: SchemaDatasetOutput) => {
+export const recordingOptionName = (dataset: ProjectDataset) => {
     const when = recordingWhen(dataset);
     const set = dataset.origin?.scene_set_name;
     if (when === null) {

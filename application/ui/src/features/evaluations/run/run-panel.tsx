@@ -539,13 +539,18 @@ export const RunPanel = (panel: PanelProps) => {
                     <button
                         type='button'
                         className={classes.start}
-                        disabled={!ready}
+                        disabled={!ready || run.isWaitingForSave}
+                        aria-busy={run.isWaitingForSave || undefined}
                         onClick={(event) => {
                             event.currentTarget.blur();
                             void run.startTrial();
                         }}
                     >
-                        <Play aria-hidden />
+                        {run.isWaitingForSave ? (
+                            <ProgressCircle size='S' isIndeterminate aria-hidden />
+                        ) : (
+                            <Play aria-hidden />
+                        )}
                         Start trial {trialNumber(trial.index)}
                         <Key>Space</Key>
                     </button>

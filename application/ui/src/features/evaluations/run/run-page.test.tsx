@@ -217,4 +217,52 @@ describe('Run page', () => {
         await userEvent.click(await screen.findByRole('menuitem', { name: 'Leave, resume later' }));
         expect(await screen.findByRole('heading', { name: 'Results page' })).toBeInTheDocument();
     });
+
+    it('waits quietly while the last save runs when Start answers session_busy, then lets Start go', async () => {
+        let busy = true;
+        const view = renderRunPage({
+            evaluation: evaluationWith({ 0: scored('success') }),
+            state: loaded('model-b'),
+            simulated: true,
+            answers: { start: () => (busy ? apiError(409, 'session_busy', 'Saving the last episode') : undefined) },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await waitFor(async () => expect(await start()).toBeEnabled());
+        await userEvent.click(await start());
+
+        await waitFor(async () => expect(await start()).toHaveAttribute('aria-busy', 'true'));
+        expect(await start()).toBeDisabled();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        busy = false;
+        await waitFor(async () => expect(await start()).toBeEnabled(), { timeout: 4000 });
+        expect(view.requests.filter(({ path }) => path === 'start 1')).toHaveLength(1);
+    });
+
+    it('ignores S and F while a trial is saving, and takes a 409 trial_stopping quietly', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(
+                { 0: { status: 'scored', result: 'success', attempt: 1 } },
+                { live: getMockedLiveTrial({ index: 0, attempt: 1, phase: 'saving' }) }
+            ),
+            state: loaded('model-a'),
+            simulated: true,
+            answers: { result: () => apiError(409, 'trial_stopping') },
+        });
+        expect(await screen.findByText(/Saving trial 01/)).toBeInTheDocument();
+        await userEvent.keyboard('sf{Escape}');
+        expect(view.requests.filter(({ path }) => /^(result|abort)/.test(path))).toEqual([]);
+
+        // The server already stops the trial the page still shows running: the key is answered 409, and nothing shows.
+        const startedAt = new Date().toISOString();
+        await view.setEvaluation(
+            evaluationWith(
+                { 0: { status: 'running', attempt: 1, started_at: startedAt } },
+                { live: getMockedLiveTrial({ index: 0, attempt: 1, phase: 'running' }) }
+            )
+        );
+        await screen.findByRole('button', { name: /Stop trial/ });
+        await userEvent.keyboard('s');
+        await waitFor(() => expect(view.requests.some(({ path }) => path === 'result 0')).toBe(true));
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
 });

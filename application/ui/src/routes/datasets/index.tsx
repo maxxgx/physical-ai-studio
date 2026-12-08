@@ -5,9 +5,8 @@ import { ScoreMetric } from '@geti-ui/ui/icons';
 import { TabPanel, Tabs } from 'react-aria-components';
 import { Navigate, useNavigate, useParams } from 'react-router';
 
-import { SchemaDatasetOutput } from '../../api/openapi-spec';
 import { DatasetTabs } from '../../features/datasets/dataset-tabs';
-import { isTrainingDataset, useEvaluationRecordings } from '../../features/datasets/recordings';
+import { isTrainingDataset, ProjectDataset, useEvaluationRecordings } from '../../features/datasets/recordings';
 import { useProject, useProjectId } from '../../features/projects/use-project';
 import { paths } from '../../paths';
 import { ReactComponent as EmptyIllustration } from './../../assets/illustration.svg';
@@ -17,7 +16,7 @@ import { DatasetImportButton } from './import/dataset-import-button';
 import { NewDatasetLink } from './new-dataset.component';
 
 interface DatasetsProps {
-    datasets: SchemaDatasetOutput[];
+    datasets: ProjectDataset[];
 }
 
 /** A quiet way to the evaluation recordings, which are never tabs. */

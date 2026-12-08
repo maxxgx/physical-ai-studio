@@ -9,9 +9,11 @@ import {
     getMockedScene,
 } from '../../../test-utils/mocks/mock-evaluation';
 import {
+    getMockedAlignment,
     getMockedObservation,
     getMockedSessionEnvironment,
     getMockedSessionState,
+    REBOT_JOINTS,
 } from '../../../test-utils/mocks/mock-observation';
 import { renderRunPage } from '../../../test-utils/run-page-harness';
 
@@ -150,5 +152,47 @@ describe('Real arm between trials', () => {
             within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Take over' })
         );
         expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
+    });
+
+    it("reads the store's joint names (shoulder_pan.pos, …) by the names an operator knows", async () => {
+        const pos = (name: string) => `${name}.pos`;
+        const joints = REBOT_JOINTS.map((joint) => ({ ...joint, name: pos(joint.name) }));
+        const deltas = Object.fromEntries(Object.entries(LEADER).map(([name, delta]) => [pos(name), delta]));
+        const view = renderRunPage({
+            evaluation: evaluationWith({
+                joints: Object.fromEntries(
+                    Object.entries(START.joints ?? {}).map(([name, value]) => [pos(name), value])
+                ),
+            }),
+            state: getMockedSessionState({
+                environment: getMockedSessionEnvironment({
+                    cameras: [],
+                    joints,
+                    joint_names: joints.map(({ name }) => name),
+                }),
+                model: {
+                    model_id: 'model-a',
+                    name: 'a',
+                    backend: 'openvino',
+                    device: 'auto',
+                    variant: 'original',
+                    tasks: [],
+                },
+            }),
+        });
+        const observation = getMockedObservation({
+            state: Object.fromEntries(joints.map(({ name }, index) => [name, index * 10])),
+            alignment: getMockedAlignment(deltas, {}, joints),
+        });
+        act(() => view.session.observations.publish(observation));
+
+        const card = await screen.findByTestId('arm-card');
+        expect(
+            within(card)
+                .getAllByRole('listitem')
+                .map((joint) => joint.querySelector('b')?.textContent)
+        ).toEqual(['Shoulder', 'Base', 'Elbow', 'Wrist', 'Wrist roll', 'Wrist yaw']);
+        expect(within(card).getAllByRole('listitem')[0]).toHaveTextContent('↑');
+        expect(within(card).getByTestId('arm-number')).toHaveTextContent('14°');
     });
 });

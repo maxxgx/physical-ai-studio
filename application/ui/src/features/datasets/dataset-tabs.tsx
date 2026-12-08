@@ -17,7 +17,7 @@ import { RenameDatasetDialog } from './rename-dataset-dialog';
 
 import styles from './dataset-tabs.module.css';
 
-type Dataset = SchemaDatasetOutput;
+type Dataset = Omit<SchemaDatasetOutput, 'read_only'>;
 
 const ACTIONS = [
     { key: 'rename', label: 'Edit dataset name' },
@@ -30,7 +30,7 @@ export const DatasetTabs = ({
     selectedDatasetId,
     recordingsCount = 0,
 }: {
-    datasets: Array<SchemaDatasetOutput>;
+    datasets: Array<Dataset>;
     selectedDatasetId: string | undefined;
     /** How many evaluation recordings the project has: reached from ⋮, never as tabs. */
     recordingsCount?: number;
