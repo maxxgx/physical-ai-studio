@@ -41,6 +41,12 @@ import { useRunKeys } from './use-run-keys';
 
 import classes from './run-page.module.css';
 
+/** What Take over now… warns of: the largest jump when the positions compare, else that it is not known. */
+const jumpText = (jump: { degrees: number; joint: string } | null) =>
+    jump
+        ? `The arm jumps up to ${jump.degrees}° (${jointName(jump.joint).toLowerCase()})`
+        : 'The arm jumps to the leader’s pose, however far';
+
 const RUN_AGAIN = '/api/projects/{project_id}/evaluations/{evaluation_id}/run-again';
 
 /** While the model drives or a start, stop or save is unresolved, the page is guarded: no Results, no ⋮ exits. */
@@ -321,12 +327,20 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         .filter(({ role }) => (role ?? 'arm') === 'arm')
         .map(({ name }) => name);
     const isLeaderInControl = state?.control?.type === 'teleop';
-    const armReady = state?.environment != null && (!isRealArm || readings.fresh);
-    const [takeOver, setTakeOver] = useState<{ degrees: number; joint: string } | null>(null);
+    const fresh = readings.freshFor(isLeaderInControl);
+    // A real arm starts only on a fresh robot reading: a missing reference pose warns, a missing reading blocks.
+    const armReady = state?.environment != null && (!isRealArm || fresh);
+    const [takeOver, setTakeOver] = useState<{ jump: { degrees: number; joint: string } | null } | null>(null);
     const between = run.phase.kind === 'between';
     // Armed once per trial in hand: the server hands the arm to the leader within 3° on fresh readings, by itself.
     const armKey =
-        isRealArm && between && !isLeaderInControl && readings.fresh && readings.alignment?.comparable && run.trial
+        isRealArm &&
+        between &&
+        !isLeaderInControl &&
+        fresh &&
+        readings.alignment?.comparable &&
+        readings.alignment.unit === 'deg' &&
+        run.trial
             ? `${run.trial.index}:${run.trial.attempt ?? 0}`
             : null;
     useEffect(() => {
@@ -335,9 +349,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         }
     }, [armKey, send]);
     const poseOffset =
-        isRealArm && readings.fresh
-            ? poseOffsets(readings.observation, trialScene(evaluation, run.trial), armJoints)
-            : null;
+        isRealArm && fresh ? poseOffsets(readings.observation, trialScene(evaluation, run.trial), armJoints) : null;
     const startOffset = poseOffset && poseOffset.length > 0 ? Math.round(Math.abs(poseOffset[0].delta)) : null;
     const isReady = isReadyToStart(run, armReady);
     const latest = latestScored(evaluation);
@@ -442,11 +454,11 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                             <ArmSteps
                                 scene={trialScene(evaluation, run.trial)}
                                 isLeaderInControl={isLeaderInControl}
-                                onTakeOverNow={setTakeOver}
+                                onTakeOverNow={(jump) => setTakeOver({ jump })}
                                 onReconnect={() => void send({ command: 'reload_environment' })}
                                 alignment={readings.alignment}
                                 observation={readings.observation}
-                                fresh={readings.fresh}
+                                fresh={fresh}
                                 armJoints={armJoints}
                             />
                         ) : undefined
@@ -494,7 +506,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                             void send({ command: 'set_control', control: { type: 'teleop' } as never })
                         }
                     >
-                        {`The arm jumps up to ${takeOver.degrees}° (${jointName(takeOver.joint).toLowerCase()})`}
+                        {jumpText(takeOver.jump)}
                     </AlertDialog>
                 )}
             </DialogContainer>

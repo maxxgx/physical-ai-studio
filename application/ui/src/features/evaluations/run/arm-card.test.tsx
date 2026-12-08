@@ -195,4 +195,40 @@ describe('Real arm between trials', () => {
         expect(within(card).getAllByRole('listitem')[0]).toHaveTextContent('↑');
         expect(within(card).getByTestId('arm-number')).toHaveTextContent('14°');
     });
+
+    it.each([
+        ['no follower state', { state: null }],
+        ['no age for the reading', { state_age_s: null }],
+        ['no alignment', { alignment: null }],
+        ['a reading that is not a number', { state: { shoulder_pan: Number.NaN } }],
+    ])('blocks Start on a real arm with %s, and offers Reconnect', async (_, overrides) => {
+        const view = render();
+        view.publish(overrides);
+        await userEvent.click(await screen.findByRole('checkbox', { name: /Scene 1 matches photo/ }));
+
+        const card = await screen.findByTestId('arm-card');
+        expect(within(card).getByText('No joint readings')).toBeInTheDocument();
+        expect(within(card).getByRole('button', { name: /Reconnect/ })).toBeInTheDocument();
+        expect(await startButton()).toBeDisabled();
+    });
+
+    it.each([
+        ['other joints on the leader', { comparable: false }],
+        ['units that are not degrees', { unit: 'unknown' as const }],
+    ])("says it can't compare positions (%s), keeps Take over now…, and invents no jump", async (_, alignment) => {
+        const view = render();
+        view.publish({ alignment: { ...getMockedAlignment(LEADER), ...alignment } });
+
+        const card = await screen.findByTestId('arm-card');
+        expect(within(card).getByText('Can’t compare positions')).toBeInTheDocument();
+        expect(within(card).queryByTestId('arm-number')).not.toBeInTheDocument();
+        expect(card).toHaveTextContent('Base · Shoulder · Elbow · Wrist · Wrist yaw · Wrist roll');
+        await userEvent.click(within(card).getByRole('button', { name: 'Take over now…' }));
+        const dialog = await screen.findByRole('alertdialog');
+        expect(dialog).toHaveTextContent('The arm jumps to the leader’s pose, however far');
+        expect(dialog).not.toHaveTextContent('°');
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
+        expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
+        expect(view.session.sent.some(({ command }) => command === 'take_over_when_aligned')).toBe(false);
+    });
 });

@@ -12,6 +12,8 @@ import classes from './run-page.module.css';
 export const WITHIN_DEG = 3;
 /** Readings older than this are stale: no number, no takeover, no Start. */
 const STALE_MS = 1000;
+/** The oldest follower reading that still counts as fresh, as the server judges it. */
+const FRESH_S = 0.5;
 
 /** The names an operator knows the reBot joints by. Other robots keep their driver's names. */
 const JOINT_NAMES: Record<string, string> = {
@@ -64,8 +66,24 @@ export const useArmReadings = () => {
         return () => window.clearTimeout(timer);
     }, [observation]);
     const alignment = observation?.alignment ?? null;
-    const fresh = observation !== undefined && !isSilent && (alignment?.fresh ?? (observation.state_age_s ?? 0) <= 0.5);
-    return { observation: observation ?? null, alignment, fresh };
+    // A fresh follower reading is present, finite and under half a second old; anything missing (no state, no
+    // age) is no reading at all, never age zero. Without the leader in control, the alignment must be fresh too.
+    const state = observation?.state ?? null;
+    const hasReading =
+        state !== null &&
+        Object.keys(state).length > 0 &&
+        Object.values(state).every((value) => Number.isFinite(value));
+    const age = observation?.state_age_s;
+    const fresh =
+        observation !== undefined &&
+        !isSilent &&
+        hasReading &&
+        typeof age === 'number' &&
+        Number.isFinite(age) &&
+        age <= FRESH_S;
+    /** Fresh enough to act on: with the leader in control the follower alone; otherwise the alignment as well. */
+    const freshFor = (isLeaderInControl: boolean) => fresh && (isLeaderInControl || alignment?.fresh === true);
+    return { observation: observation ?? null, alignment, freshFor };
 };
 
 interface Offset {
@@ -121,7 +139,8 @@ export interface ArmStepsProps {
     scene: SchemaScene | undefined;
     /** Whether the leader drives the follower now. */
     isLeaderInControl: boolean;
-    onTakeOverNow: (jump: { degrees: number; joint: string }) => void;
+    /** Take over now…: with the jump when the positions compare, else ``null`` (how far is not known). */
+    onTakeOverNow: (jump: { degrees: number; joint: string } | null) => void;
     onReconnect: () => void;
     alignment: SchemaAlignment | null;
     observation: SchemaObservationMessage | null;
@@ -185,7 +204,24 @@ export const ArmSteps = ({
             </div>
         );
 
-    if (!isLeaderInControl && alignment?.comparable !== false) {
+    // The leader and the arm can't be compared (other joints, or units that aren't degrees): said, never skipped.
+    if (!isLeaderInControl && (alignment?.comparable === false || (alignment !== null && alignment.unit !== 'deg'))) {
+        return (
+            <>
+                <div className={classes.armCard} data-tone='warn' data-testid='arm-card'>
+                    <div className={classes.armHead}>Can’t compare positions</div>
+                    <span className={classes.dim}>{armJoints.map(jointName).join(' · ')}</span>
+                    <div className={classes.armFoot}>
+                        <Button variant='secondary' isQuiet onPress={() => onTakeOverNow(null)}>
+                            Take over now…
+                        </Button>
+                    </div>
+                </div>
+                {pose === null && poseStep}
+            </>
+        );
+    }
+    if (!isLeaderInControl) {
         const max = alignment?.max_arm ?? null;
         const worst = leaderJoints[0];
         return (
