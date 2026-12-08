@@ -31,10 +31,11 @@ import { TrialEditorDialog } from '../trial-editor';
 import { newEvaluationUrl } from '../urls';
 import { isNotFound, useEvaluationId } from '../use-evaluation-id';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
-import { RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
-import { ArmPillKind, RunPanel } from './run-panel';
+import { latestScored, RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
+import { ArmPillKind, isReadyToStart, RunPanel, useIsSimulatedRobot } from './run-panel';
 import { LeaveController, useLeave } from './use-leave';
 import { RunController, useRun } from './use-run';
+import { useRunKeys } from './use-run-keys';
 
 import classes from './run-page.module.css';
 
@@ -308,6 +309,37 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         }
     }, [guarded]);
 
+    const { isSimulated } = useIsSimulatedRobot();
+    const armReady = state?.environment != null;
+    const isReady = isReadyToStart(run, armReady);
+    const latest = latestScored(evaluation);
+    const editable =
+        latest?.editable && (run.phase.kind === 'between' || run.phase.kind === 'finished') ? latest : null;
+    const isRunning = run.phase.kind === 'running';
+    const labelKeys =
+        isRunning && run.trial
+            ? Object.fromEntries(
+                  evaluation.labels
+                      .filter((label) => label.key && label.builtin !== 'timeout')
+                      .map((label) => [
+                          (label.key ?? '').toLowerCase(),
+                          () => run.toggleLabel(label.id, !(run.trial?.label_ids ?? []).includes(label.id)),
+                      ])
+              )
+            : {};
+    useRunKeys({
+        // While Results cover the cameras, Space only uncovers them; the next one starts.
+        space: isResultsOpen ? () => setResultsOpen(false) : isReady ? () => void run.startTrial() : undefined,
+        success: isRunning ? () => void run.scoreTrial('success') : undefined,
+        fail: isRunning ? () => void run.scoreTrial('fail') : undefined,
+        stop: isRunning || run.phase.kind === 'starting' ? () => void run.abortTrial() : undefined,
+        edit: editable ? () => setEditing(editable) : undefined,
+        note: editable ? () => setEditing(editable) : undefined,
+        // The operator's word on the scene: never a measurement of the arm's pose.
+        ready: run.phase.kind === 'between' && !isSimulated ? () => run.setSceneReady(!run.sceneReady) : undefined,
+        labels: labelKeys,
+    });
+
     const onRunAgain = async () => {
         const draft = await runAgain.mutateAsync({
             params: { path: { project_id, evaluation_id: evaluation.id ?? '' } },
@@ -374,7 +406,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     evaluation={evaluation}
                     run={run}
                     restPill={restPill}
-                    armReady={state?.environment != null}
+                    armReady={armReady}
                     isCovered={isResultsOpen}
                     onUncover={() => setResultsOpen(false)}
                     onEdit={setEditing}

@@ -236,17 +236,24 @@ const ModelStep = ({ run }: { run: RunController }) => {
 };
 
 /** A simulated scene resets from here; a real one is the operator's word that it matches the photo [R]. */
-const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => {
+/** Whether the session's follower is simulated: its scene resets from here, and it has no real-arm steps. */
+export const useIsSimulatedRobot = () => {
     const { project_id } = useProjectId();
     const { state } = useRuntimeSession();
-    const trial = run.trial;
     const { data: robot } = $api.useQuery(
         'get',
         '/api/projects/{project_id}/robots/{robot_id}',
         { params: { path: { project_id, robot_id: state?.environment?.robot_id ?? '' } } },
         { enabled: !!state?.environment?.robot_id }
     );
-    const isSimulated = useRobotSimulationLaunch(robot?.type ?? '') !== null;
+    return { isSimulated: useRobotSimulationLaunch(robot?.type ?? '') !== null, isKnown: robot !== undefined };
+};
+
+const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => {
+    const { project_id } = useProjectId();
+    const { state } = useRuntimeSession();
+    const trial = run.trial;
+    const { isSimulated } = useIsSimulatedRobot();
     const reset = $api.useMutation('post', RESET_SCENE);
     if (trial === null) {
         return null;
@@ -301,6 +308,10 @@ const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: Run
         </div>
     );
 };
+
+/** Start may go: the exact model is loaded, the scene is ready, and (a real arm) its readings let it. */
+export const isReadyToStart = (run: RunController, armReady: boolean) =>
+    run.phase.kind === 'between' && run.modelLoad.status === 'ready' && run.sceneReady && armReady;
 
 export interface PanelProps {
     evaluation: SchemaEvaluation;
@@ -480,7 +491,7 @@ export const RunPanel = (panel: PanelProps) => {
             (other) => other.status !== 'pending' && other.status !== 'skipped'
         );
         const saved = latestScored(evaluation);
-        const ready = run.modelLoad.status === 'ready' && run.sceneReady && panel.armReady;
+        const ready = isReadyToStart(run, panel.armReady);
         parts = {
             top: (
                 <>
