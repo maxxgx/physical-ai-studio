@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from exceptions import EvaluationError, ResourceNotFoundError
 from repositories.evaluation_repo import EvaluationRepository, TrialWrite
 from runtime_session.bus import command_key
-from runtime_session.session import Resolvers, RuntimeSession
+from runtime_session.session import RuntimeSession
 from schemas.dataset import Dataset
 from schemas.evaluation import (
     EvaluationCreate,
@@ -43,8 +43,7 @@ from services.evaluation_service import EvaluationService
 from services.model_service import ModelService
 from services.scene_reset import capture_start, follower_joints, move_time
 from tests.runtime_session.fixtures import make_environment
-from tests.workers.fake_dataset import FakeDatasetWorker, recording_log
-from tests.workers.fake_model import FakeModelWorker
+from tests.workers.fake_dataset import recording_log
 from workers.dataset_worker import RecordingStatus
 
 if TYPE_CHECKING:
@@ -53,41 +52,6 @@ if TYPE_CHECKING:
     from .conftest import Seeded
 
 PROMPT = "Put the battery in the blue box"
-
-
-@pytest.fixture
-def fake_workers():
-    with (
-        patch("runtime_session.model.ModelWorker", FakeModelWorker),
-        patch("runtime_session.dataset.DatasetWorker", FakeDatasetWorker),
-    ):
-        yield
-
-
-async def _unresolvable(_what: object) -> None:
-    raise AssertionError("the runner loads datasets and models by id only")
-
-
-@pytest.fixture
-async def session(new_session, fake_cameras, fake_workers, db_factory, seeded: Seeded) -> RuntimeSession:
-    """A session in the seeded project that looks datasets and models up in the test database, as the socket's does."""
-
-    async def dataset(dataset_id):
-        async with db_factory() as db:
-            return await DatasetService(db).get_dataset_by_id(dataset_id)
-
-    async def model(model_id):
-        async with db_factory() as db:
-            return await ModelService(db).get_model_by_id(model_id)
-
-    opened = await new_session(Resolvers(environment=_unresolvable, dataset=dataset, model=model))
-    opened.project_id = seeded.project_id
-    return opened
-
-
-@pytest.fixture
-def runner(registry, db_factory) -> EvaluationRunner:
-    return EvaluationRunner(registry, db=db_factory)
 
 
 async def _evaluation(db_factory, seeded: Seeded, **settings) -> Evaluation:

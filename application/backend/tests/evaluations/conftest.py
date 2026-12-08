@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,8 +17,14 @@ from sqlalchemy.pool import NullPool
 from alembic import command
 from db.migration import MigrationManager
 from db.schema import DatasetDB, ModelDB, ProjectDB, ProjectEnvironmentDB
+from runtime_session.session import Resolvers, RuntimeSession
 from schemas.dataset import Dataset
+from services.dataset_service import DatasetService
+from services.evaluation_runner import EvaluationRunner
+from services.model_service import ModelService
 from settings import Settings
+from tests.workers.fake_dataset import FakeDatasetWorker
+from tests.workers.fake_model import FakeModelWorker
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -114,3 +121,38 @@ async def seeded(db: async_sessionmaker[AsyncSession], tmp_path: Path) -> Seeded
             seed.model_ids.append(model_id)
         await session.commit()
     return seed
+
+
+@pytest.fixture
+def fake_workers():
+    with (
+        patch("runtime_session.model.ModelWorker", FakeModelWorker),
+        patch("runtime_session.dataset.DatasetWorker", FakeDatasetWorker),
+    ):
+        yield
+
+
+async def _unresolvable(_what: object) -> None:
+    raise AssertionError("the runner loads datasets and models by id only")
+
+
+@pytest.fixture
+async def session(new_session, fake_cameras, fake_workers, db_factory, seeded: Seeded) -> RuntimeSession:
+    """A session in the seeded project that looks datasets and models up in the test database, as the socket's does."""
+
+    async def dataset(dataset_id):
+        async with db_factory() as db:
+            return await DatasetService(db).get_dataset_by_id(dataset_id)
+
+    async def model(model_id):
+        async with db_factory() as db:
+            return await ModelService(db).get_model_by_id(model_id)
+
+    opened = await new_session(Resolvers(environment=_unresolvable, dataset=dataset, model=model))
+    opened.project_id = seeded.project_id
+    return opened
+
+
+@pytest.fixture
+def runner(registry, db_factory) -> EvaluationRunner:
+    return EvaluationRunner(registry, db=db_factory)

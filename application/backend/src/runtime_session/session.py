@@ -72,19 +72,26 @@ from schemas.runtime_session import (
     AutopilotControlConfig,
     CommandDone,
     DiscardEpisodeCommand,
+    EpisodeEnded,
     ErrorMessage,
+    HeldReply,
+    HoldAndDiscardCommand,
+    HoldAndSaveCommand,
     LoadDatasetCommand,
     LoadEnvironmentCommand,
     LoadModelCommand,
     ModelControlConfig,
+    ModelEpisodeStarted,
     ReloadEnvironment,
     ReloadEnvironmentCommand,
     RuntimeSessionInfo,
+    SaveEpisodeCommand,
     SessionEnvironment,
     SessionState,
     SetControlCommand,
     StartAutopilotRecordingCommand,
     StartEpisodeCommand,
+    StartModelEpisodeCommand,
     StateMessage,
     StatusMessage,
     StopAutopilotRecordingCommand,
@@ -138,6 +145,9 @@ _CONTROL = "control"
 
 _MANUAL_EPISODE_COMMANDS = frozenset({"start_episode", "save_episode", "discard_episode"})
 """A client's commands to the dataset worker that autopilot recording refuses while it runs."""
+
+EPISODE_ENDED = "evt/episode_ended"
+"""Where ``hold_and_save`` and ``hold_and_discard`` say the episode is saved or discarded (``EpisodeEnded``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +343,10 @@ class RuntimeSession:
         # The dataset worker serves the other episode commands; whether to start one needs what the session knows.
         bus.serve(command_key("start_episode"), StartEpisodeCommand, self.start_episode)
         bus.serve(command_key("unload_dataset"), UnloadDatasetCommand, self._unload_dataset_command)
+        # The evaluation runner's: an episode and its model control in one step, and a hold before the save.
+        bus.serve(command_key("start_model_episode"), StartModelEpisodeCommand, self._start_model_episode_command)
+        bus.serve(command_key("hold_and_save"), HoldAndSaveCommand, self._hold_and_save_command)
+        bus.serve(command_key("hold_and_discard"), HoldAndDiscardCommand, self._hold_and_discard_command)
 
     def _listen(self, bus: Bus) -> None:
         """Deal with what the parts report about themselves on the bus."""
@@ -1173,6 +1187,168 @@ class RuntimeSession:
                 error_code="control_changed",
             )
         return status
+
+    async def start_model_episode(self, command: StartModelEpisodeCommand) -> ModelEpisodeStarted:
+        """Open a model episode, then hand the follower to the loaded model: one step, under the session's lock.
+
+        The episode opens first (tagged as driven by the model), so the run is recorded from its first moment;
+        then the model control loads. Refused before anything opens if the loaded model is not ``expect``. If the
+        control fails, the episode is discarded by its token and the follower holds.
+
+        Raises:
+            RuntimeSessionCommandError: ``model_mismatch``, ``dataset_mismatch``, ``episode_open``,
+                ``environment_failed``, ``autopilot_running``; ``episode_start_failed`` or ``control_start_failed``
+                (the half that failed; nothing is left open and nothing drives).
+        """
+        async with self._lock:
+            loaded = self._environment.require("Load an environment first.")
+            environment = loaded.environment
+            if environment.failure is not None:
+                raise RuntimeSessionCommandError(
+                    f"The environment failed ({environment.failure}). Reload it first.",
+                    error_code="environment_failed",
+                )
+            if self._autopilot is not None:
+                raise RuntimeSessionCommandError("Autopilot recording runs.", error_code="autopilot_running")
+            model = self._model.value
+            expect = command.expect
+            if model is None or (model.model.id, model.backend, model.variant, model.device) != (
+                expect.model_id,
+                expect.backend,
+                expect.variant,
+                expect.device,
+            ):
+                raise RuntimeSessionCommandError(
+                    "The loaded model is not the one this run needs; prepare it again.", error_code="model_mismatch"
+                )
+            recording = self._dataset.value
+            if recording is None or recording.dataset.id != command.dataset_id:
+                raise RuntimeSessionCommandError(
+                    "The run's dataset is not the one loaded; prepare it again.", error_code="dataset_mismatch"
+                )
+            if recording.status.is_recording:
+                raise RuntimeSessionCommandError("An episode is already open.", error_code="episode_open")
+            try:
+                with self._control_fence.changing():
+                    await self._control.unload()
+                    _hold(environment.store)
+                    token = await self._open_model_episode(command)
+                    try:
+                        await self._control.load(self._watched_control(command.control, environment))
+                    except Exception as error:
+                        await self._control.unload()
+                        _hold(environment.store)
+                        start = StartEpisodeCommand(request_id="", task=command.task, dataset_id=command.dataset_id)
+                        await self._discard_started_episode(start, token)
+                        raise RuntimeSessionCommandError(
+                            f"The model could not take over: {error}", error_code="control_start_failed"
+                        ) from error
+            finally:
+                self._emit(StateMessage(data=self.state()))
+            acked = datetime.datetime.now(tz=datetime.UTC)
+            logger.info("Session {} started model episode {}: {}", self.id, command.episode_id, command.task)
+            return ModelEpisodeStarted(start_token=token, control_acked_at=acked, model=model.state())
+
+    async def _open_model_episode(self, command: StartModelEpisodeCommand) -> str:
+        """Hold the lock. Open the episode as a model run; its start token.
+
+        Raises:
+            RuntimeSessionCommandError: ``episode_start_failed``.
+        """
+        loaded = self._environment.value
+        kind = EpisodeKind(
+            robot=None if loaded is None else ("sim" if loaded.environment.description.simulated else "real"),
+            control="model",
+        )
+        tagged = dataset_rpc.StartTaggedEpisode(
+            request_id="",
+            task=command.task,
+            dataset_id=command.dataset_id,
+            episode_id=command.episode_id,
+            kind=kind,
+        )
+        try:
+            status = await self.bus.request(dataset_rpc.START, tagged, RecordingStatus, timeout=_COMMAND_WAIT_S)
+        except (BusRequestError, NoResponderError, TimeoutError) as error:
+            raise RuntimeSessionCommandError(
+                f"The episode did not open: {error}", error_code="episode_start_failed"
+            ) from error
+        return status.start_token or ""
+
+    async def hold(self, dataset_id: UUID, episode_id: str) -> HeldReply:
+        """Take the follower from whatever drives it and hold it, leaving the open episode open.
+
+        Raises:
+            RuntimeSessionCommandError: No environment, or ``dataset_mismatch``.
+        """
+        async with self._lock:
+            loaded = self._environment.require("Load an environment first.")
+            recording = self._dataset.value
+            if recording is None or recording.dataset.id != dataset_id:
+                raise RuntimeSessionCommandError("Another dataset is loaded.", error_code="dataset_mismatch")
+            try:
+                with self._control_fence.changing():
+                    await self._control.unload()
+                    _hold(loaded.environment.store)
+            finally:
+                self._emit(StateMessage(data=self.state()))
+            held = datetime.datetime.now(tz=datetime.UTC)
+        logger.info("Session {} holds the follower before ending episode {}", self.id, episode_id)
+        return HeldReply(held_at=held)
+
+    async def hold_and_end(
+        self, dataset_id: UUID, episode_id: str, *, save: bool
+    ) -> tuple[HeldReply, asyncio.Task[EpisodeEnded]]:
+        """Hold, then save (or discard) the episode: the hold's reply at once, and the ending as a task.
+
+        The ending is also published on ``evt/episode_ended``. Teleoperation is never engaged.
+        """
+        held = await self.hold(dataset_id, episode_id)
+        task = asyncio.create_task(self._end_held_episode(dataset_id, episode_id, save=save))
+        return held, task
+
+    async def _end_held_episode(self, dataset_id: UUID, episode_id: str, *, save: bool) -> EpisodeEnded:
+        command: SaveEpisodeCommand | DiscardEpisodeCommand
+        if save:
+            command = SaveEpisodeCommand(request_id="", dataset_id=dataset_id, episode_id=episode_id)
+        else:
+            command = DiscardEpisodeCommand(request_id="", dataset_id=dataset_id, episode_id=episode_id)
+        name = "save_episode" if save else "discard_episode"
+        try:
+            status = await self.bus.request(command_key(name), command, RecordingStatus, timeout=_COMMAND_WAIT_S)
+            ended = EpisodeEnded(
+                dataset_id=dataset_id, episode_id=episode_id, saved=save, episodes_recorded=status.episodes_recorded
+            )
+        except Exception as error:
+            message = error.message if isinstance(error, BusRequestError) else str(error)
+            ended = EpisodeEnded(dataset_id=dataset_id, episode_id=episode_id, saved=False, error=message)
+        if self._bus is not None and not self.closed.is_set():
+            self._bus.publish(EPISODE_ENDED, ended)
+        return ended
+
+    async def _start_model_episode_command(self, command: StartModelEpisodeCommand) -> ModelEpisodeStarted:
+        try:
+            return await self.start_model_episode(command)
+        except Exception as error:
+            raise _command_error(error) from error
+
+    async def _hold_and_save_command(self, command: HoldAndSaveCommand) -> HeldReply:
+        try:
+            held, task = await self.hold_and_end(command.dataset_id, command.episode_id, save=True)
+        except Exception as error:
+            raise _command_error(error) from error
+        self._background.add(task)  # type: ignore[arg-type]
+        task.add_done_callback(self._background.discard)  # type: ignore[arg-type]
+        return held
+
+    async def _hold_and_discard_command(self, command: HoldAndDiscardCommand) -> HeldReply:
+        try:
+            held, task = await self.hold_and_end(command.dataset_id, command.episode_id, save=False)
+        except Exception as error:
+            raise _command_error(error) from error
+        self._background.add(task)  # type: ignore[arg-type]
+        task.add_done_callback(self._background.discard)  # type: ignore[arg-type]
+        return held
 
     async def _discard_started_episode(self, command: StartEpisodeCommand, token: str | None) -> None:
         """Discard the episode the start with ``token`` opened, only if it is still the open one."""
