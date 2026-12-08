@@ -42,6 +42,7 @@ const ROBOTS = [
 
 let puts: { id: string; body: SchemaEvaluationDraftBody }[] = [];
 let starts: string[] = [];
+let startBodies: { body_hash: string }[] = [];
 let saved: Record<string, SchemaEvaluationDraft> = {};
 
 const Location = () => {
@@ -66,6 +67,7 @@ const lastPut = () => puts.at(-1);
 beforeEach(() => {
     puts = [];
     starts = [];
+    startBodies = [];
     saved = {};
     server.use(
         http.get('/api/projects/{project_id}/models', () => HttpResponse.json(MODELS)),
@@ -81,8 +83,9 @@ beforeEach(() => {
             saved[params.draft_id] = draftFromPut(String(params.draft_id), body);
             return HttpResponse.json(saved[params.draft_id]);
         }),
-        http.post('/api/projects/{project_id}/evaluation-drafts/{draft_id}/start', ({ params }) => {
+        http.post('/api/projects/{project_id}/evaluation-drafts/{draft_id}/start', async ({ params, request }) => {
             starts.push(String(params.draft_id));
+            startBodies.push((await request.json()) as { body_hash: string });
             return HttpResponse.json(getMockedEvaluation({ id: 'evaluation-new' }), { status: 201 });
         })
     );
@@ -222,6 +225,8 @@ describe('SetupPage', () => {
 
         expect(await screen.findByRole('heading', { name: 'Run page' })).toBeInTheDocument();
         expect(starts).toEqual(['draft-ready']);
+        // Start names the save it saw acknowledged.
+        expect(startBodies).toEqual([{ body_hash: saved['draft-ready'].body_hash }]);
         expect(screen.getByTestId('location').textContent).toBe(`/projects/${PROJECT}/evaluations/evaluation-new/run`);
     });
 
@@ -288,6 +293,39 @@ describe('SetupPage', () => {
         await waitFor(() => expect(puts).toHaveLength(before + 1));
         expect(puts.at(-1)?.id).not.toBe('draft-gone');
         expect(puts.at(-1)?.body).toEqual(body);
+    });
+
+    it('reloads the server setup on draft_changed, says what changed, and starts nothing', async () => {
+        const body = getMockedDraftBody({
+            models: [{ model_id: 'model-a', backend: 'openvino', variant: 'original', device: null }],
+            scenes: { source: 'set', scene_set_id: 'set-1' },
+            environment_id: 'env-sim',
+        });
+        saved['draft-x'] = getMockedDraft({ id: 'draft-x', body });
+        server.use(
+            http.post('/api/projects/{project_id}/evaluation-drafts/{draft_id}/start', () => {
+                // Another tab saved a different robot and two trials per scene meanwhile.
+                saved['draft-x'] = getMockedDraft({
+                    id: 'draft-x',
+                    body: { ...body, environment_id: 'env-real', trials_per_scene: 2 },
+                });
+                return apiError(409, 'draft_changed', 'Changed', { body_hash: saved['draft-x'].body_hash });
+            })
+        );
+        renderSetup(newEvaluationUrl(PROJECT, { draftId: 'draft-x' }));
+        const start = await screen.findByRole('button', { name: 'Start evaluation' });
+        await waitFor(() => expect(start).toBeEnabled());
+        await userEvent.click(start);
+
+        expect(await screen.findByText('Changed elsewhere · robot, run settings')).toBeInTheDocument();
+        expect(screen.getByTestId('location').textContent).toContain('evaluations/new');
+        // The picker shows the server's robot now.
+        expect(
+            await screen.findByRole('option', { name: 'reBot desk (real)', selected: true, hidden: true })
+        ).toBeInTheDocument();
+        await settle();
+        // The server's setup is on screen as saved: nothing is saved back over it.
+        expect(puts).toHaveLength(0);
     });
 
     it('lets Run again use the scenes as run then or as the set is now', async () => {

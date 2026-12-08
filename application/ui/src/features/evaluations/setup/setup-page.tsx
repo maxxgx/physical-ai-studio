@@ -16,7 +16,7 @@ import {
 } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
 import { useProjectId } from '../../projects/use-project';
-import { errorMessage, useEvaluations } from '../api';
+import { errorCode, errorMessage, useEvaluations } from '../api';
 import { evaluationWhen, formatWhen } from '../format';
 import { labelKeyClash, labelNameClash } from '../run-keys';
 import { newEvaluationUrl, readDraftId, readModelIds, withDraftId } from '../urls';
@@ -97,6 +97,24 @@ const compareScenes = (
               as_run: copied.scenes.length,
               now: set?.scenes.length ?? null,
           };
+
+/** Which parts of a setup differ between two bodies, by the names Setup shows them under. */
+export const changedParts = (before: DraftBody, after: DraftBody) => {
+    const names: Record<string, string> = {
+        models: 'models',
+        scenes: 'scenes',
+        environment_id: 'robot',
+        labels: 'labels',
+    };
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)] as (keyof DraftBody)[]);
+    const parts = new Set<string>();
+    for (const key of keys) {
+        if (JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null)) {
+            parts.add(names[key] ?? 'run settings');
+        }
+    }
+    return [...parts];
+};
 
 const problemsOf = (error: unknown): SchemaDraftProblem[] | null =>
     typeof error === 'object' && error !== null && 'problems' in error && Array.isArray(error.problems)
@@ -182,22 +200,29 @@ const DraftEditor = ({
         setStartError(null);
         try {
             // Start only the setup on screen: an edit the server has not acknowledged would start an older draft.
-            if (!(await flush())) {
+            const body_hash = await flush();
+            if (body_hash === null) {
                 setStartError('Not saved yet · try again');
                 starting.current = false;
                 return;
             }
-            const evaluation = await start.mutateAsync({ params: { path: { project_id, draft_id: draftId } } });
+            const evaluation = await start.mutateAsync({
+                params: { path: { project_id, draft_id: draftId } },
+                body: { body_hash },
+            });
             navigate(paths.project.evaluations.run({ project_id, evaluation_id: evaluation.id ?? '' }));
         } catch (error) {
-            if (
-                typeof error === 'object' &&
-                error !== null &&
-                'error_code' in error &&
-                error.error_code === 'draft_consumed'
-            ) {
+            if (errorCode(error) === 'draft_consumed') {
                 // Used by an evaluation since deleted: this draft never starts again; Duplicate makes a new one.
                 draft.markConsumed();
+                starting.current = false;
+                return;
+            }
+            if (errorCode(error) === 'draft_changed') {
+                // Saved elsewhere since (another tab): take the server's setup, say what changed, start nothing.
+                const changed = await draft.reload();
+                const parts = changed === null ? [] : changedParts(changed.before, changed.after);
+                setStartError(parts.length > 0 ? `Changed elsewhere · ${parts.join(', ')}` : 'Changed elsewhere');
                 starting.current = false;
                 return;
             }

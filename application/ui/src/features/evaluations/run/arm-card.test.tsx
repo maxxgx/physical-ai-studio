@@ -132,6 +132,8 @@ describe('Real arm between trials', () => {
         expect(view.requests.find(({ path }) => path === 'start 0')?.body).toEqual({
             session_id: 'session-1',
             attempt: 0,
+            request_id: expect.stringMatching(/^[A-Za-z0-9_-]{8,48}$/),
+            prepare_token: 'token-0',
         });
     });
 

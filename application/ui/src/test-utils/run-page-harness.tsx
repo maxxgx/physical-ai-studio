@@ -2,7 +2,7 @@ import { act } from '@testing-library/react';
 import { HttpResponse } from 'msw';
 import { Link, Route, Routes, useLocation } from 'react-router';
 
-import { SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionState } from '../api/openapi-spec';
+import { SchemaAckMessage, SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionState } from '../api/openapi-spec';
 import { http } from '../api/utils';
 import { RunPage } from '../features/evaluations/run/run-page';
 import { WorkspaceRobotProvider } from '../features/evaluations/workspace/evaluate-workspace';
@@ -53,6 +53,14 @@ interface Answers {
  * The run page on a fake session and a stateful mock server: the evaluation the test sets, every request recorded,
  * and answers the test can hold (``gate``) or replace.
  */
+/** Every command acknowledged; ``release_and_hold`` with its hold receipt. */
+export const defaultAck = (command: SentCommand): SchemaAckMessage => ({
+    type: 'ack',
+    request_id: 'r',
+    ok: true,
+    result: command.command === 'release_and_hold' ? { held_at: new Date().toISOString() } : null,
+});
+
 export const renderRunPage = ({
     evaluation,
     state,
@@ -64,7 +72,7 @@ export const renderRunPage = ({
     state: SchemaSessionState | null;
     simulated?: boolean;
     answers?: Answers;
-    ackCommand?: (command: SentCommand) => { type: 'ack'; request_id: string; ok: boolean };
+    ackCommand?: (command: SentCommand) => SchemaAckMessage | Promise<SchemaAckMessage>;
 }) => {
     let current = evaluation;
     const requests: RunRequest[] = [];
@@ -91,7 +99,7 @@ export const renderRunPage = ({
                 requests.push({ path: `prepare ${index}`, body: await request.json() });
                 return answers.prepare
                     ? (answers.prepare(index) as never)
-                    : json({ trial: trialAt(index), model: state?.model });
+                    : json({ trial: trialAt(index), model: state?.model, prepare_token: `token-${index}` });
             }
         ),
         http.post(
@@ -158,7 +166,7 @@ export const renderRunPage = ({
         })
     );
 
-    const session = createFakeSession(state, ackCommand ?? (() => ({ type: 'ack', request_id: 'r', ok: true })));
+    const session = createFakeSession(state, ackCommand ?? defaultAck);
     const view = render(
         <WorkspaceRobotProvider>
             <session.Provider>

@@ -110,20 +110,6 @@ export const sceneNumber = (evaluation: SchemaEvaluation, scene_id: string) =>
 /** "04" for trial index 3. */
 export const trialNumber = (index: number) => String(index + 1).padStart(2, '0');
 
-/** Whether the session runs the trial's model exactly as the evaluation asks for it (as the backend checks). */
-export const isModelLoaded = (state: SchemaSessionState | null, model: SchemaEvaluationModel | undefined) => {
-    const loaded = state?.model;
-    if (loaded == null || model === undefined) {
-        return false;
-    }
-    return (
-        loaded.model_id === model.model_id &&
-        loaded.backend === model.backend &&
-        (loaded.variant ?? 'original') === (model.variant ?? 'original') &&
-        (model.device === 'auto' || model.device === loaded.device)
-    );
-};
-
 const deviceLabel = (device: string) => (device === 'auto' ? 'Auto' : device);
 
 /**

@@ -549,7 +549,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                         variant='confirmation'
                         primaryActionLabel='Finish'
                         cancelLabel='Cancel'
-                        onPrimaryAction={() => void run.finishEarly()}
+                        onPrimaryAction={() => void leave.finishEarly()}
                     >
                         {notRun === 1 ? '1 trial won’t be run' : `${notRun} trials won’t be run`}
                     </AlertDialog>

@@ -60,3 +60,7 @@ export const scenePhotoUrl = (project_id: string, photo: string) =>
 
 /** The backend's reason, for a toast or an inline message. */
 export const errorMessage = (error: unknown, fallback: string) => getApiErrorMessage(error) ?? fallback;
+
+/** The ``error_code`` of an API error, if it has one. */
+export const errorCode = (error: unknown) =>
+    typeof error === 'object' && error !== null && 'error_code' in error ? String(error.error_code) : null;

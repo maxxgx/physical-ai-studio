@@ -15,25 +15,12 @@ export const STUCK_AFTER_MS = 5000;
 /** How often an unconfirmed End session is asked again. */
 const END_RETRY_MS = 5000;
 
-/**
- * Whether the arm is known to be held (or nothing drives it): only then may the page go. A stop counts once its hold
- * is acknowledged; a trial the server still has live counts only once the server says it is over. Between trials and
- * after the last one, the session must also be released (see ``useLeave``).
- */
-export const isArmHeld = (phase: RunPhase) =>
-    phase.kind === 'between' ||
-    phase.kind === 'finished' ||
-    phase.kind === 'saving' ||
-    (phase.kind === 'stopping' && !!phase.live?.held_at);
+/** Whether a stop's hold is acknowledged: the live trial's ``held_at`` (the stop answers once the arm holds). */
+export const isStopHeld = (phase: RunPhase) => phase.kind === 'stopping' && !!phase.live?.held_at;
 
-/** The newest hold the follower confirmed for this evaluation (a stopped trial's ``held_at``), if any. */
-export const latestHold = (evaluation: SchemaEvaluation) =>
-    [evaluation.live?.held_at, ...(evaluation.trials ?? []).map(({ held_at }) => held_at)]
-        .filter((at): at is string => typeof at === 'string')
-        .reduce<string | null>(
-            (newest, at) => (newest === null || Date.parse(at) > Date.parse(newest) ? at : newest),
-            null
-        );
+/** Between trials, saving the last one, or after the last: nothing of the evaluation drives the arm, but the leader
+ * (teleop) or an armed takeover may. Leaving from here needs a ``release_and_hold`` receipt. */
+const isAtRest = (phase: RunPhase) => phase.kind === 'between' || phase.kind === 'finished' || phase.kind === 'saving';
 
 /** Whether a trial is in the model's hands or being stopped: leaving must stop it first. */
 const isDriving = (phase: RunPhase) => phase.kind === 'running' || phase.kind === 'starting';
@@ -41,10 +28,12 @@ const isDriving = (phase: RunPhase) => phase.kind === 'running' || phase.kind ==
 export type LeaveState = 'idle' | 'confirm' | 'leaving' | 'ending';
 
 /**
- * Every way out of the run page (Back, browser back, the header tabs and links, ⋮ Leave) leaves only once the arm is
- * held: while the model drives, the operator confirms Stop and leave, which stops the trial like Esc; while a stop is
- * unacknowledged, the page stays on Stopping… with "Leaving once the arm is held". Nothing leaves on a timer. After
- * 5 s of an unacknowledged stop, End session… tears the session down and leaves once that is confirmed.
+ * Every way out of the run page (Back, browser back, the header tabs and links, Open results, Run again, ⋮ Leave)
+ * leaves only on a receipt that the arm is held. While the model drives, the operator confirms Stop and leave, which
+ * stops the trial like Esc. At rest, the session's ``release_and_hold`` takes the follower from whatever drives it
+ * (the leader too), disarms a takeover, and answers with ``held_at`` once the arm holds: only that lets the page go.
+ * Nothing leaves on a timer. A stop unacknowledged for 5 s, or a hold the session could not confirm, offers End
+ * session…, which leaves once the teardown is confirmed.
  */
 export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
     const { project_id } = useProjectId();
@@ -53,28 +42,16 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
     const results = paths.project.evaluations.show({ project_id, evaluation_id: evaluation.id ?? '' });
     const [leave, setLeave] = useState<{ state: LeaveState; target: string | null }>({ state: 'idle', target: null });
     const end = $api.useMutation('post', '/api/runtime/sessions/{session_id}/end');
-    // Between trials (and after the last) the leader may have driven the follower (teleop). Dropping that control only
-    // writes a target, so it is a hold only once a fresh receipt comes: a ``held_at`` newer than the one current when
-    // the leader was last seen driving. A takeover still armed may hand the arm to the leader at any moment.
-    const isFollowingLeader = state?.control?.type === 'teleop';
-    const receipt = latestHold(evaluation);
-    const [drivenAt, setDrivenAt] = useState<{ receipt: string | null } | null>(null);
-    useEffect(() => {
-        if (isFollowingLeader) {
-            setDrivenAt((current) => (current?.receipt === receipt ? current : { receipt }));
-        }
-    }, [isFollowingLeader, receipt]);
-    const isReceiptFresh =
-        drivenAt === null ||
-        (receipt !== null && (drivenAt.receipt === null || Date.parse(receipt) > Date.parse(drivenAt.receipt)));
-    const atRest = run.phase.kind === 'between' || run.phase.kind === 'finished';
-    const isReleased = !isFollowingLeader && state?.takeover == null && isReceiptFresh;
-    const held = isArmHeld(run.phase) && (!atRest || isReleased);
     const isConnected = state?.environment != null;
     const isLive = evaluation.live != null || run.phase.kind !== 'between';
     /** The session is gone while the server still has a trial live: what the arm does is not known. */
     const isUnknown = !isConnected && isLive && run.phase.kind !== 'finished';
-    const isBusy = !held || isUnknown || leave.state === 'leaving' || leave.state === 'ending';
+    const atRest = isAtRest(run.phase);
+    /** The ``release_and_hold`` of this leave: not sent, in flight, held (its receipt came), or refused. */
+    const [release, setRelease] = useState<'idle' | 'sending' | 'held' | 'failed'>('idle');
+    /** Free to go now without asking the session: no session to hold anything. */
+    const isFree = !isConnected && !isLive;
+    const isBusy = !isFree || leave.state === 'leaving' || leave.state === 'ending';
 
     // Browser back and in-app links are held up the same way as Back.
     const proceeding = useRef(false);
@@ -87,6 +64,9 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
 
     const go = useCallback(
         (target: string | null) => {
+            if (proceeding.current) {
+                return;
+            }
             proceeding.current = true;
             if (blocker.state === 'blocked') {
                 blocker.proceed();
@@ -97,39 +77,31 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         [blocker, navigate, results]
     );
 
+    /** Ask the session to hold the arm: the receipt's ``held_at``, or ``null`` when the hold is not confirmed. */
+    const releaseAndHold = useCallback(async () => {
+        setRelease('sending');
+        const ack = await send({ command: 'release_and_hold' });
+        const held_at = ack.ok && typeof ack.result?.held_at === 'string' ? ack.result.held_at : null;
+        setRelease(held_at === null ? 'failed' : 'held');
+        return held_at;
+    }, [send]);
+
     const request = (target: string | null) => {
-        if (leave.state === 'leaving' || leave.state === 'ending') {
+        if (leave.state === 'leaving' || leave.state === 'ending' || release === 'sending') {
             return;
         }
         if (isDriving(run.phase) && !isUnknown) {
             setLeave({ state: 'confirm', target });
             return;
         }
-        if (held && !isUnknown) {
+        if (isFree) {
             go(target);
             return;
         }
+        setRelease('idle');
         setLeave({ state: 'leaving', target });
-        if (atRest) {
-            void release();
-        }
     };
 
-    /**
-     * Leaving between trials: disarm a waiting takeover (its acknowledgement awaited), then drop the leader's control.
-     * Neither is a hold: the page goes once a fresh hold receipt or a confirmed teardown (End session…) comes.
-     */
-    const release = async () => {
-        if (state?.takeover != null) {
-            const ack = await send({ command: 'cancel_takeover' });
-            if (!ack.ok) {
-                return;
-            }
-        }
-        if (isFollowingLeader) {
-            await send({ command: 'set_control', control: null });
-        }
-    };
     // A blocked navigation is a leave request like Back.
     const blockedTo = blocker.state === 'blocked' ? `${blocker.location.pathname}${blocker.location.search}` : null;
     useEffect(() => {
@@ -139,17 +111,35 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [blockedTo]);
 
-    // Leave the moment the hold is acknowledged (or the server says the trial is over), never before.
+    // Leaving: at rest, hold the arm and go on the receipt; a session gone with nothing live, go; otherwise wait (a
+    // stop in flight, or a trial whose state is unknown).
     useEffect(() => {
-        if (leave.state === 'leaving' && held && !isUnknown) {
-            go(leave.target);
+        if (leave.state !== 'leaving') {
+            return;
         }
-    }, [leave, held, isUnknown, go]);
+        if (isFree || release === 'held') {
+            go(leave.target);
+            return;
+        }
+        if (atRest && isConnected && release === 'idle') {
+            void releaseAndHold();
+        }
+    }, [leave, atRest, isConnected, isFree, release, releaseAndHold, go, run.phase]);
 
-    /** Stop and leave: the trial is stopped like Esc (held, discarded, unscored), then the page goes. */
+    /** Stop and leave: the trial is stopped like Esc (held, discarded, unscored), then held at rest, then it goes. */
     const stopAndLeave = () => {
         setLeave((current) => ({ state: 'leaving', target: current.target }));
         void run.abortTrial();
+    };
+
+    /** Finish early: the arm is held first (the leader may drive it), then the evaluation is finished. */
+    const finishEarly = async () => {
+        if (isConnected && (await releaseAndHold()) === null) {
+            return;
+        }
+        // Held for Finish, not for a leave: the next way out asks for its own receipt.
+        setRelease('idle');
+        await run.finishEarly();
     };
 
     const keepRunning = () => {
@@ -159,8 +149,8 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         }
     };
 
-    // Still stopping, or still not held on the way out, after 5 s: End session… is offered.
-    const isStopping = (run.phase.kind === 'stopping' || leave.state === 'leaving') && !held;
+    // Still stopping after 5 s, or a hold the session could not confirm (it waited 15 s): End session… is offered.
+    const isStopping = run.phase.kind === 'stopping' && !isStopHeld(run.phase);
     const [isStuck, setIsStuck] = useState(false);
     useEffect(() => {
         if (!isStopping) {
@@ -170,7 +160,6 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         const timer = window.setTimeout(() => setIsStuck(true), STUCK_AFTER_MS);
         return () => window.clearTimeout(timer);
     }, [isStopping]);
-
     // End the session that drives the trial (it may be another tab's), not this page's own.
     const session_id = evaluation.live?.session_id ?? state?.session_id ?? null;
     const endSession = useCallback(async () => {
@@ -204,8 +193,9 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         request,
         stopAndLeave,
         keepRunning,
-        isStuck,
+        isStuck: isStuck || release === 'failed',
         isUnknown,
+        finishEarly,
         endSession,
     };
 };

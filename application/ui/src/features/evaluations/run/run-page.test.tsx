@@ -341,20 +341,57 @@ describe('Run page', () => {
         await waitFor(async () => expect(await start()).toBeEnabled());
     });
 
-    it('says the robot changed on environment_mismatch, and prepares the trial again', async () => {
-        const view = renderRunPage({
+    it.each(['environment_mismatch', 'model_not_ready'])(
+        'says the robot changed on %s, prepares the trial again at once, and starts on the new token',
+        async (code) => {
+            let refusals = 0;
+            const view = renderRunPage({
+                evaluation: evaluationWith(),
+                state: loaded('model-a'),
+                simulated: true,
+                answers: {
+                    start: () => (refusals++ === 0 ? apiError(409, code) : undefined),
+                    prepare: (index) =>
+                        HttpResponse.json({
+                            trial: getMockedEvaluationTrial({ index }),
+                            model: loaded('model-a').model,
+                            prepare_token: `token-${view.requests.filter(({ path }) => path === 'prepare 0').length}`,
+                        } as never),
+                },
+            });
+            await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+            // Every trial in hand is prepared, model loaded or not: Start needs its token.
+            await waitFor(() => expect(view.requests.filter(({ path }) => path === 'prepare 0')).toHaveLength(1));
+            await userEvent.click(await start());
+
+            expect(await screen.findByRole('alert')).toHaveTextContent(
+                'The robot changed since this trial was prepared'
+            );
+            expect(screen.getByRole('heading', { name: 'Prepare trial 01' })).toBeInTheDocument();
+            await waitFor(() => expect(view.requests.filter(({ path }) => path === 'prepare 0')).toHaveLength(2));
+            await waitFor(async () => expect(await start()).toBeEnabled());
+            await userEvent.click(await start());
+            await waitFor(() => expect(view.requests.filter(({ path }) => path === 'start 0')).toHaveLength(2));
+            const [first, second] = view.requests
+                .filter(({ path }) => path === 'start 0')
+                .map(({ body }) => body as { prepare_token: string; request_id: string });
+            expect(first.prepare_token).toBe('token-1');
+            expect(second.prepare_token).toBe('token-2');
+            // A retry is a new Start: a new request id.
+            expect(second.request_id).not.toBe(first.request_id);
+        }
+    );
+
+    it('says so on the model step when another session still has the recording (recording_in_use)', async () => {
+        renderRunPage({
             evaluation: evaluationWith(),
             state: loaded('model-a'),
             simulated: true,
-            answers: { start: () => apiError(409, 'environment_mismatch') },
+            answers: { prepare: () => apiError(409, 'recording_in_use', 'Recording busy') },
         });
-        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
-        expect(view.requests.some(({ path }) => path === 'prepare 0')).toBe(false);
-        await userEvent.click(await start());
-
-        expect(await screen.findByRole('alert')).toHaveTextContent('The robot changed since this trial was prepared');
-        expect(screen.getByRole('heading', { name: 'Prepare trial 01' })).toBeInTheDocument();
-        await waitFor(() => expect(view.requests.some(({ path }) => path === 'prepare 0')).toBe(true));
+        expect(await screen.findByTestId('load-failed')).toHaveTextContent(
+            'The recording is still open in another session'
+        );
     });
 
     it('says on the reset step that the arm could not be released (release_failed)', async () => {

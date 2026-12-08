@@ -21,8 +21,13 @@ export interface DraftState {
     problems: SchemaDraftProblem[];
     submittedEvaluationId: string | null;
     update: (change: (body: DraftBody) => DraftBody) => void;
-    /** Save what is pending, wait for every save in flight, and say whether the body on screen is the saved one. */
-    flush: () => Promise<boolean>;
+    /**
+     * Save what is pending, wait for every save in flight, and give the acknowledged ``body_hash`` when the body on
+     * screen is the saved one (else ``null``).
+     */
+    flush: () => Promise<string | null>;
+    /** Take the server's copy over the one on screen (it changed elsewhere): the bodies before and after. */
+    reload: () => Promise<{ before: DraftBody; after: DraftBody } | null>;
     /** Why the last save failed, while the edits it carried are still unsaved. */
     saveError: string | null;
     setProblems: (problems: SchemaDraftProblem[]) => void;
@@ -53,6 +58,8 @@ export const useEvaluationDraft = (
     const bodyRef = useRef<DraftBody | null>(null);
     /** The body the server last acknowledged: Start runs only once it is the body on screen. */
     const acked = useRef<DraftBody | null>(null);
+    /** The server's hash of that body, which Start names. */
+    const ackedHash = useRef<string | null>(null);
     const [saveError, setSaveError] = useState<string | null>(null);
     const pending = useRef<DraftBody | null>(null);
     const timer = useRef<number | null>(null);
@@ -79,8 +86,10 @@ export const useEvaluationDraft = (
         // One save at a time, in order: a slower earlier save never lands after a later one.
         chain.current = chain.current.then(async () => {
             try {
-                adopt(await putRef.current({ ...params, body: toSave }));
+                const saved = await putRef.current({ ...params, body: toSave });
+                adopt(saved);
                 acked.current = toSave;
+                ackedHash.current = saved.body_hash ?? null;
                 setSaveError(null);
             } catch (error) {
                 if (isSubmittedError(error)) {
@@ -100,8 +109,29 @@ export const useEvaluationDraft = (
     /** Save what is pending and wait: whether the server now has exactly the body on screen. */
     const flush = useCallback(async () => {
         await save();
-        return bodyRef.current !== null && acked.current === bodyRef.current;
+        return bodyRef.current !== null && acked.current === bodyRef.current ? ackedHash.current : null;
     }, [save]);
+
+    const reload = useCallback(async () => {
+        const before = bodyRef.current;
+        const { data } = await refetch();
+        if (data === undefined || before === null) {
+            return null;
+        }
+        // Anything pending here is dropped: the server's copy wins, and Setup says what changed.
+        if (timer.current !== null) {
+            window.clearTimeout(timer.current);
+            timer.current = null;
+        }
+        pending.current = null;
+        bodyRef.current = data.body;
+        acked.current = data.body;
+        ackedHash.current = data.body_hash ?? null;
+        setBody(data.body);
+        setSaveError(null);
+        adopt(data);
+        return { before, after: data.body };
+    }, [adopt, refetch]);
 
     const schedule = useCallback(
         (next: DraftBody) => {
@@ -124,6 +154,7 @@ export const useEvaluationDraft = (
         if (loaded !== undefined) {
             bodyRef.current = loaded.body;
             acked.current = loaded.body;
+            ackedHash.current = loaded.body_hash ?? null;
             setBody(loaded.body);
             adopt(loaded);
         } else if (missing) {
@@ -167,6 +198,7 @@ export const useEvaluationDraft = (
         markConsumed: () => setIsConsumed(true),
         update,
         flush,
+        reload,
         saveError,
         setProblems,
     };

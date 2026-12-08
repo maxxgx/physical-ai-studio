@@ -6,8 +6,8 @@ import { $api } from '../../../api/client';
 import { SchemaEvaluation, SchemaEvaluationTrial } from '../../../api/openapi-spec';
 import { useProjectId } from '../../projects/use-project';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
-import { errorMessage, evaluationInvalidates } from '../api';
-import { derivePhase, InFlight, isModelLoaded, RunPhase, trialModel } from './run-model';
+import { errorCode, errorMessage, evaluationInvalidates } from '../api';
+import { derivePhase, InFlight, RunPhase, trialModel } from './run-model';
 
 const TRIAL = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}';
 const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
@@ -24,14 +24,14 @@ export type ModelLoad =
     | { status: 'failed'; message: string }
     | { status: 'ready' };
 
-const errorCode = (error: unknown) =>
-    typeof error === 'object' && error !== null && 'error_code' in error ? String(error.error_code) : null;
-
 /**
  * The run page's controller: the phase (server first, then this page's requests in flight), the readiness of the
  * trial in hand, and every action. Readiness belongs to one attempt of one trial: when the trial in hand changes
  * (saved, skipped, restarted), every check starts over.
  */
+/** A new id for one Start, made before it is sent (``[A-Za-z0-9_-]{8,48}``). */
+const newRequestId = () => crypto.randomUUID().replaceAll('-', '');
+
 export const useRun = (evaluation: SchemaEvaluation) => {
     const { project_id } = useProjectId();
     const evaluation_id = evaluation.id ?? '';
@@ -44,9 +44,6 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     const phase: RunPhase = derivePhase(evaluation, inFlight);
     const trial = 'trial' in phase ? phase.trial : null;
     const model = trialModel(evaluation, trial);
-    /** Start said the robot changed since Prepare (``environment_mismatch``): prepare again, model loaded or not. */
-    const [mustPrepare, setMustPrepare] = useState(false);
-    const modelReady = isModelLoaded(state, model) && !mustPrepare;
 
     // Readiness of the trial in hand, by attempt.
     const readyKey = trial && phase.kind === 'between' ? `${trial.index}:${trial.attempt ?? 0}` : null;
@@ -72,8 +69,10 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     const finish = $api.useMutation('patch', EVALUATION, { meta });
     const path = (index: number) => ({ path: { project_id, evaluation_id, index } });
 
-    // Load what the next trial needs while the operator resets: the server opens the recording and loads the model.
-    const [load, setLoad] = useState<{ key: string; load: ModelLoad } | null>(null);
+    // Load what the next trial needs while the operator resets: the server opens the recording and loads the model,
+    // and answers with the token Start must name. Every trial in hand is prepared, model loaded or not: the token
+    // binds this follower, environment load, session, model and recording, and goes stale when any of them changes.
+    const [load, setLoad] = useState<{ key: string; load: ModelLoad; token: string | null } | null>(null);
     const [retries, setRetries] = useState(0);
     const session_id = state?.session_id ?? null;
     const canPrepare =
@@ -81,6 +80,8 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     const prepareKey =
         canPrepare && trial && model
             ? [
+                  session_id,
+                  state?.environment?.environment_id,
                   trial.index,
                   trial.attempt ?? 0,
                   model.model_id,
@@ -94,42 +95,35 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     const prepareRef = useRef(prepare.mutateAsync);
     prepareRef.current = prepare.mutateAsync;
     useEffect(() => {
-        if (
-            prepareKey === null ||
-            modelReady ||
-            requested.current === prepareKey ||
-            trial === null ||
-            session_id === null
-        ) {
+        if (prepareKey === null || requested.current === prepareKey || trial === null || session_id === null) {
             return;
         }
         requested.current = prepareKey;
-        setLoad({ key: prepareKey, load: { status: 'loading', since: Date.now() } });
+        setLoad({ key: prepareKey, load: { status: 'loading', since: Date.now() }, token: null });
         prepareRef
             .current({ params: path(trial.index), body: { session_id } })
-            .then(() => {
-                setMustPrepare(false);
-                setLoad({ key: prepareKey, load: { status: 'ready' } });
-            })
+            .then((prepared) => setLoad({ key: prepareKey, load: { status: 'ready' }, token: prepared.prepare_token }))
             .catch((error: unknown) => {
                 if (errorCode(error) === 'trial_not_pending') {
                     void queryClient.invalidateQueries({ queryKey: ['get', EVALUATION] });
                     return;
                 }
-                setLoad({
-                    key: prepareKey,
-                    load: { status: 'failed', message: errorMessage(error, 'The model did not load') },
-                });
+                // Another session still has this evaluation's recording open, or copies it back.
+                const message =
+                    errorCode(error) === 'recording_in_use'
+                        ? 'The recording is still open in another session'
+                        : errorMessage(error, 'The model did not load');
+                setLoad({ key: prepareKey, load: { status: 'failed', message }, token: null });
             });
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [prepareKey, modelReady, session_id]);
-    const modelLoad: ModelLoad = modelReady
-        ? { status: 'ready' }
-        : load !== null && load.key === prepareKey
-          ? load.load
-          : canPrepare
-            ? { status: 'loading', since: null }
-            : { status: 'idle' };
+    }, [prepareKey, session_id]);
+    const prepareToken = load !== null && load.key === prepareKey ? load.token : null;
+    const modelLoad: ModelLoad =
+        load !== null && load.key === prepareKey
+            ? load.load
+            : canPrepare
+              ? { status: 'loading', since: null }
+              : { status: 'idle' };
 
     // The session still saves the last episode (``409 session_busy``): Start waits, quietly, until the server's live
     // trial has cleared and a moment has passed for the save to finish.
@@ -150,18 +144,27 @@ export const useRun = (evaluation: SchemaEvaluation) => {
             phase.kind !== 'between' ||
             trial === null ||
             session_id === null ||
+            prepareToken === null ||
             inFlight.starting !== null ||
             isWaitingForSave
         ) {
             return;
         }
         const index = trial.index;
+        // Made here, before sending, and kept: a stop naming it wins even if it reaches the server first.
+        const request_id = newRequestId();
+        ourStart.current = { index, request_id, session_id, attempt: null };
         setInFlight((current) => ({ ...current, starting: index }));
         setStartError(null);
-        // The Start in flight, for a stop pressed meanwhile: it resolves to the acknowledged attempt, or null.
         const request = start
-            .mutateAsync({ params: path(index), body: { session_id, attempt: trial.attempt ?? 0 } })
+            .mutateAsync({
+                params: path(index),
+                body: { session_id, attempt: trial.attempt ?? 0, request_id, prepare_token: prepareToken },
+            })
             .then((started: SchemaEvaluationTrial) => {
+                if (ourStart.current?.request_id === request_id) {
+                    ourStart.current = { ...ourStart.current, attempt: started.attempt ?? null };
+                }
                 if (started.started_at) {
                     setAcked({ index, attempt: started.attempt ?? 0, at: started.started_at });
                 }
@@ -174,13 +177,19 @@ export const useRun = (evaluation: SchemaEvaluation) => {
                 } else if (code === 'follower_stale') {
                     // No fresh robot reading: Start waits for Reconnect.
                     setFollowerStale(true);
-                } else if (code === 'environment_mismatch') {
-                    // The robot was reloaded or swapped since Prepare: say so, and prepare again.
-                    setStartError('The robot changed since this trial was prepared');
-                    setMustPrepare(true);
+                } else if (code === 'environment_mismatch' || code === 'model_not_ready') {
+                    // The robot, model or session changed since Prepare (the token is stale): say so, and prepare
+                    // again at once; nothing drives the arm, so that is safe.
+                    setStartError('The robot changed since this trial was prepared · preparing again');
                     setRetries((value) => value + 1);
-                } else if (code !== 'start_expired' && code !== 'start_cancelled' && stopping.current === null) {
-                    // An expired or cancelled Start (a stop won) is back to Ready, unscored, with nothing to say.
+                } else if (
+                    code !== 'start_expired' &&
+                    code !== 'start_cancelled' &&
+                    code !== 'hold_unconfirmed' &&
+                    stopping.current === null
+                ) {
+                    // An expired or cancelled Start (a stop won) is back to Ready, unscored, with nothing to say; one
+                    // whose hold was not confirmed stays Stopping… on the server's live trial.
                     setStartError(errorMessage(error, 'The trial did not start'));
                 }
                 return null;
@@ -196,6 +205,13 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     /** The stop request in flight: every way out of the page waits for it (it answers once the arm is held). */
     const stopping = useRef<Promise<void> | null>(null);
     const startRequest = useRef<{ index: number; request: Promise<SchemaEvaluationTrial | null> } | null>(null);
+    /** This page's last Start: its request id names it to a stop, before and after it is acknowledged. */
+    const ourStart = useRef<{
+        index: number;
+        request_id: string;
+        session_id: string;
+        attempt: number | null;
+    } | null>(null);
     /** The attempt a stop is about, once known (a stop during Starting… learns it from the Start's answer). */
     const stopAttempt = useRef(0);
     const stop = (send: () => Promise<unknown>, index: number, attempt: number) => {
@@ -231,9 +247,9 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         );
     };
     /**
-     * Esc, and Stop and leave: hold, discard, unscored (the trial runs again). Pressed during Starting…, the stop waits
-     * for the Start in flight and aborts the attempt it acknowledges (a refused Start leaves nothing to stop); it
-     * never names an attempt the server did not give (never 0).
+     * Esc, and Stop and leave: hold, discard, unscored (the trial runs again). A trial this page started is named by
+     * its Start's request id (with the session), so a stop during Starting… wins at once, even before the Start
+     * lands; another tab's trial by its attempt. Never ``{attempt: 0}``.
      */
     const abortTrial = () => {
         if (!isLive || trial === null) {
@@ -241,10 +257,24 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         }
         const index = trial.index;
         const live = evaluation.live?.index === index ? evaluation.live : null;
-        // During Starting… the server takes the attempt this page knows (the one before this Start, 0 at first, or
-        // the new one) and cancels the Start: the stop wins, and the trial stays pending.
         const attempt = live?.attempt ?? trial.attempt ?? 0;
-        return stop(() => abort.mutateAsync({ params: path(index), body: { attempt } }), index, attempt);
+        const own = ourStart.current;
+        const body =
+            own !== null &&
+            own.index === index &&
+            (own.attempt === null || live === null || own.attempt === live.attempt)
+                ? { request_id: own.request_id, session_id: own.session_id }
+                : attempt >= 1
+                  ? { attempt }
+                  : null;
+        return stop(
+            () =>
+                body === null
+                    ? Promise.reject(new Error('No Start or attempt to name'))
+                    : abort.mutateAsync({ params: path(index), body }),
+            index,
+            attempt
+        );
     };
 
     const toggleLabel = (label_id: string, on: boolean) => {

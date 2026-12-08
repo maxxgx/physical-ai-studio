@@ -16,16 +16,28 @@ export const getMockedDraftBody = (overrides: Partial<SchemaEvaluationDraftBody>
     ...overrides,
 });
 
-export const getMockedDraft = (overrides: Partial<SchemaEvaluationDraft> = {}): SchemaEvaluationDraft => ({
-    id: 'draft-1',
-    project_id: 'project-1',
-    body: getMockedDraftBody(),
-    submitted_evaluation_id: null,
-    problems: [],
-    created_at: '2026-12-08T09:00:00Z',
-    updated_at: '2026-12-08T09:00:00Z',
-    ...overrides,
-});
+/** A stand-in for the server's ``body_hash``: the same body always gives the same hash. */
+export const mockedBodyHash = (body: SchemaEvaluationDraftBody) => {
+    let hash = 0;
+    for (const char of JSON.stringify(body)) {
+        hash = (hash * 31 + char.charCodeAt(0)) | 0;
+    }
+    return `hash-${(hash >>> 0).toString(16)}`;
+};
+
+export const getMockedDraft = (overrides: Partial<SchemaEvaluationDraft> = {}): SchemaEvaluationDraft => {
+    const draft = {
+        id: 'draft-1',
+        project_id: 'project-1',
+        body: getMockedDraftBody(),
+        submitted_evaluation_id: null,
+        problems: [],
+        created_at: '2026-12-08T09:00:00Z',
+        updated_at: '2026-12-08T09:00:00Z',
+        ...overrides,
+    };
+    return { body_hash: mockedBodyHash(draft.body), ...draft };
+};
 
 /** What the server answers a PUT with: the body as sent, saved under its id. */
 export const draftFromPut = (
