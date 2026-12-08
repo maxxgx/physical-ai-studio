@@ -2,7 +2,7 @@ import { Flex, StatusLight } from '@geti-ui/ui';
 
 import { SchemaDeviceInfo, SchemaRemoteTrainerHealth } from '../../../api/openapi-spec';
 import { formatBytes } from './policies';
-import { TrainingTargetKind } from './train-model-dialog';
+import { TrainingTargetKind } from './training-target';
 
 interface TrainingDeviceInfoProps {
     targetKind: TrainingTargetKind;

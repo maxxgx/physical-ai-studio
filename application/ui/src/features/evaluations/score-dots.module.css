@@ -1,0 +1,35 @@
+.score {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+    white-space: nowrap;
+}
+
+.text {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.dots {
+    display: inline-flex;
+    gap: 3px;
+}
+
+.dots i {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    border: 1px solid var(--spectrum-global-color-gray-600);
+    box-sizing: border-box;
+}
+
+.dots i.ok {
+    border: none;
+    background: #4cc79c;
+}
+
+.dots i.fail {
+    border: none;
+    background: #f5a54a;
+}

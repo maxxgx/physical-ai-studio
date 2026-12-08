@@ -5,3 +5,77 @@
     padding: var(--spectrum-global-dimension-size-300);
     border-radius: var(--spectrum-global-dimension-size-50);
 }
+
+.overview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+    gap: var(--spectrum-global-dimension-size-400);
+}
+
+.heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: var(--spectrum-global-dimension-size-400);
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.path {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-75);
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.pathBase {
+    padding: 2px var(--spectrum-global-dimension-size-125);
+    border: 1px dashed var(--spectrum-global-color-gray-500);
+    border-radius: 999px;
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.pathSelf {
+    padding: 2px var(--spectrum-global-dimension-size-125);
+    border: 1px solid var(--energy-blue, var(--spectrum-global-color-blue-500));
+    border-radius: 999px;
+    font-weight: 600;
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.evaluations {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-50);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.evaluation {
+    display: grid;
+    grid-template-columns: 110px minmax(0, 1fr) max-content;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-150);
+    padding: var(--spectrum-global-dimension-size-75) 0;
+}
+
+.evaluationText {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.evaluationScore {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.muted {
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-700);
+}

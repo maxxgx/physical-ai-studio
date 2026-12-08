@@ -924,3 +924,211 @@ def test_upload_process_spawn_smoke(monkeypatch, tmp_path):
     monkeypatch.setattr(transfer, "token", lambda: False)
     transfer._large_upload("owner/model", "model", tmp_path, [])
     assert (tmp_path / "worker-started").read_text() == "model:owner/model"
+
+
+def _add_model(env, project_id=None, policy="pi05"):
+    model_id = str(uuid4())
+
+    async def add():
+        async with env.sessions() as session:
+            if project_id is not None and await session.get(ProjectDB, project_id) is None:
+                session.add(ProjectDB(id=project_id, name="Other project"))
+                await session.flush()
+            session.add(
+                ModelDB(
+                    id=model_id,
+                    project_id=project_id or env.project_id,
+                    name="Base",
+                    path=str(env.tmp / "base"),
+                    policy=policy,
+                    properties={},
+                )
+            )
+            await session.commit()
+
+    asyncio.run(add())
+    return model_id
+
+
+def _imported_parent(env, model_id):
+    async def read():
+        async with env.sessions() as session:
+            return (await session.get(ModelDB, model_id)).parent_model_id
+
+    return asyncio.run(read())
+
+
+def test_model_import_records_the_parent(environment):
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    dry = invoke(*common, "--parent", parent, "--dry-run", "--json")
+    assert dry.exit_code == 0, dry.output
+    assert json.loads(dry.stdout)["parent_model_id"] == parent
+    result = invoke(*common, "--parent", parent, "--json")
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) == parent
+    assert transfer_state(env)["parent_model_id"] == parent
+
+
+def test_model_import_without_parent_records_none(environment):
+    env = environment
+    env.hub.repos["owner/model"] = model_files()
+    result = invoke(
+        "model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id, "--json"
+    )
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) is None
+
+
+@pytest.mark.parametrize("where", ["missing", "other project"])
+def test_model_import_refuses_a_parent_outside_the_project_before_network(environment, where):
+    env = environment
+    parent = str(uuid4()) if where == "missing" else _add_model(env, project_id=str(uuid4()))
+    result = invoke(
+        "model",
+        "import",
+        "owner/model",
+        "--project-id",
+        env.project_id,
+        "--dataset-id",
+        env.dataset_id,
+        "--parent",
+        parent,
+        "--json",
+    )
+    assert result.exit_code == 1
+    assert "--parent" in json.loads(result.stdout)["error"]["message"]
+    assert not env.hub.read_revisions
+
+
+def test_resume_refuses_a_new_parent(environment):
+    result = invoke("model", "import", "--resume", str(uuid4()), "--parent", str(uuid4()), "--json")
+    assert result.exit_code == 1
+    assert "cannot be combined" in result.stdout
+
+
+def test_a_parent_deleted_during_the_transfer_is_dropped_not_fatal(environment):
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    env.hub.fail_download = True
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    assert invoke(*common, "--parent", parent, "--json").exit_code == 1
+
+    async def delete():
+        async with env.sessions() as session:
+            await session.delete(await session.get(ModelDB, parent))
+            await session.commit()
+
+    asyncio.run(delete())
+    result = invoke("model", "import", "--resume", transfer_state(env)["transfer_id"], "--json")
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) is None
+    assert "no longer exists" in result.stderr
+
+
+def test_model_import_refuses_a_parent_of_another_policy(environment):
+    env = environment
+    parent = _add_model(env, policy="act")
+    env.hub.repos["owner/model"] = model_files()  # a pi05 package
+    result = invoke(
+        "model",
+        "import",
+        "owner/model",
+        "--project-id",
+        env.project_id,
+        "--dataset-id",
+        env.dataset_id,
+        "--parent",
+        parent,
+        "--json",
+    )
+    assert result.exit_code == 1
+    assert "--parent is a ACT model and this one is PI05" in json.loads(result.stdout)["error"]["message"]
+    assert not env.hub.downloaded
+
+
+def test_a_parent_cannot_be_deleted_between_the_check_and_the_insert(environment):
+    """Another connection deletes the parent just as the model row is inserted, after registration read the parent.
+
+    Registration holds the database's write lock from before it reads the parent, so that delete waits (here: gives
+    up) and the stored parent id never dangles. Without the lock the delete lands and the row points at nothing.
+    """
+    import sqlite3
+
+    from sqlalchemy import event
+
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    attempts = []
+
+    def delete_parent_elsewhere(_mapper, _connection, target):
+        if target.id == parent:
+            return
+        other = sqlite3.connect(env.tmp / "test.db", timeout=0.2)
+        try:
+            other.execute("DELETE FROM models WHERE id = ?", (parent,))
+            other.commit()
+            attempts.append("deleted")
+        except sqlite3.OperationalError as error:  # database is locked
+            attempts.append(str(error))
+        finally:
+            other.close()
+
+    event.listen(ModelDB, "before_insert", delete_parent_elsewhere)
+    try:
+        common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+        result = invoke(*common, "--parent", parent, "--json")
+    finally:
+        event.remove(ModelDB, "before_insert", delete_parent_elsewhere)
+
+    assert result.exit_code == 0, result.output
+    assert attempts == ["database is locked"]
+    stored = _imported_parent(env, json.loads(result.stdout)["id"])
+
+    async def exists(model_id):
+        async with env.sessions() as session:
+            return await session.get(ModelDB, model_id) is not None
+
+    assert stored == parent and asyncio.run(exists(stored))  # the parent is there, and the link points at it
+
+
+def test_a_resumed_import_keeps_its_parent(environment):
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    env.hub.fail_download = True
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    assert invoke(*common, "--parent", parent, "--json").exit_code == 1
+
+    result = invoke("model", "import", "--resume", transfer_state(env)["transfer_id"], "--json")
+    assert result.exit_code == 0, result.output
+    assert _imported_parent(env, json.loads(result.stdout)["id"]) == parent
+
+
+def test_a_resumed_import_rechecks_its_parent_against_the_package(environment):
+    env = environment
+    parent = _add_model(env)
+    env.hub.repos["owner/model"] = model_files()
+    env.hub.fail_download = True
+    common = ("model", "import", "owner/model", "--project-id", env.project_id, "--dataset-id", env.dataset_id)
+    assert invoke(*common, "--parent", parent, "--json").exit_code == 1
+
+    async def make_it_act():
+        async with env.sessions() as session:
+            (await session.get(ModelDB, parent)).policy = "act"
+            await session.commit()
+
+    asyncio.run(make_it_act())
+    result = invoke("model", "import", "--resume", transfer_state(env)["transfer_id"], "--json")
+    assert result.exit_code == 1
+    assert "--parent is a ACT model and this one is PI05" in json.loads(result.stdout)["error"]["message"]
+
+    async def models():
+        async with env.sessions() as session:
+            return (await session.scalars(select(ModelDB))).all()
+
+    assert [model.id for model in asyncio.run(models())] == [parent]  # nothing registered

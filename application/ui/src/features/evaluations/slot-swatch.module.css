@@ -1,0 +1,25 @@
+/* A model's slot within one evaluation (pick order, frozen at Start): the only colour besides results. */
+.swatch {
+    display: inline-block;
+    flex: none;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--slot);
+}
+
+.slot0 {
+    --slot: #4f8ff7;
+}
+
+.slot1 {
+    --slot: #b07cf2;
+}
+
+.slot2 {
+    --slot: #ec6fb4;
+}
+
+.slot3 {
+    --slot: #d9c441;
+}

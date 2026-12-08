@@ -1,0 +1,54 @@
+.score {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+    white-space: nowrap;
+}
+
+.trigger {
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: default;
+}
+
+.fraction {
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.dots {
+    display: inline-flex;
+    gap: 3px;
+}
+
+.dots i {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: block;
+}
+
+.success {
+    background: var(--spectrum-global-color-static-green-400);
+}
+
+.fail {
+    background: var(--spectrum-global-color-static-orange-300);
+}
+
+.notRun {
+    box-sizing: border-box;
+    border: 1px solid var(--spectrum-global-color-gray-600);
+}
+
+.tag {
+    padding: 1px var(--spectrum-global-dimension-size-75);
+    border-radius: 3px;
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    color: var(--spectrum-global-color-static-orange-300);
+    background: color-mix(in srgb, var(--spectrum-global-color-static-orange-400) 18%, transparent);
+}

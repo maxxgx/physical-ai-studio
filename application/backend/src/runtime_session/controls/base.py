@@ -15,9 +15,12 @@ See the "Controls" section of docs/feature_plans/runtime-inhousing-plan.md.
 
 from __future__ import annotations
 
+import threading
 from abc import abstractmethod
 from contextlib import ExitStack, asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
+
+from loguru import logger
 
 from runtime_session.bus import command_key
 from workers.base import ThreadWorker
@@ -40,6 +43,38 @@ CHANGED = "evt/control"
 """Where a running control publishes its config after one of its commands changed it."""
 
 
+class RevocableStore:
+    """The store as one control sees it: once revoked, its writes are dropped.
+
+    A control's thread may outlive its stop (a model's inference can take longer than the join waits); a write it
+    makes after that must never move the arm. ``revoke`` waits for a write in progress, so after it returns no
+    write from this control lands.
+    """
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+        self._lock = threading.Lock()
+        self._revoked = False
+
+    def revoke(self) -> None:
+        with self._lock:
+            self._revoked = True
+
+    @property
+    def revoked(self) -> bool:
+        return self._revoked
+
+    def write(self, key: str, values: Any, *, timestamp: float) -> None:
+        with self._lock:
+            if self._revoked:
+                logger.warning("A stopped control wrote {!r} late; dropped", key)
+                return
+            self._store.write(key, values, timestamp=timestamp)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+
 class Control(ThreadWorker[None]):
     """Calls :meth:`on_start` once, then :meth:`on_tick` at ``hz`` until stopped.
 
@@ -49,7 +84,9 @@ class Control(ThreadWorker[None]):
 
     def __init__(self, store: Store, config: ControlConfig, *, name: str, hz: float, bus: Bus | None = None) -> None:
         super().__init__(name=name)
-        self.store = store
+        self.gate = RevocableStore(store)
+        self.store = cast("Store", self.gate)
+        """Writes through ``gate``: none lands once the control is stopped."""
         self.hz = hz
         self.config = config
         """What was asked for, and changed since by its commands; the session reports it in its state."""
@@ -68,6 +105,11 @@ class Control(ThreadWorker[None]):
                 yield
         finally:
             self.on_stop()
+
+    async def _stop_and_join(self) -> None:
+        # Revoked first: whatever the thread does after this, it no longer commands the arm.
+        self.gate.revoke()
+        await super()._stop_and_join()
 
     async def run_loop(self, context: None) -> None:  # noqa: ARG002
         rate = Rate(self.hz, name=self.name)

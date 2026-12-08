@@ -26,6 +26,7 @@ import { TrainingDeviceInfo } from './training-device-info';
 import { MIN_EPOCHS_FOR_SNAPFLOW, TrainingParameters } from './training-parameters';
 import { getEstimatedTrainingSteps, TRAINING_VAL_SPLIT } from './training-steps';
 import { TrainingSummaryNote } from './training-summary-note';
+import type { TrainingTargetOption } from './training-target';
 import { useExportBackends } from './use-export-backends';
 import { useFeatureMapping } from './use-feature-mapping';
 import { pickBestDevice, useTrainingDevices } from './use-training-devices';
@@ -37,22 +38,13 @@ export type SchemaTrainJob = Omit<SchemaJob, 'payload'> & {
 
 interface TrainModelDialogProps {
     baseModel?: SchemaModel;
+    /** The dataset to start from, e.g. an evaluation's recordings ("Train on these…"). */
+    initialDatasetId?: string;
     close: (job: SchemaJob | undefined) => void;
     defaultMaxEpochs?: number;
 }
 
-export type TrainingTargetKind = 'local' | 'trainer';
-
-export type TrainingTargetStatusVariant = 'positive' | 'notice' | 'negative' | 'neutral' | 'yellow';
-
-export type TrainingTargetOption = {
-    id: string;
-    label: string;
-    /** `local` or `trainer:<remote_trainer_id>`. */
-    kind: TrainingTargetKind;
-    statusVariant: TrainingTargetStatusVariant;
-    statusLabel: string;
-};
+export type { TrainingTargetKind, TrainingTargetOption, TrainingTargetStatusVariant } from './training-target';
 
 const LOCAL_TARGET_ID = 'local';
 
@@ -70,7 +62,12 @@ const formatSummaryDevice = (target: string, device: SchemaDeviceInfo | null, mo
     return `${target} — ${device.type.toUpperCase()} ${device.index} — ${device.name}${memory}`;
 };
 
-export const TrainModelDialog = ({ baseModel, close, defaultMaxEpochs = 5 }: TrainModelDialogProps) => {
+export const TrainModelDialog = ({
+    baseModel,
+    initialDatasetId,
+    close,
+    defaultMaxEpochs = 5,
+}: TrainModelDialogProps) => {
     const { devices: localDevices } = useTrainingDevices();
     const bestDevice = pickBestDevice(localDevices);
     const { data: remoteTrainers = [] } = $api.useQuery('get', '/api/remote-trainers');
@@ -161,7 +158,9 @@ export const TrainModelDialog = ({ baseModel, close, defaultMaxEpochs = 5 }: Tra
     );
     const { datasets, id: projectId } = useProject();
 
-    const defaultDatasetId = baseModel?.dataset_id ?? (datasets.length === 1 ? datasets[0].id : null) ?? null;
+    const trainable = datasets.filter((dataset) => dataset.kind !== 'model_link');
+    const defaultDatasetId =
+        initialDatasetId ?? baseModel?.dataset_id ?? (trainable.length === 1 ? trainable[0].id : null) ?? null;
     const [selectedDataset, setSelectedDataset] = useState<Key | null>(defaultDatasetId);
     const { data: selectedDatasetEpisodes } = $api.useQuery(
         'get',

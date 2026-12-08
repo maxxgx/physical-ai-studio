@@ -16,6 +16,8 @@ class DatasetMapper(IBaseMapper):
             default_task=db_schema.default_task,
             project_id=str(db_schema.project_id),
             environment_id=str(db_schema.environment_id),
+            kind=db_schema.kind,
+            origin=db_schema.origin.model_dump(mode="json") if db_schema.origin is not None else None,
         )
 
     @staticmethod

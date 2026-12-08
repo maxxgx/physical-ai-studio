@@ -1,5 +1,6 @@
 import http
 from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
 
@@ -17,6 +18,13 @@ class ResourceType(StrEnum):
     JOB_FILE = "JOB_FILE"
     PLUGIN = "Plugin"
     RUNTIME_SESSION = "Runtime session"
+    SCENE_SET = "Scene set"
+    SCENE = "Scene"
+    SCENE_PHOTO = "Scene photo"
+    EVALUATION = "Evaluation"
+    EVALUATION_TRIAL = "Evaluation trial"
+    EVALUATION_LABEL = "Evaluation label"
+    EVALUATION_DRAFT = "Evaluation draft"
 
 
 class BaseException(Exception):
@@ -35,7 +43,7 @@ class BaseException(Exception):
         http_status: int,
         *,
         phase: str | None = None,
-        details: dict[str, str] | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         self.message = message
         self.error_code = error_code
@@ -707,4 +715,36 @@ class SimulationNotRunningError(BaseException):
             error_code="simulation_not_running",
             http_status=http.HTTPStatus.SERVICE_UNAVAILABLE,
             details={"robot_name": robot_name} if robot_name else None,
+        )
+
+
+class EvaluationError(BaseException):
+    """An evaluation request that does not fit the evaluation's state (409) or its definition (400)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str,
+        http_status: int = http.HTTPStatus.CONFLICT,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message=message, error_code=error_code, http_status=http_status, details=details)
+
+
+class InvalidModelParentError(BaseException):
+    """A parent that would make the lineage wrong: the model itself, a model of another project, or a cycle."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message=message, error_code="invalid_model_parent", http_status=http.HTTPStatus.BAD_REQUEST)
+
+
+class NotImplementedYetError(BaseException):
+    """A route of the frozen evaluation v1 contract whose handler is not built yet."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(
+            message=f"{what} is not implemented yet.",
+            error_code="not_implemented",
+            http_status=http.HTTPStatus.NOT_IMPLEMENTED,
         )

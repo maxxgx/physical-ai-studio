@@ -1,0 +1,10 @@
+.toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--spectrum-global-dimension-size-150);
+}
+
+.spacer {
+    flex: 1;
+}

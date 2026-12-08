@@ -28,9 +28,17 @@ from loguru import logger
 
 from exceptions import RuntimeSessionCommandError
 from robots.features import sanitize_camera_name
+from runtime_session.alignment import joint_units
 from runtime_session.bus import Bus, Subscription, publish_status, status_key
 from runtime_session.store import FeatureSpec, Store
-from schemas.runtime_session import CommandDone, ReloadEnvironment, SessionCamera, SessionEnvironment, StatusMessage
+from schemas.runtime_session import (
+    CommandDone,
+    ReloadEnvironment,
+    SessionCamera,
+    SessionEnvironment,
+    SessionJoint,
+    StatusMessage,
+)
 from workers.base import WorkerStartupError
 from workers.camera_worker import CameraWorker, camera_image_spec
 from workers.robot_worker import DEFAULT_ROBOT_HZ, RobotRecipe, RobotWorker, claim_robot
@@ -73,6 +81,11 @@ class EnvironmentDescription:
     """The follower type's ``AutopilotSpec`` (plugin SDK), if its simulation's demonstrator can be recorded."""
     follower_payload: Any = None
     """The follower's payload, for ``autopilot_spec`` to build the leader from."""
+    simulated: bool = False
+    """Whether the follower's type has a simulation (as ``SimulationManager.is_simulated``): its episodes are
+    tagged ``sim``, the others ``real``."""
+    joints: tuple[SessionJoint, ...] = ()
+    """The follower's joints with their unit and role, in ``spec.joint_names`` order."""
 
     def session_environment(self) -> SessionEnvironment:
         """What the session's ``state`` message says about this environment."""
@@ -83,6 +96,7 @@ class EnvironmentDescription:
             leader_id=self.leader.robot_id if self.leader is not None else None,
             autopilot=self.autopilot,
             joint_names=list(self.spec.joint_names),
+            joints=list(self.joints),
             cameras=[
                 SessionCamera(
                     camera_id=camera.id,
@@ -145,6 +159,8 @@ async def describe_environment(
         simulation_owner=_simulation_owner(definition, robot.payload),
         autopilot_spec=getattr(getattr(definition, "simulation", None), "autopilot", None),
         follower_payload=robot.payload,
+        simulated=getattr(definition, "simulation", None) is not None,
+        joints=tuple(joint_units(robot.type, follower.joint_names, driver)),
     )
 
 

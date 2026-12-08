@@ -9,5 +9,8 @@ export const getMockedDataset = (overrides: Partial<SchemaDatasetOutput> = {}): 
     default_task: 'manipulation',
     project_id: 'project-1',
     environment_id: 'environment-1',
+    kind: 'training',
+    origin: null,
+    read_only: false,
     ...overrides,
 });

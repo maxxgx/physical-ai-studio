@@ -67,9 +67,13 @@ rs.mock('../runtime-session-provider', () => ({
             },
             statuses: {},
             send,
+            isSettling: settling,
         };
     },
 }));
+
+/** Whether the session is still answering and loading the page's environment for the first time. */
+let settling = false;
 
 /** The datasets whose default task the backend has served, in order. */
 let served: string[] = [];
@@ -192,6 +196,25 @@ beforeEach(() => {
 
 afterEach(() => {
     send.mockClear();
+    settling = false;
+});
+
+describe('SessionWorkspace while the session settles', () => {
+    it('shows a neutral placeholder instead of the mode, then the mode', async () => {
+        settling = true;
+        const first = renderWorkspace();
+        await switchMode('Record');
+        expect(screen.getByRole('status', { name: 'Loading the session' })).toBeInTheDocument();
+        expect(screen.queryByText('Record panel')).not.toBeInTheDocument();
+        expect(screen.queryByText(/^Needs /)).not.toBeInTheDocument();
+        first.unmount();
+
+        settling = false;
+        renderWorkspace();
+        await switchMode('Record');
+        expect(await screen.findByText('Record panel')).toBeInTheDocument();
+        expect(screen.queryByRole('status', { name: 'Loading the session' })).not.toBeInTheDocument();
+    });
 });
 
 describe('SessionWorkspace inference settings', () => {

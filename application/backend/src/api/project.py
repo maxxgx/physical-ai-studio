@@ -5,9 +5,12 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Response, status
 from lerobot.datasets.io_utils import load_tasks
 
-from api.dependencies import get_model_service, get_project_service, get_project_thumbnail_service
-from schemas import Model, Project
+from api.dependencies import AsyncSessionDep, get_model_service, get_project_service, get_project_thumbnail_service
+from schemas import EvaluationRecording, Model, Project
+from schemas.model_lineage import ModelLineage
 from services import ModelService, ProjectService, ProjectThumbnailService
+from services.evaluation_recordings import EvaluationRecordingService
+from services.model_lineage import ModelLineageService
 
 router = APIRouter(prefix="/api/projects", tags=["Projects"])
 
@@ -54,6 +57,28 @@ async def get_project_models(
 ) -> list[Model]:
     """Get all models of a project."""
     return await model_service.get_project_models(project_id)
+
+
+@router.get("/{project_id}/models/lineage")
+async def get_project_model_lineage(
+    project_id: UUID,
+    session: AsyncSessionDep,
+    scene_set: Annotated[
+        str | None,
+        Query(description="A scene set's origin id (``scene_sets[].key``); left out, the latest scored set"),
+    ] = None,
+) -> ModelLineage:
+    """Every model of the project with its ancestry, training data and data mix, and pretrained bases.
+
+    A node's score is its latest evaluation on the selected scene set with at least one scored trial.
+    """
+    return await ModelLineageService(session).lineage(project_id, scene_set)
+
+
+@router.get("/{project_id}/evaluation-recordings")
+async def list_evaluation_recordings(project_id: UUID, session: AsyncSessionDep) -> list[EvaluationRecording]:
+    """The project's evaluation recordings (``kind=evaluation`` datasets), newest first: one row per dataset."""
+    return await EvaluationRecordingService(session).list(project_id)
 
 
 @router.get("/{project_id}/tasks")

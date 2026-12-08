@@ -12,7 +12,12 @@ export function useActiveEpisode(): [number | null, (idx: number) => void] {
         dataset_id: string;
         episode_index: string;
     }>();
-    const { episodes } = useDataset();
+    const { episodes, dataset } = useDataset();
+    // A recording keeps its own address: its episodes never open among the training tabs.
+    const episodePath =
+        (dataset.kind ?? 'training') === 'training'
+            ? paths.project.datasets.showEpisode
+            : paths.project.datasets.recordingEpisode;
 
     if (project_id === undefined) {
         throw new Error('Unknown project_id parameter');
@@ -32,7 +37,7 @@ export function useActiveEpisode(): [number | null, (idx: number) => void] {
     useEffect(() => {
         if (episodes.length > 0 && !isValid) {
             navigate(
-                paths.project.datasets.showEpisode({
+                episodePath({
                     project_id,
                     dataset_id,
                     episode_index: String(Math.max(...episodes.map((episode) => episode.episode_index))),
@@ -40,19 +45,19 @@ export function useActiveEpisode(): [number | null, (idx: number) => void] {
                 { replace: true }
             );
         }
-    }, [episodes, isValid, project_id, dataset_id, navigate]);
+    }, [episodes, isValid, project_id, dataset_id, navigate, episodePath]);
 
     const setActiveEpisodeIndex = useCallback(
         (idx: number) => {
             navigate(
-                paths.project.datasets.showEpisode({
+                episodePath({
                     project_id,
                     dataset_id,
                     episode_index: String(idx),
                 })
             );
         },
-        [navigate, project_id, dataset_id]
+        [navigate, project_id, dataset_id, episodePath]
     );
 
     return [activeEpisodeIndex, setActiveEpisodeIndex];

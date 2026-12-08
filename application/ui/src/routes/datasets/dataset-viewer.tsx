@@ -77,6 +77,8 @@ export const DatasetViewer = () => {
     );
 
     const hasCameras = (environment.cameras?.length ?? 0) > 0;
+    // An evaluation's recording: its episodes stay as the trials left them.
+    const isReadOnly = dataset.read_only === true;
     const recordPath = paths.project.datasets.record({ project_id: dataset.project_id, dataset_id: dataset.id! });
 
     const { defaultLayout, onLayoutChanged } = useDefaultLayout({
@@ -89,15 +91,17 @@ export const DatasetViewer = () => {
             <Flex margin={'size-200'} direction={'column'} flex>
                 <IllustratedMessage>
                     <EmptyIllustration />
-                    <Content>Currently there are no episodes.</Content>
-                    <Text>
-                        {hasCameras
-                            ? "It's time to begin recording a dataset."
-                            : 'This environment has no cameras, so episodes cannot be recorded. ' +
-                              'Add a camera to the environment first.'}
-                    </Text>
+                    {!isReadOnly && <Content>Currently there are no episodes.</Content>}
+                    {!isReadOnly && (
+                        <Text>
+                            {hasCameras
+                                ? "It's time to begin recording a dataset."
+                                : 'This environment has no cameras, so episodes cannot be recorded. ' +
+                                  'Add a camera to the environment first.'}
+                        </Text>
+                    )}
                     <Heading>No episodes yet</Heading>
-                    <View margin={'size-100'}>
+                    <View margin={'size-100'} isHidden={isReadOnly}>
                         <Button
                             href={hasCameras ? recordPath : undefined}
                             isDisabled={!hasCameras}
@@ -135,7 +139,9 @@ export const DatasetViewer = () => {
                 <Separator className={classes.separator} />
                 <Panel id='episode-list' defaultSize='35%' minSize='250px' maxSize='70%' className={classes.listPanel}>
                     <Flex justifyContent='space-between' alignItems='center' gap='size-100' marginBottom='size-200'>
-                        {selectedEpisodes.length === 0 ? (
+                        {isReadOnly ? (
+                            <span />
+                        ) : selectedEpisodes.length === 0 ? (
                             <Button
                                 href={hasCameras ? recordPath : undefined}
                                 isDisabled={!hasCameras}
@@ -186,7 +192,7 @@ export const DatasetViewer = () => {
                             </ActionButton>
                         </Flex>
                     </Flex>
-                    {!hasCameras && (
+                    {!hasCameras && !isReadOnly && (
                         <View marginBottom='size-200'>
                             <InlineAlert variant='warning'>
                                 This environment has no cameras, so new episodes cannot be recorded. Add a camera to the

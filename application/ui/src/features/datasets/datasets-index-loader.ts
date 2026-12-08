@@ -6,6 +6,7 @@ import { redirect, type LoaderFunctionArgs } from 'react-router';
 import { fetchClient } from '../../api/client';
 import { paths } from '../../paths';
 import { clearLastUsedDatasetId, getLastUsedDatasetId, setLastUsedDatasetId } from './last-used-dataset';
+import { isTrainingDataset } from './recordings';
 
 export const recordLastUsedDatasetLoader = ({ params }: LoaderFunctionArgs): null => {
     const { project_id, dataset_id } = params;
@@ -33,8 +34,10 @@ export const datasetsIndexLoader = async ({ params }: LoaderFunctionArgs) => {
             return null;
         }
 
+        // Evaluation recordings and model links are not tabs: never land on one.
+        const datasets = projectData.datasets.filter(isTrainingDataset);
         const lastUsedDatasetId = getLastUsedDatasetId(project_id);
-        const dataset = projectData.datasets.find(({ id }) => id === lastUsedDatasetId);
+        const dataset = datasets.find(({ id }) => id === lastUsedDatasetId);
 
         if (dataset?.id !== undefined) {
             return redirect(paths.project.datasets.show({ project_id, dataset_id: dataset.id }));
@@ -44,7 +47,7 @@ export const datasetsIndexLoader = async ({ params }: LoaderFunctionArgs) => {
             clearLastUsedDatasetId(project_id);
         }
 
-        const firstDatasetId = projectData.datasets.at(0)?.id;
+        const firstDatasetId = datasets.at(0)?.id;
         if (firstDatasetId === undefined) {
             return null;
         }

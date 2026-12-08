@@ -18,6 +18,9 @@ const datasets: SchemaDatasetOutput[] = [
         default_task: 'first task',
         project_id: PROJECT_ID,
         environment_id: 'first-environment-id',
+        kind: 'training',
+        origin: null,
+        read_only: false,
     },
     {
         id: SECOND_DATASET_ID,
@@ -25,6 +28,9 @@ const datasets: SchemaDatasetOutput[] = [
         default_task: 'second task',
         project_id: PROJECT_ID,
         environment_id: 'second-environment-id',
+        kind: 'training',
+        origin: null,
+        read_only: false,
     },
 ];
 

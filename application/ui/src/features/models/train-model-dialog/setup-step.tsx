@@ -1,12 +1,13 @@
-import { Flex, Item, Key, Picker, StatusLight, Text } from '@geti-ui/ui';
+import { Flex, Item, Key, Picker, Section, StatusLight, Text } from '@geti-ui/ui';
 
 import { $api } from '../../../api/client';
 import { SchemaAvailablePolicy, SchemaDeviceInfo, SchemaProjectInput } from '../../../api/openapi-spec';
+import { isTrainingDataset, recordingOptionName } from '../../datasets/recordings';
 import { InlineAlert } from '../../robots/setup-wizard/shared/inline-alert';
 import { formatBytes } from './policies';
 import { PolicyAccessAlert, PolicyAccessBackend } from './policy-access-alert';
 import { PolicySelection } from './policy-selection';
-import { TrainingTargetOption } from './train-model-dialog';
+import { TrainingTargetOption } from './training-target';
 
 export const DEFAULT_MODAL_GPU = 'deployment-default';
 
@@ -38,6 +39,41 @@ const ModalGpuPicker = ({
                 </InlineAlert>
             )}
         </>
+    );
+};
+
+/**
+ * Training datasets, then the evaluation recordings as a second section. A model link (an empty placeholder that
+ * imported models point to) is never offered.
+ */
+export const DatasetPicker = ({
+    datasets,
+    selectedDataset,
+    onSelectedDatasetChange,
+}: Pick<SetupStepProps, 'datasets' | 'selectedDataset' | 'onSelectedDatasetChange'>) => {
+    const training = datasets.filter(isTrainingDataset);
+    const recordings = datasets.filter((dataset) => dataset.kind === 'evaluation');
+    return (
+        <Picker label='Dataset' selectedKey={selectedDataset} onSelectionChange={onSelectedDatasetChange} width='100%'>
+            {[
+                <Section key='datasets' title='Datasets'>
+                    {training.map((dataset) => (
+                        <Item key={dataset.id}>{dataset.name}</Item>
+                    ))}
+                </Section>,
+                ...(recordings.length > 0
+                    ? [
+                          <Section key='recordings' title='Evaluation recordings'>
+                              {recordings.map((dataset) => (
+                                  <Item key={dataset.id} textValue={recordingOptionName(dataset)}>
+                                      {recordingOptionName(dataset)}
+                                  </Item>
+                              ))}
+                          </Section>,
+                      ]
+                    : []),
+            ]}
+        </Picker>
     );
 };
 
@@ -100,11 +136,11 @@ export const SetupStep = ({
             </InlineAlert>
         )}
 
-        <Picker label='Dataset' selectedKey={selectedDataset} onSelectionChange={onSelectedDatasetChange} width='100%'>
-            {datasets.map((dataset) => (
-                <Item key={dataset.id}>{dataset.name}</Item>
-            ))}
-        </Picker>
+        <DatasetPicker
+            datasets={datasets}
+            selectedDataset={selectedDataset}
+            onSelectedDatasetChange={onSelectedDatasetChange}
+        />
 
         <Picker
             label='Run on'

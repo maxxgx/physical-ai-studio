@@ -109,7 +109,19 @@ export const CameraView = ({
     }
 
     return (
-        <div ref={fitted.containerRef} style={{ height: '100%', width: '100%', position: 'relative' }}>
+        // Centred in its tile at the camera's aspect ratio (contain), so a wide tile has even bars, not one gap below.
+        <div
+            ref={fitted.containerRef}
+            style={{
+                height: '100%',
+                width: '100%',
+                position: 'relative',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                overflow: 'hidden',
+            }}
+        >
             <CameraCanvas source={source} label={label} width={fitted.width} height={fitted.height} />
             {warning && (
                 <>

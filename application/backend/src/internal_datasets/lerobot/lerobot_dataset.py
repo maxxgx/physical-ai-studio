@@ -19,6 +19,7 @@ from loguru import logger
 
 from internal_datasets.access_mode import DatasetAccessMode
 from internal_datasets.dataset_client import DatasetClient, DatasetReopenError
+from internal_datasets.episode_kinds import EpisodeKind, reindex_after_delete, tag_episode
 from internal_datasets.lerobot.episode_task import set_episode_task
 from internal_datasets.lerobot.video_encoding_settings import VideoEncodingSettings
 from internal_datasets.mutations.recording_mutation import RecordingMutation
@@ -115,6 +116,12 @@ class InternalLeRobotDataset(DatasetClient):
     def delete_episodes(self, episode_indices: list[int], output_path: Path) -> DatasetClient:
         """Copy over repo without given episode_indices to output_path."""
         lerobot_delete_episodes(dataset=self._dataset, episode_indices=episode_indices, output_dir=output_path)
+        try:
+            reindex_after_delete(self.path, output_path, episode_indices, self._dataset.meta.total_episodes)
+        except Exception:
+            # Without its tags the copy would replace the dataset and lose them: drop the copy, keep the source.
+            shutil.rmtree(output_path, ignore_errors=True)
+            raise
         return InternalLeRobotDataset(
             output_path, recording_video_encoding_settings=self._recording_video_encoding_settings
         )
@@ -264,9 +271,19 @@ class InternalLeRobotDataset(DatasetClient):
         frame = self._process_frame(obs, act, task)
         self._dataset.add_frame(frame)
 
-    def save_episode(self) -> None:
-        """Save current recording buffer as episode."""
+    def save_episode(self, kind: EpisodeKind | None = None) -> None:
+        """Save current recording buffer as episode, tagged with how it was recorded when ``kind`` is given."""
+        # The buffer's episode takes the next index; read it before saving moves the count on.
+        episode_index = self._dataset.meta.total_episodes
         self._dataset.save_episode()
+        if kind is None:
+            return
+        try:
+            tag_episode(self.path, episode_index, kind)
+        except Exception:
+            # The episode is saved, and Accept must say so, or the operator records it again. Untagged, it counts
+            # as unknown; an unreadable tag file is left as it is (see episode_kinds.py).
+            logger.exception("Could not tag episode {} of {} as {}", episode_index, self.path, kind)
 
     def discard_buffer(self) -> None:
         """Discard current recording buffer."""

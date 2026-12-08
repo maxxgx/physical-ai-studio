@@ -1,5 +1,5 @@
 import { rs } from '@rstest/core';
-import { screen, waitFor } from '@testing-library/react';
+import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
@@ -8,9 +8,7 @@ import { http } from '../../../api/utils';
 import { server } from '../../../msw-node-setup';
 import { getMockedDataset } from '../../../test-utils/mocks/mock-dataset';
 import { getMockedEnvironment } from '../../../test-utils/mocks/mock-environment';
-import { getMockedTrainJobPayload } from '../../../test-utils/mocks/mock-train-job-payload';
 import { render } from '../../../test-utils/render';
-import { durationBetween } from '../shared/duration';
 import { ModelRow } from './model-row';
 
 /**
@@ -52,20 +50,6 @@ const model: SchemaModel = {
     snapflow_enabled: false,
 };
 
-const trainingJob: SchemaTrainJob = {
-    issues: [],
-    id: 'job-1',
-    project_id: 'project-1',
-    progress: 100,
-    status: 'completed',
-    message: 'Job created',
-    start_time: '2026-07-14T10:00:00Z',
-    end_time: '2026-07-14T10:30:00Z',
-    created_at: '2026-07-14T09:00:00Z',
-    type: 'training',
-    payload: getMockedTrainJobPayload(),
-};
-
 const modelDetailResponse = {
     model,
     exports: [],
@@ -82,13 +66,11 @@ const renderModelRow = ({
     trainingJobOverride,
     onDelete = rs.fn(),
     onRetrain = rs.fn(),
-    onViewLogs = rs.fn(),
 }: {
     modelOverride?: Partial<SchemaModel>;
     trainingJobOverride?: SchemaTrainJob;
     onDelete?: () => void;
     onRetrain?: () => void;
-    onViewLogs?: () => void;
 } = {}) => {
     return render(
         <ModelRow
@@ -96,7 +78,6 @@ const renderModelRow = ({
             trainingJob={trainingJobOverride}
             onDelete={onDelete}
             onRetrain={onRetrain}
-            onViewLogs={onViewLogs}
         />
     );
 };
@@ -119,120 +100,37 @@ describe('ModelRow', () => {
         );
     });
 
-    it('renders the model name, formatted created date, duration, and uppercased architecture', () => {
-        renderModelRow({ trainingJobOverride: trainingJob });
-
-        const expectedDuration = durationBetween(trainingJob.start_time as string, trainingJob.end_time as string);
+    it('renders the name, the policy and when it was added', () => {
+        renderModelRow({ modelOverride: { version: 2, lora_enabled: true } });
 
         expect(screen.getByText('pick-and-place')).toBeInTheDocument();
-        expect(screen.getByText(new Date(model.created_at as string).toLocaleString())).toBeInTheDocument();
-        expect(screen.getByText(expectedDuration)).toBeInTheDocument();
-        expect(screen.getByText('ACT')).toBeInTheDocument();
-    });
-
-    it('falls back to the — placeholder when the training job has no start/end time', () => {
-        renderModelRow({ trainingJobOverride: { ...trainingJob, start_time: null, end_time: null } });
-
-        expect(screen.getByText('—')).toBeInTheDocument();
-    });
-
-    it('falls back to the — placeholder when there is no training job at all', () => {
-        renderModelRow();
-
-        expect(screen.getByText('—')).toBeInTheDocument();
-    });
-
-    it('does not render a LoRA badge when lora_enabled is false', () => {
-        renderModelRow();
-
-        expect(screen.queryByText('LoRA')).not.toBeInTheDocument();
-        expect(screen.queryByText('DoRA')).not.toBeInTheDocument();
-    });
-
-    it('renders a LoRA badge when lora_enabled is true', () => {
-        renderModelRow({ modelOverride: { lora_enabled: true, lora_use_dora: false } });
-
-        expect(screen.getByText('LoRA')).toBeInTheDocument();
-    });
-
-    it('renders a DoRA badge when lora_use_dora is true', () => {
-        renderModelRow({ modelOverride: { lora_enabled: true, lora_use_dora: true } });
-
-        expect(screen.getByText('DoRA')).toBeInTheDocument();
-    });
-
-    it('renders the v{n} suffix only when version > 1', () => {
-        renderModelRow({ modelOverride: { version: 1 } });
-
-        expect(screen.queryByText(/^v\d+$/)).not.toBeInTheDocument();
-
-        renderModelRow({ modelOverride: { version: 2 } });
-
         expect(screen.getByText('v2')).toBeInTheDocument();
+        expect(screen.getByText('ACT')).toBeInTheDocument();
+        expect(screen.getByText('Trained 14 Jul')).toBeInTheDocument();
     });
 
-    it('renders the Dataset and Environment names', async () => {
-        renderModelRow({ modelOverride: { dataset_id: 'dataset-1' } });
+    it('offers Fine-tune…, Download and Delete in the row menu, and asks before deleting', async () => {
+        const user = userEvent.setup();
+        const onDelete = rs.fn();
+        renderModelRow({ onDelete });
 
-        await waitFor(() => expect(screen.getByTestId('dataset-cell')).toHaveTextContent(dataset.name));
-        await waitFor(() => expect(screen.getByTestId('environment-cell')).toHaveTextContent(environment.name));
-    });
+        await user.click(screen.getByRole('button', { name: 'More' }));
 
-    it('shows "-" in the Dataset and Environment cells and makes no dataset request when dataset_id is null', async () => {
-        const datasetHandler = rs.fn(() => HttpResponse.error());
-        server.use(http.get('/api/dataset/{dataset_id}', datasetHandler));
-
-        renderModelRow({ modelOverride: { dataset_id: null }, trainingJobOverride: trainingJob });
-
-        expect(await screen.findByTestId('dataset-cell')).toHaveTextContent('-');
-        expect(screen.getByTestId('environment-cell')).toHaveTextContent('-');
-        expect(datasetHandler).not.toHaveBeenCalled();
-    });
-
-    it('shows the remote_trainer_name in the Trainer column when set', () => {
-        renderModelRow({
-            trainingJobOverride: {
-                ...trainingJob,
-                payload: {
-                    ...trainingJob.payload,
-                    training_target: 'remote',
-                    remote_trainer_id: 'remote-trainer-1',
-                    remote_trainer_name: 'managed-trainer',
-                },
-            },
-        });
-
-        expect(screen.getByTestId('trainer-cell')).toHaveTextContent('managed-trainer');
-    });
-
-    it('shows Local in the Trainer column for a local job', () => {
-        renderModelRow({ trainingJobOverride: trainingJob });
-
-        expect(screen.getByTestId('trainer-cell')).toHaveTextContent('Local');
-    });
-
-    it('shows "-" in the Trainer column when there is no trainingJob at all', () => {
-        renderModelRow();
-
-        expect(screen.getByTestId('trainer-cell')).toHaveTextContent('-');
-    });
-
-    it('badges a model whose checkpoint was distilled with SnapFlow', () => {
-        renderModelRow({ modelOverride: { snapflow_enabled: true } });
-
-        expect(screen.getByText('SnapFlow')).toBeInTheDocument();
-    });
-
-    it('leaves an ordinary flow-matching model unbadged', () => {
-        renderModelRow({ modelOverride: { snapflow_enabled: false } });
-
-        expect(screen.queryByText('SnapFlow')).not.toBeInTheDocument();
+        expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+            'Fine-tune…',
+            'Download',
+            'Delete',
+        ]);
+        await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
+        expect(onDelete).not.toHaveBeenCalled();
+        await user.click(await screen.findByRole('button', { name: 'Delete' }));
+        expect(onDelete).toHaveBeenCalledTimes(1);
     });
 
     it('does not render the detail panel initially', () => {
         renderModelRow();
 
-        expect(screen.queryByRole('tab', { name: 'Model formats' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('tab', { name: 'Formats' })).not.toBeInTheDocument();
     });
 
     it('reveals the panel tabs when the row is clicked', async () => {
@@ -241,11 +139,11 @@ describe('ModelRow', () => {
 
         await user.click(screen.getByText('pick-and-place'));
 
-        expect(await screen.findByRole('tab', { name: 'Model formats' })).toBeInTheDocument();
-        expect(screen.getByRole('tab', { name: 'Model Metrics' })).toBeInTheDocument();
+        expect(await screen.findByRole('tab', { name: 'Formats' })).toBeInTheDocument();
+        expect(screen.getByRole('tab', { name: 'Metrics' })).toBeInTheDocument();
         // TODO: Remove the comment once training datasets are supported
         /*expect(screen.getByRole('tab', { name: 'Training Datasets' })).toBeInTheDocument();*/
-        expect(screen.getByRole('tab', { name: 'Training Details' })).toBeInTheDocument();
+        expect(screen.getByRole('tab', { name: 'Training details' })).toBeInTheDocument();
     });
 
     it('does not collapse the row when a tab inside the panel is clicked', async () => {
@@ -253,11 +151,11 @@ describe('ModelRow', () => {
         renderModelRow();
 
         await user.click(screen.getByText('pick-and-place'));
-        expect(await screen.findByRole('tab', { name: 'Model formats' })).toBeInTheDocument();
+        expect(await screen.findByRole('tab', { name: 'Formats' })).toBeInTheDocument();
 
-        await user.click(screen.getByRole('tab', { name: 'Model Metrics' }));
+        await user.click(screen.getByRole('tab', { name: 'Metrics' }));
 
-        expect(screen.getByRole('tab', { name: 'Model formats' })).toBeInTheDocument();
+        expect(screen.getByRole('tab', { name: 'Formats' })).toBeInTheDocument();
     });
 
     it('collapses an expanded row when it is clicked again', async () => {
@@ -265,41 +163,11 @@ describe('ModelRow', () => {
         renderModelRow();
 
         await user.click(screen.getByText('pick-and-place'));
-        expect(await screen.findByRole('tab', { name: 'Model formats' })).toBeInTheDocument();
+        expect(await screen.findByRole('tab', { name: 'Formats' })).toBeInTheDocument();
 
-        await user.click(screen.getByText('pick-and-place'));
+        await user.click(screen.getAllByText('pick-and-place')[0]);
 
-        expect(screen.queryByRole('tab', { name: 'Model formats' })).not.toBeInTheDocument();
-    });
-
-    it('shows Logs, Download, Retrain, Rename, Delete in the overflow menu, with Logs disabled when train_job_id is absent', async () => {
-        const user = userEvent.setup();
-        renderModelRow({ modelOverride: { train_job_id: null } });
-
-        await user.click(screen.getByRole('button', { name: 'options' }));
-
-        expect(screen.getByRole('menuitem', { name: 'Logs' })).toBeInTheDocument();
-        expect(screen.getByRole('menuitem', { name: 'Download' })).toBeInTheDocument();
-        expect(screen.getByRole('menuitem', { name: 'Retrain' })).toBeInTheDocument();
-        expect(screen.getByRole('menuitem', { name: 'Rename' })).toBeInTheDocument();
-        expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeInTheDocument();
-        expect(screen.getByRole('menuitem', { name: 'Logs' }).closest('[aria-disabled]')).toHaveAttribute(
-            'aria-disabled',
-            'true'
-        );
-    });
-
-    it('opens the rename dialog from the overflow menu and closes it on cancel', async () => {
-        const user = userEvent.setup();
-        renderModelRow();
-
-        await user.click(screen.getByRole('button', { name: 'options' }));
-        await user.click(screen.getByRole('menuitem', { name: 'Rename' }));
-
-        expect(await screen.findByRole('dialog', { name: 'Rename model' })).toBeInTheDocument();
-        expect(screen.getByRole('textbox', { name: /Model name/ })).toHaveValue(model.name);
-        await user.click(screen.getByRole('button', { name: 'Cancel' }));
-        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Rename model' })).not.toBeInTheDocument());
+        expect(screen.queryByRole('tab', { name: 'Formats' })).not.toBeInTheDocument();
     });
 
     it('renders the Run model button', () => {
@@ -316,9 +184,9 @@ describe('ModelRow', () => {
             },
         });
         expect(screen.getByText('REMOVED_POLICY')).toBeInTheDocument();
-        expect(screen.getByRole('button', { name: 'Run model' })).toBeEnabled();
-        await user.click(screen.getByRole('button', { name: 'options' }));
-        expect(screen.getByRole('menuitem', { name: 'Retrain' })).not.toHaveAttribute('aria-disabled', 'true');
+        expect(screen.getByRole('button', { name: 'Run model' })).toBeInTheDocument();
+        await user.click(screen.getByRole('button', { name: 'More' }));
+        expect(screen.getByRole('menuitem', { name: 'Fine-tune…' })).not.toHaveAttribute('aria-disabled', 'true');
         expect(screen.getByRole('menuitem', { name: 'Download' })).not.toHaveAttribute('aria-disabled', 'true');
     });
 
@@ -328,27 +196,15 @@ describe('ModelRow', () => {
 
         render(
             <>
-                <ModelRow
-                    model={model}
-                    trainingJob={undefined}
-                    onDelete={rs.fn()}
-                    onRetrain={rs.fn()}
-                    onViewLogs={rs.fn()}
-                />
-                <ModelRow
-                    model={secondModel}
-                    trainingJob={undefined}
-                    onDelete={rs.fn()}
-                    onRetrain={rs.fn()}
-                    onViewLogs={rs.fn()}
-                />
+                <ModelRow model={model} trainingJob={undefined} onDelete={rs.fn()} onRetrain={rs.fn()} />
+                <ModelRow model={secondModel} trainingJob={undefined} onDelete={rs.fn()} onRetrain={rs.fn()} />
             </>
         );
 
         await user.click(screen.getByText('pick-and-place'));
         await user.click(screen.getByText('stack-blocks'));
 
-        expect(await screen.findAllByRole('tab', { name: 'Model formats' })).toHaveLength(2);
+        expect(await screen.findAllByRole('tab', { name: 'Formats' })).toHaveLength(2);
     });
 
     it('names the disclosure button "Show details for {model.name}" and exposes aria-expanded', async () => {
@@ -360,7 +216,7 @@ describe('ModelRow', () => {
 
         await user.click(disclosureButton);
 
-        expect(await screen.findByRole('tab', { name: 'Model formats' })).toBeInTheDocument();
+        expect(await screen.findByRole('tab', { name: 'Formats' })).toBeInTheDocument();
         expect(disclosureButton).toHaveAttribute('aria-expanded', 'true');
     });
 
@@ -373,6 +229,6 @@ describe('ModelRow', () => {
 
         await user.keyboard('{Enter}');
 
-        expect(await screen.findByRole('tab', { name: 'Model formats' })).toBeInTheDocument();
+        expect(await screen.findByRole('tab', { name: 'Formats' })).toBeInTheDocument();
     });
 });

@@ -17,6 +17,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { fetchClient } from '../../api/client';
 import {
     SchemaAckMessage,
+    SchemaCancelTakeoverCommand,
     SchemaDiscardEpisodeCommand,
     SchemaEnvironmentDraft,
     SchemaEnvironmentOutput,
@@ -35,6 +36,7 @@ import {
     SchemaStateMessage,
     SchemaStatusMessage,
     SchemaStopAutopilotRecordingCommand,
+    SchemaTakeOverWhenAlignedCommand,
     SchemaUnloadDatasetCommand,
     SchemaUnloadEnvironmentCommand,
     SchemaUnloadModelCommand,
@@ -61,7 +63,9 @@ type Command =
     | Omit<SchemaSaveEpisodeCommand, 'request_id'>
     | Omit<SchemaDiscardEpisodeCommand, 'request_id'>
     | Omit<SchemaStartAutopilotRecordingCommand, 'request_id'>
-    | Omit<SchemaStopAutopilotRecordingCommand, 'request_id'>;
+    | Omit<SchemaStopAutopilotRecordingCommand, 'request_id'>
+    | Omit<SchemaTakeOverWhenAlignedCommand, 'request_id'>
+    | Omit<SchemaCancelTakeoverCommand, 'request_id'>;
 
 /** A model export to load: which model, and the backend and device it runs on. */
 export type SessionModelToLoad = Omit<SchemaLoadModelCommand, 'request_id' | 'command'>;
@@ -110,7 +114,7 @@ const withStatus = (statuses: Statuses, status: SchemaStatusMessage): Statuses =
 type Listener<T> = (value: T) => void;
 
 /** Latest value plus listeners, so 20 Hz data reaches its subscribers without React state. */
-class Channel<T> {
+export class Channel<T> {
     value: T | undefined = undefined;
     private listeners = new Set<Listener<T>>();
 
@@ -136,7 +140,7 @@ export interface EnvironmentLoad {
 /** The parts a session loads: the environment, and what records from it or runs on it. */
 export type SessionPartName = 'environment' | 'dataset' | 'model';
 
-interface RuntimeSessionContextValue {
+export interface RuntimeSessionContextValue {
     /** What the page asked the session to load, which ``retry`` loads again. */
     draft: SchemaEnvironmentDraft | null;
     environmentLoad: EnvironmentLoad | null;
@@ -147,14 +151,23 @@ interface RuntimeSessionContextValue {
     /** What the provider is loading for the page: the environment, then the dataset and model it was given. */
     loading: SessionPartName | null;
     isLoading: boolean;
+    /**
+     * Until the session has answered and the page's environment has been loaded into it once (or failed to): what
+     * the session lacks is not known yet, so a page shows a neutral placeholder rather than "needs an environment".
+     */
+    isSettling: boolean;
     observations: Channel<SchemaObservationMessage>;
     frame: (key: string) => Channel<Blob>;
     send: (command: Command) => Promise<SchemaAckMessage>;
-    /** Load what the page asked for again, after it was refused (a device a closing session still held, say). */
+    /**
+     * Load what the page asked for again, after it was refused (a device a closing session still held, say). Without a
+     * session (the connection dropped and gave up), open a new one.
+     */
     retry: () => void;
 }
 
-const RuntimeSessionContext = createContext<RuntimeSessionContextValue | null>(null);
+/** Exported for tests, which provide a session of their own (``test-utils/fake-runtime-session``). */
+export const RuntimeSessionContext = createContext<RuntimeSessionContextValue | null>(null);
 
 const SESSION_HZ = 20;
 
@@ -226,7 +239,9 @@ const ProjectRuntimeSession = ({
     const [environmentLoad, setEnvironmentLoad] = useState<EnvironmentLoad | null>(null);
     const latestLoad = useRef<string | null>(null);
     const [attempt, setAttempt] = useState(0);
-    const retry = useCallback(() => setAttempt((previous) => previous + 1), []);
+    const [socketAttempt, setSocketAttempt] = useState(0);
+    /** The session the page's environment was last loaded into (or failed to load into). */
+    const [settledFor, setSettledFor] = useState<string | null>(null);
     const observations = useRef(new Channel<SchemaObservationMessage>()).current;
     const frames = useRef(new Map<string, Channel<Blob>>()).current;
     const pending = useRef(new Map<string, (ack: SchemaAckMessage) => void>()).current;
@@ -246,7 +261,8 @@ const ProjectRuntimeSession = ({
     );
 
     const { sendJsonMessage } = useWebSocket(sessionSocketUrl(project_id), {
-        queryParams: { hz: SESSION_HZ },
+        // A new attempt is a new address, so a socket that gave up reconnecting opens again.
+        queryParams: socketAttempt === 0 ? { hz: SESSION_HZ } : { hz: SESSION_HZ, attempt: socketAttempt },
         // A new socket is a new session; the load effect below loads it again.
         shouldReconnect: () => !sessionClosed.current,
         reconnectAttempts: 5,
@@ -387,6 +403,7 @@ const ProjectRuntimeSession = ({
             }
             if (!cancelled) {
                 setLoading(null);
+                setSettledFor(latestState.current?.session_id ?? null);
             }
         };
         void reload();
@@ -394,6 +411,16 @@ const ProjectRuntimeSession = ({
             cancelled = true;
         };
     }, [environmentKey, dataset_id, modelKey, hasSession, send, attempt]);
+
+    const retry = useCallback(() => {
+        if (latestState.current === null) {
+            sessionClosed.current = false;
+            setSocketAttempt((previous) => previous + 1);
+        } else {
+            setAttempt((previous) => previous + 1);
+        }
+    }, []);
+    const isSettling = state === null || settledFor !== state.session_id;
 
     const draft = useMemo(() => JSON.parse(environmentKey) as SchemaEnvironmentDraft | null, [environmentKey]);
     const value = useMemo(
@@ -405,12 +432,13 @@ const ProjectRuntimeSession = ({
             statuses,
             loading,
             isLoading: loading !== null,
+            isSettling,
             observations,
             frame,
             send,
             retry,
         }),
-        [draft, environmentLoad, state, error, statuses, loading, observations, frame, send, retry]
+        [draft, environmentLoad, state, error, statuses, loading, isSettling, observations, frame, send, retry]
     );
 
     return <RuntimeSessionContext.Provider value={value}>{children}</RuntimeSessionContext.Provider>;

@@ -1,6 +1,11 @@
+from typing import TYPE_CHECKING
+
 from loguru import logger
 
 from internal_datasets.dataset_client import DatasetClient, DatasetReopenError
+
+if TYPE_CHECKING:
+    from internal_datasets.episode_kinds import EpisodeKind
 
 
 class RecordingNotSavedError(RuntimeError):
@@ -57,11 +62,11 @@ class RecordingMutation:
     def add_frame(self, obs: dict, act: dict, task: str) -> None:
         self.cache_dataset.add_frame(obs, act, task)
 
-    def save_episode(self) -> None:
-        """Save current recording buffer as episode."""
+    def save_episode(self, kind: "EpisodeKind | None" = None) -> None:
+        """Save current recording buffer as episode, tagged with how it was recorded when ``kind`` is given."""
         self.has_mutation = True
         try:
-            self.cache_dataset.save_episode()
+            self.cache_dataset.save_episode(kind)
         except Exception:
             self.save_failed = True
             raise

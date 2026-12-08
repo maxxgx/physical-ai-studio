@@ -1,0 +1,189 @@
+import { useState } from 'react';
+
+import {
+    Button,
+    ButtonGroup,
+    Content,
+    Dialog,
+    DialogTrigger,
+    Divider,
+    Heading,
+    Radio,
+    RadioGroup,
+    Text,
+    TextArea,
+} from '@geti-ui/ui';
+
+import { $api } from '../../api/client';
+import { SchemaEvaluation, SchemaEvaluationTrial } from '../../api/openapi-spec';
+import { useProjectId } from '../projects/use-project';
+import { errorMessage, evaluationInvalidates } from './api';
+import { LabelChip } from './label-chip';
+import { editableLabels, TrialResult } from './labels';
+import { trialModel, trialNumber, trialScene } from './run/run-model';
+
+import shared from './evaluations.module.css';
+
+const RESULT = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/result';
+
+/**
+ * The result, labels and note of one attempt of one trial, frozen when the editor opens: never "whichever trial is
+ * current", even if a newer trial is saved meanwhile. Saving is one request for that attempt: the result, the labels
+ * the operator put on or took off (never a snapshot, so a label the server added meanwhile, Timeout, stays) and the
+ * note if it changed; it applies whole or not at all. A failed save keeps what was typed, and a retry sends what the
+ * dialog shows then. Timeout is offered only to take it off a trial the time limit ended (only the time limit adds it).
+ */
+export const TrialEditorDialog = ({
+    evaluation,
+    trial,
+    close,
+}: {
+    evaluation: SchemaEvaluation;
+    trial: SchemaEvaluationTrial;
+    close: () => void;
+}) => {
+    const { project_id } = useProjectId();
+    const evaluation_id = evaluation.id ?? '';
+    const attempt = trial.attempt ?? 0;
+    const opened = trial.label_ids ?? [];
+    const [result, setResult] = useState<TrialResult | null>(trial.result ?? null);
+    const [labelIds, setLabelIds] = useState<string[]>(opened);
+    const [notes, setNotes] = useState(trial.notes ?? '');
+    const [error, setError] = useState<string | null>(null);
+    const save = $api.useMutation('post', RESULT, {
+        meta: { awaits: evaluationInvalidates(project_id, evaluation_id) },
+    });
+
+    const toggle = (id: string) =>
+        setLabelIds((ids) => (ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id]));
+
+    const add_label_ids = labelIds.filter((id) => !opened.includes(id));
+    const remove_label_ids = opened.filter((id) => !labelIds.includes(id));
+    const notesChanged = notes !== (trial.notes ?? '');
+    // An unchanged result on a scored trial is left out (null): a correction made elsewhere since must stand.
+    const resultChanged = result !== trial.result || trial.status !== 'scored';
+
+    const submit = async () => {
+        if (result === null) {
+            return;
+        }
+        setError(null);
+        try {
+            await save.mutateAsync({
+                params: { path: { project_id, evaluation_id, index: trial.index } },
+                body: {
+                    result: resultChanged ? result : null,
+                    attempt,
+                    add_label_ids,
+                    remove_label_ids,
+                    ...(notesChanged ? { notes } : {}),
+                },
+            });
+            close();
+        } catch (failure) {
+            setError(errorMessage(failure, 'The trial was not saved.'));
+        }
+    };
+
+    const scene = trialScene(evaluation, trial)?.name;
+    const model = trialModel(evaluation, trial)?.name;
+    return (
+        <Dialog size='M'>
+            <Heading>
+                Trial {trialNumber(trial.index)} · {scene} · {model}
+            </Heading>
+            <Divider />
+            <Content>
+                <RadioGroup
+                    label='Result'
+                    orientation='horizontal'
+                    value={result ?? ''}
+                    onChange={(value) => setResult(value as TrialResult)}
+                    isRequired
+                >
+                    <Radio value='success'>Success</Radio>
+                    <Radio value='fail'>Fail</Radio>
+                </RadioGroup>
+                {trial.ended_by === 'time_limit' && (
+                    <Text UNSAFE_className={shared.editorHint}>The time limit ended this trial.</Text>
+                )}
+                <div className={shared.editorSection} role='group' aria-label='Labels'>
+                    <Text UNSAFE_className={shared.editorLabel}>Labels</Text>
+                    <div className={shared.chips}>
+                        {editableLabels(evaluation, trial).map((label) => (
+                            <LabelChip
+                                key={label.id}
+                                label={label}
+                                showKey={false}
+                                isOn={labelIds.includes(label.id)}
+                                onToggle={() => toggle(label.id)}
+                            />
+                        ))}
+                    </div>
+                </div>
+                <TextArea label='Note' width='100%' value={notes} onChange={setNotes} maxLength={5000} />
+                {error !== null && (
+                    <div className={shared.editorError} role='alert'>
+                        {error}
+                    </div>
+                )}
+            </Content>
+            <ButtonGroup>
+                <Button variant='secondary' onPress={close}>
+                    Cancel
+                </Button>
+                <Button
+                    variant='accent'
+                    isDisabled={result === null}
+                    isPending={save.isPending}
+                    onPress={() => void submit()}
+                >
+                    {error !== null ? 'Retry save' : 'Save'}
+                </Button>
+            </ButtonGroup>
+        </Dialog>
+    );
+};
+
+/**
+ * Opens the editor of one trial. The trial is the one shown when it opened, kept while it is open even if the
+ * button moves on to a newer trial. Esc closes it and never aborts or starts a trial (the dialog owns the keys).
+ */
+export const EditTrialButton = ({
+    evaluation,
+    trial,
+    label = 'Edit / note',
+    isDisabled = false,
+    isQuiet = false,
+}: {
+    evaluation: SchemaEvaluation;
+    trial: SchemaEvaluationTrial;
+    label?: string;
+    isDisabled?: boolean;
+    isQuiet?: boolean;
+}) => {
+    const [target, setTarget] = useState<SchemaEvaluationTrial | null>(null);
+    return (
+        <DialogTrigger type='modal' onOpenChange={(isOpen) => setTarget(isOpen ? trial : null)}>
+            <Button
+                variant='secondary'
+                isQuiet={isQuiet}
+                isDisabled={isDisabled}
+                aria-label={`${label}: trial ${trialNumber(trial.index)}`}
+            >
+                {label}
+            </Button>
+            {(close) => {
+                const editing = target ?? trial;
+                return (
+                    <TrialEditorDialog
+                        key={`${editing.index}:${editing.attempt ?? 0}`}
+                        evaluation={evaluation}
+                        trial={editing}
+                        close={close}
+                    />
+                );
+            }}
+        </DialogTrigger>
+    );
+};

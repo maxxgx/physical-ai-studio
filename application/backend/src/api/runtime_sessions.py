@@ -10,9 +10,10 @@ from fastapi.responses import Response
 from fastapi.websockets import WebSocketDisconnect
 
 from api.dependencies import RuntimeSessionRegistryDep
+from exceptions import BaseException as StudioError
 from exceptions import ResourceNotFoundError, ResourceType
 from runtime_session.registry import RuntimeSessionRegistry
-from schemas.runtime_session import RuntimeSessionsMessage
+from schemas.runtime_session import RuntimeSessionsMessage, SessionEnded
 
 router = APIRouter(prefix="/api/runtime/sessions", tags=["Runtime Sessions"])
 
@@ -61,3 +62,32 @@ async def stop_runtime_session(session_id: str, registry: RuntimeSessionRegistry
     if session is None:
         raise ResourceNotFoundError(ResourceType.RUNTIME_SESSION, session_id)
     await session.stop()
+
+
+@router.post(
+    "/{session_id}/end",
+    responses={
+        404: {"description": "The session is already gone"},
+        504: {"description": "``teardown_unconfirmed``: the session did not confirm its teardown in time; retry"},
+    },
+)
+async def end_runtime_session(session_id: str, registry: RuntimeSessionRegistryDep) -> SessionEnded:
+    """End a session even when a stop is stuck: cancel its control and end its robot worker without waiting for the
+    session's lock. Returns once the teardown is confirmed; ``504 teardown_unconfirmed`` if it is not within 20 s
+    (the client stays on Ending session… and retries)."""
+    session = registry.get(session_id)
+    if session is None:
+        raise ResourceNotFoundError(ResourceType.RUNTIME_SESSION, session_id)
+    try:
+        ended_at = await session.end(within=END_WITHIN_S)
+    except TimeoutError as error:
+        raise StudioError(
+            message="The session did not confirm its teardown in time; try again.",
+            error_code="teardown_unconfirmed",
+            http_status=504,
+        ) from error
+    return SessionEnded(ended_at=ended_at)
+
+
+END_WITHIN_S = 20.0
+"""How long ``end`` waits for the teardown before answering 504."""

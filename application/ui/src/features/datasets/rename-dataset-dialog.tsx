@@ -6,7 +6,7 @@ import { isEmpty } from 'lodash-es';
 import { $api } from '../../api/client';
 import { SchemaDatasetOutput } from '../../api/openapi-spec';
 
-type Dataset = SchemaDatasetOutput;
+type Dataset = Omit<SchemaDatasetOutput, 'read_only'>;
 
 export const RenameDatasetDialog = ({
     dataset,

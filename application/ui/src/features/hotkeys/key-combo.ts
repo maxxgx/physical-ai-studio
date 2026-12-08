@@ -8,6 +8,7 @@ const DISPLAY_KEY_LABELS: Record<string, string> = {
     ArrowUp: '↑',
     ArrowDown: '↓',
     ' ': 'Space',
+    Escape: 'Esc',
 };
 
 const modifierPrefix = (e: Pick<KeyboardEvent, 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey'>): string[] => {

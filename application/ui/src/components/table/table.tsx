@@ -85,6 +85,8 @@ Row.displayName = 'Table.Row';
 export type ExpandableRowBaseProps = TableRowBaseProps & {
     detail: ReactNode;
     label: string;
+    /** A cell before the disclosure button (a selection checkbox); it takes the first column and never toggles. */
+    leading?: ReactNode;
 };
 
 export type ControlledExpandableRowProps = ExpandableRowBaseProps & {
@@ -107,6 +109,7 @@ const ExpandableRow = ({
     id,
     detail,
     label,
+    leading,
     onExpandedChange,
     isExpanded: isExpandedProp,
     defaultExpanded,
@@ -136,6 +139,7 @@ const ExpandableRow = ({
                 data-testid={id}
                 onClick={toggle}
             >
+                {leading !== undefined && <div onClick={(event) => event.stopPropagation()}>{leading}</div>}
                 <ActionButton
                     isQuiet
                     aria-expanded={isExpanded}
@@ -148,7 +152,7 @@ const ExpandableRow = ({
                         <ChevronRightSmallLight />
                     </Icon>
                 </ActionButton>
-                {renderCells(children, columns.slice(1))}
+                {renderCells(children, columns.slice(leading !== undefined ? 2 : 1))}
             </div>
             {Boolean(after) && (
                 <div className={classes.after} data-testid={id ? `${id}-after` : 'after'}>

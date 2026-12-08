@@ -2,7 +2,7 @@ import { Suspense, useState } from 'react';
 
 import { ManagedTab, type ManagedTabAction } from '@geti-ui/blocks';
 import { ActionButton, DialogContainer, Icon, Item, Menu, MenuTrigger } from '@geti-ui/ui';
-import { Add } from '@geti-ui/ui/icons';
+import { Add, MoreMenu } from '@geti-ui/ui/icons';
 import { Tab, TabList } from 'react-aria-components';
 import { useNavigate } from 'react-router';
 
@@ -17,7 +17,7 @@ import { RenameDatasetDialog } from './rename-dataset-dialog';
 
 import styles from './dataset-tabs.module.css';
 
-type Dataset = SchemaDatasetOutput;
+type Dataset = Omit<SchemaDatasetOutput, 'read_only'>;
 
 const ACTIONS = [
     { key: 'rename', label: 'Edit dataset name' },
@@ -28,9 +28,12 @@ const ACTIONS = [
 export const DatasetTabs = ({
     datasets,
     selectedDatasetId,
+    recordingsCount = 0,
 }: {
-    datasets: Array<SchemaDatasetOutput>;
+    datasets: Array<Dataset>;
     selectedDatasetId: string | undefined;
+    /** How many evaluation recordings the project has: reached from ⋮, never as tabs. */
+    recordingsCount?: number;
 }) => {
     const { project_id } = useProjectId();
     const navigate = useNavigate();
@@ -135,6 +138,24 @@ export const DatasetTabs = ({
                         </Menu>
                     </MenuTrigger>
                 </div>
+                {recordingsCount > 0 && (
+                    <div className={styles.addActions}>
+                        <MenuTrigger>
+                            <ActionButton isQuiet aria-label='More'>
+                                <MoreMenu />
+                            </ActionButton>
+                            <Menu
+                                onAction={(key) =>
+                                    key === 'recordings' && navigate(paths.project.datasets.recordings({ project_id }))
+                                }
+                            >
+                                <Item key='recordings' textValue='Evaluation recordings'>
+                                    {`Evaluation recordings · ${recordingsCount}`}
+                                </Item>
+                            </Menu>
+                        </MenuTrigger>
+                    </div>
+                )}
             </div>
 
             <DialogContainer

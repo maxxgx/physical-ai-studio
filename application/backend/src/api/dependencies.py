@@ -27,6 +27,8 @@ from services import (
 from services.camera_claims import CameraClaimRegistry
 from services.dataset_import.service import DatasetImportService
 from services.environment_service import EnvironmentService
+from services.evaluation_runner import EvaluationRunner
+from services.evaluation_service import EvaluationService
 from services.event_processor import EventProcessor
 from services.health_service import HealthService
 from services.job_service import JobService
@@ -289,6 +291,22 @@ def get_runtime_session_registry(request: HTTPConnection) -> RuntimeSessionRegis
 
 
 RuntimeSessionRegistryDep = Annotated[RuntimeSessionRegistry, Depends(get_runtime_session_registry)]
+
+
+def get_evaluation_runner(request: HTTPConnection) -> EvaluationRunner:
+    """Return the process-local runner of evaluation trials, which drives the live runtime sessions."""
+    runner = getattr(request.app.state, "evaluation_runner", None)
+    if runner is None:
+        raise RuntimeError("Evaluation runner is not initialized")
+    return cast("EvaluationRunner", runner)
+
+
+EvaluationRunnerDep = Annotated[EvaluationRunner, Depends(get_evaluation_runner)]
+
+
+def get_evaluation_service(session: AsyncSessionDep) -> EvaluationService:
+    """Provide an EvaluationService for scene sets, evaluations and their trials."""
+    return EvaluationService(session)
 
 
 def get_simulation_manager(request: HTTPConnection) -> SimulationManager:

@@ -32,8 +32,15 @@ describe('RenameModelDialog', () => {
             '/api/projects/{project_id}/models',
             { params: { path: { project_id: model.project_id } } },
         ] as const;
+        // The lineage shows names too, under any evaluation.
+        const lineageKey = [
+            'get',
+            '/api/projects/{project_id}/models/lineage',
+            { params: { path: { project_id: model.project_id }, query: { evaluation_id: 'evaluation-1' } } },
+        ] as const;
         queryClient.setQueryData(modelKey, { model });
         queryClient.setQueryData(listKey, [model]);
+        queryClient.setQueryData(lineageKey, { evaluation: null, nodes: [] });
         render(<RenameModelDialog model={model} close={close} />, { queryClient });
 
         const name = screen.getByRole('textbox', { name: /Model name/ });
@@ -48,6 +55,7 @@ describe('RenameModelDialog', () => {
         expect(receivedId).toBe(model.id);
         expect(queryClient.getQueryState(modelKey)?.isInvalidated).toBe(true);
         expect(queryClient.getQueryState(listKey)?.isInvalidated).toBe(true);
+        expect(queryClient.getQueryState(lineageKey)?.isInvalidated).toBe(true);
     });
 
     it('disables Save for blank or unchanged names', async () => {

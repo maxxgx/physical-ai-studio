@@ -7,7 +7,7 @@ import { $api } from '../../api/client';
 import { SchemaDatasetOutput } from '../../api/openapi-spec';
 import { useProjectId } from '../projects/use-project';
 
-type Dataset = SchemaDatasetOutput;
+type Dataset = Omit<SchemaDatasetOutput, 'read_only'>;
 
 const useEpisodes = (datasetId: string | undefined) => {
     return $api.useQuery(

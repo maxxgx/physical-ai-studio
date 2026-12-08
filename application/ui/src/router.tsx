@@ -17,10 +17,20 @@ import { Layout as CamerasLayout } from './routes/cameras/layout';
 import { New as CamerasNew } from './routes/cameras/new';
 import { Index as Datasets } from './routes/datasets/index';
 import { Index as RecordingPage } from './routes/datasets/record/index';
+import { EvaluationRecordingPage, EvaluationRecordingsPage } from './routes/datasets/recordings';
 import { Edit as EnvironmentEdit } from './routes/environments/edit';
 import { Layout as EnvironmentsLayout } from './routes/environments/layout';
 import { New as EnvironmentNew } from './routes/environments/new';
 import { EnvironmentShow } from './routes/environments/show';
+import {
+    EvaluateWorkspaceLayout,
+    EvaluationsIndex,
+    EvaluationsLayout,
+    ResultsPage,
+    RunPage,
+    SceneSetPage,
+    SetupPage,
+} from './routes/evaluations/index';
 import { Index as Models } from './routes/models/index';
 import { Index as Inference } from './routes/models/inference/index';
 import { OpenApi } from './routes/openapi';
@@ -106,6 +116,14 @@ export const router = createBrowserRouter([
                 path: paths.project.models.inference.pattern,
                 element: <Inference />,
             },
+            // The Evaluate workspace: the run and the scene set editor share its one live session.
+            {
+                element: <EvaluateWorkspaceLayout />,
+                children: [
+                    { path: paths.project.evaluations.run.pattern, element: <RunPage /> },
+                    { path: paths.project.evaluations.sceneSet.pattern, element: <SceneSetPage /> },
+                ],
+            },
             {
                 path: paths.project.index.pattern,
                 element: <ProjectLayout />,
@@ -133,6 +151,18 @@ export const router = createBrowserRouter([
                                 element: <Datasets />,
                             },
                             {
+                                path: paths.project.datasets.recordings.pattern,
+                                element: <EvaluationRecordingsPage />,
+                            },
+                            {
+                                path: paths.project.datasets.recording.pattern,
+                                element: <EvaluationRecordingPage />,
+                            },
+                            {
+                                path: paths.project.datasets.recordingEpisode.pattern,
+                                element: <EvaluationRecordingPage />,
+                            },
+                            {
                                 path: paths.project.datasets.show.pattern,
                                 loader: recordLastUsedDatasetLoader,
                                 element: <Datasets />,
@@ -147,6 +177,18 @@ export const router = createBrowserRouter([
                     {
                         path: paths.project.models.index.pattern,
                         element: <Models />,
+                    },
+                    {
+                        path: paths.project.evaluations.new.pattern,
+                        element: <SetupPage />,
+                    },
+                    {
+                        path: paths.project.evaluations.index.pattern,
+                        element: <EvaluationsLayout />,
+                        children: [
+                            { index: true, element: <EvaluationsIndex /> },
+                            { path: paths.project.evaluations.show.pattern, element: <ResultsPage /> },
+                        ],
                     },
                     {
                         // robots

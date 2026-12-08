@@ -10,6 +10,8 @@ import { PartControlsProvider, usePartControls } from './part-controls';
 import { PartsPanel } from './parts-panel';
 import { RecordMode } from './record-mode';
 
+import classes from './session-workspace.module.css';
+
 /**
  * One way of working with the session: the parts it needs, and its side bar panel, which
  * drives the follower with the mode's own control. Modes are combined deliberately, as a
@@ -37,11 +39,11 @@ const ARTICLE: Record<SessionPartName, string> = {
 
 /** What a mode needs that the session has not loaded, each with a way to load it. */
 const MissingParts = ({ needs }: { needs: SessionPartName[] }) => {
-    const { state } = useRuntimeSession();
+    const { state, isSettling } = useRuntimeSession();
     const { pendingPart, act } = usePartControls();
     const missing = needs.filter((part) => state?.[part] == null);
 
-    if (missing.length === 0) {
+    if (missing.length === 0 || isSettling) {
         return null;
     }
     return (
@@ -72,7 +74,7 @@ const MissingParts = ({ needs }: { needs: SessionPartName[] }) => {
  * (record, run model) only choose what is loaded first and which mode is selected.
  */
 export const SessionWorkspace = ({ initialMode, cancelHref }: { initialMode: ModeKey; cancelHref: string }) => {
-    const { send, state } = useRuntimeSession();
+    const { send } = useRuntimeSession();
     const [modeKey, setModeKey] = useState(initialMode);
     const mode = MODES.find((candidate) => candidate.key === modeKey) ?? MODES[0];
 
@@ -89,36 +91,73 @@ export const SessionWorkspace = ({ initialMode, cancelHref }: { initialMode: Mod
         <PartControlsProvider>
             {/* Above the mode panels, which unmount on a mode switch: the inference settings outlive them. */}
             <InferenceSettingsProvider>
-                <Grid
-                    columns={[minmax(0, '1fr'), 'size-4600']}
-                    gap='size-200'
-                    height='100%'
-                    minHeight={0}
-                    UNSAFE_style={{ gridTemplateRows: minmax(0, '1fr') }}
-                >
-                    <SessionViewer cancelHref={cancelHref} />
-                    <View backgroundColor='gray-100' padding='size-200' overflow='auto' minHeight={0}>
-                        <Flex direction='column' gap='size-200'>
-                            <Suspense fallback={<Loading mode='inline' />}>
-                                <PartsPanel />
-                            </Suspense>
-                            <Divider size='S' />
-                            <Picker
-                                label='Mode'
-                                width='100%'
-                                items={MODES}
-                                selectedKey={mode.key}
-                                onSelectionChange={(key) => key !== null && selectMode(key as ModeKey)}
-                                isDisabled={state?.dataset?.is_recording}
-                            >
-                                {(candidate) => <Item key={candidate.key}>{candidate.label}</Item>}
-                            </Picker>
-                            <MissingParts needs={mode.needs} />
-                            <Suspense fallback={<Loading mode='inline' />}>{mode.panel}</Suspense>
-                        </Flex>
-                    </View>
-                </Grid>
+                <WorkspaceLayout mode={mode} onSelectMode={selectMode} cancelHref={cancelHref} />
             </InferenceSettingsProvider>
         </PartControlsProvider>
     );
 };
+
+const SIDEBAR_WIDTH = 'size-4600';
+
+const WorkspaceLayout = ({
+    mode,
+    onSelectMode,
+    cancelHref,
+}: {
+    mode: WorkspaceMode;
+    onSelectMode: (key: ModeKey) => void;
+    cancelHref: string;
+}) => {
+    const { state, isSettling } = useRuntimeSession();
+
+    return (
+        <Grid
+            columns={[minmax(0, '1fr'), SIDEBAR_WIDTH]}
+            gap='size-200'
+            height='100%'
+            minHeight={0}
+            UNSAFE_style={{ gridTemplateRows: minmax(0, '1fr') }}
+        >
+            <SessionViewer cancelHref={cancelHref} layout='row' />
+            <View backgroundColor='gray-100' padding='size-200' overflow='auto' minHeight={0}>
+                <Flex direction='column' gap='size-200'>
+                    <Suspense fallback={<Loading mode='inline' />}>
+                        <PartsPanel />
+                    </Suspense>
+                    <Divider size='S' />
+                    <Picker
+                        label='Mode'
+                        width='100%'
+                        items={MODES}
+                        selectedKey={mode.key}
+                        onSelectionChange={(key) => key !== null && onSelectMode(key as ModeKey)}
+                        isDisabled={state?.dataset?.is_recording}
+                    >
+                        {(candidate) => <Item key={candidate.key}>{candidate.label}</Item>}
+                    </Picker>
+                    <MissingParts needs={mode.needs} />
+                    {isSettling ? (
+                        <SessionSkeleton />
+                    ) : (
+                        <Suspense fallback={<Loading mode='inline' />}>{mode.panel}</Suspense>
+                    )}
+                </Flex>
+            </View>
+        </Grid>
+    );
+};
+
+/**
+ * Until the session has answered and loaded the page's environment once: what the mode needs is not known yet, so
+ * neither "needs an environment" nor the mode's own disconnected state is shown meanwhile.
+ */
+const SessionSkeleton = () => (
+    <div className={classes.skeleton} role='status' aria-label='Loading the session' aria-busy>
+        <div className={classes.skeletonBlock} style={{ height: 'var(--spectrum-global-dimension-size-2400)' }} />
+        <div className={classes.skeletonBlock} style={{ height: 'var(--spectrum-global-dimension-size-1600)' }} />
+        <div className={classes.skeletonRow}>
+            <div className={classes.skeletonBlock} />
+            <div className={classes.skeletonBlock} />
+        </div>
+    </div>
+);

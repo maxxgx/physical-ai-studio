@@ -8,7 +8,8 @@ import { getRobotConnectionErrorTitle } from '../../../api/errors';
 import { SchemaErrorMessage, SchemaTeleopControlConfig } from '../../../api/openapi-spec';
 import { useProjectId } from '../../projects/use-project';
 import { RobotViewer, UnavailableRobotViewer } from '../../robots/controller/robot-viewer';
-import { RobotModelsProvider } from '../../robots/robot-models-context';
+import { useRobotCatalogDefinitionQuery } from '../../robots/robot-catalog.hooks';
+import { robotModelPath, RobotModelsProvider } from '../../robots/robot-models-context';
 import { AvailableSchemaRobot, isUnavailableRobot } from '../../robots/robot-types';
 import { InlineAlert } from '../../robots/setup-wizard/shared/inline-alert';
 import { useSynchronizeModelJoints } from '../../robots/use-synchronize-model-joints';
@@ -163,10 +164,33 @@ const useRetryWhenSimulationRuns = (robot: AvailableSchemaRobot) => {
 /** Forget when environments were loaded again; for tests. */
 export const resetRecoveredSimulationRuns = () => recoveredAt.clear();
 
-/** A simulated follower shows the simulation's own viewer, which offers to start it while it does not run. */
-const SimulatedRobot = ({ robot, showTeleop }: { robot: AvailableSchemaRobot; showTeleop: boolean }) => {
+/** The follower's robot model, moving with its measured joints, on Studio's dark stage. */
+const RobotModel = ({ robot }: { robot: AvailableSchemaRobot }) => (
+    <RobotModelsProvider>
+        <View width='100%' height='100%' minHeight={0} backgroundColor={'gray-600'} position={'relative'}>
+            <LiveRobot robot={robot} />
+        </View>
+    </RobotModelsProvider>
+);
+
+/**
+ * A simulated follower shows the simulation's own viewer, which offers to start it while it does not run. With
+ * ``preferModel`` (Evaluate), a running simulation shows Studio's robot model instead, under the same status bar:
+ * the scene is in the cameras, and the viewer's own controls would cover half the panel.
+ */
+const SimulatedRobot = ({
+    robot,
+    showTeleop,
+    preferModel,
+}: {
+    robot: AvailableSchemaRobot;
+    showTeleop: boolean;
+    preferModel: boolean;
+}) => {
     const { state, error, isLoading } = useRuntimeSession();
     const isRunning = useRetryWhenSimulationRuns(robot);
+    const { data: definition } = useRobotCatalogDefinitionQuery(robot.type);
+    const showModel = preferModel && robotModelPath(definition) !== null;
 
     if (isRunning && error !== null && !isLoading) {
         return <ConnectionError error={error} />;
@@ -174,11 +198,27 @@ const SimulatedRobot = ({ robot, showTeleop }: { robot: AvailableSchemaRobot; sh
 
     const hasLeader = state?.environment?.robot_id === robot.id && state.environment.leader_id !== null;
 
-    return <SimulationViewer robot={robot} actions={showTeleop && hasLeader ? <TeleopSwitch /> : undefined} />;
+    return (
+        <SimulationViewer
+            robot={robot}
+            actions={showTeleop && hasLeader ? <TeleopSwitch /> : undefined}
+            view={showModel ? <RobotModel robot={robot} /> : undefined}
+            compact={showModel}
+        />
+    );
 };
 
 /** The session's follower. ``showTeleop`` puts the Teleoperate switch on it, for pages without a side bar. */
-export const RobotCell = ({ follower_id, showTeleop = true }: { follower_id: string; showTeleop?: boolean }) => {
+export const RobotCell = ({
+    follower_id,
+    showTeleop = true,
+    preferModel = false,
+}: {
+    follower_id: string;
+    showTeleop?: boolean;
+    /** Show a running simulated follower as Studio's robot model rather than the simulation's viewer. */
+    preferModel?: boolean;
+}) => {
     const { project_id } = useProjectId();
     const { state, error, isLoading } = useRuntimeSession();
 
@@ -191,7 +231,7 @@ export const RobotCell = ({ follower_id, showTeleop = true }: { follower_id: str
     }
 
     if (isSimulated) {
-        return <SimulatedRobot robot={robot} showTeleop={showTeleop} />;
+        return <SimulatedRobot robot={robot} showTeleop={showTeleop} preferModel={preferModel} />;
     }
 
     if (error !== null && !isLoading) {

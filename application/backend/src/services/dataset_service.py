@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from exceptions import ResourceNotFoundError, ResourceType
 from repositories import DatasetRepository
 from schemas import Dataset
+from services.evaluation_recordings import check_deletable, check_writable
 
 
 class DatasetService:
@@ -30,14 +31,14 @@ class DatasetService:
         dataset = await self.repo.get_by_id(dataset_id)
         if dataset is None:
             raise ResourceNotFoundError(ResourceType.DATASET, str(dataset_id))
-
+        check_writable(dataset)
         return await self.repo.update(dataset, {"name": name})
 
     async def delete_dataset(self, dataset_id: UUID, remove_files: bool = False) -> None:
         dataset = await self.repo.get_by_id(dataset_id)
         if dataset is None:
             raise ResourceNotFoundError(ResourceType.DATASET, str(dataset_id))
-
+        check_deletable(dataset)
         await self.repo.delete_by_id(dataset_id)
 
         if remove_files:

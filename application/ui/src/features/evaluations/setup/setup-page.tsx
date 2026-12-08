@@ -1,0 +1,336 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import { Breadcrumbs, Item, Loading } from '@geti-ui/ui';
+import { Copy } from '@geti-ui/ui/icons';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
+import { v4 as uuidv4 } from 'uuid';
+
+import { $api } from '../../../api/client';
+import {
+    SchemaDraftProblem,
+    SchemaEvaluation,
+    SchemaModel,
+    SchemaScene,
+    SchemaSceneSet,
+    SchemaSceneSetChange,
+} from '../../../api/openapi-spec';
+import { paths } from '../../../paths';
+import { useProjectId } from '../../projects/use-project';
+import { errorMessage, useEvaluations } from '../api';
+import { evaluationWhen, formatWhen } from '../format';
+import { labelKeyClash, labelNameClash } from '../run-keys';
+import { newEvaluationUrl, readDraftId, readModelIds, withDraftId } from '../urls';
+import { LabelsCard } from './labels-card';
+import { draftModel, MAX_MODELS, ModelsCard } from './models-card';
+import { ScenesCard, useDraftScenes } from './scenes-card';
+import { SubmittedDraft } from './submitted-draft';
+import { SummaryCard } from './summary-card';
+import { DraftBody, DraftState, useEvaluationDraft } from './use-evaluation-draft';
+
+import classes from './setup-page.module.css';
+
+const DRAFTS = '/api/projects/{project_id}/evaluation-drafts/{draft_id}';
+const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
+
+/** What Run again hands setup along with the draft: how the scene set changed since that run. */
+export interface SetupLocationState {
+    sceneSetChange?: SchemaSceneSetChange;
+}
+
+/** A new setup: the models it was opened with, in pick order; no robot (only the operator picks one). */
+export const seedBody = (models: SchemaModel[], modelIds: string[]): DraftBody => ({
+    models: modelIds
+        .map((id) => models.find((model) => model.id === id))
+        .filter((model): model is SchemaModel => model !== undefined)
+        .slice(0, MAX_MODELS)
+        .map(draftModel),
+    device: 'auto',
+    scenes: null,
+    environment_id: null,
+    trials_per_scene: 1,
+    order: 'blocked',
+    time_limit_s: 60,
+    labels: [],
+    control: { hz: 30, execution: { mode: 'sync', request_threshold: 0.5 }, grace_s: 3 } as DraftBody['control'],
+    clone_of: null,
+    notes: '',
+});
+
+/** Why Start is off, from what is on screen (the server says the rest when Start is pressed). */
+const whyNotStartable = (body: DraftBody, models: SchemaModel[], sceneCount: number): string | null => {
+    const picked = body.models ?? [];
+    if (picked.length === 0) {
+        return 'Add a model';
+    }
+    if (picked.length > MAX_MODELS) {
+        return `Up to ${MAX_MODELS} models`;
+    }
+    const noExport = picked.find(
+        ({ model_id }) => (models.find((model) => model.id === model_id)?.available_backends.length ?? 0) === 0
+    );
+    if (noExport) {
+        return `${models.find((model) => model.id === noExport.model_id)?.name ?? 'A model'} has no export`;
+    }
+    if (sceneCount === 0) {
+        return 'Pick a scene set';
+    }
+    if (!body.environment_id) {
+        return 'Pick a robot';
+    }
+    const labels = body.labels ?? [];
+    const clash = labels.find((label) => labelKeyClash(label, labels) || labelNameClash(label, labels));
+    return clash ? (labelKeyClash(clash, labels) ?? labelNameClash(clash, labels)) : null;
+};
+
+const sceneKey = (scenes: SchemaScene[]) =>
+    JSON.stringify(scenes.map(({ name, prompt, photo, start }) => [name, prompt, photo, start ?? null]));
+
+/** How the set a copied run came from changed since: its scenes then and now (a pose-only change counts). */
+const compareScenes = (
+    copied: SchemaEvaluation | undefined,
+    set: SchemaSceneSet | undefined
+): SchemaSceneSetChange | null =>
+    copied === undefined
+        ? null
+        : {
+              changed: set === undefined || sceneKey(copied.scenes) !== sceneKey(set.scenes),
+              as_run: copied.scenes.length,
+              now: set?.scenes.length ?? null,
+          };
+
+const problemsOf = (error: unknown): SchemaDraftProblem[] | null =>
+    typeof error === 'object' && error !== null && 'problems' in error && Array.isArray(error.problems)
+        ? (error.problems as SchemaDraftProblem[])
+        : null;
+
+const RunSettings = ({ body, from }: { body: DraftBody; from: SchemaEvaluation | undefined }) => {
+    const control = body.control;
+    if (!body.clone_of || !control) {
+        return null;
+    }
+    return (
+        <span className={classes.runSettings} title={`Copied from ${formatWhen(from ? evaluationWhen(from) : null)}`}>
+            <Copy width={14} height={14} aria-hidden />
+            {`Runs at ${control.hz} Hz · ${control.execution?.mode ?? 'sync'} · ${control.grace_s} s grace`}
+        </span>
+    );
+};
+
+const useCopiedEvaluation = (project_id: string, body: DraftBody | null) =>
+    $api.useQuery(
+        'get',
+        EVALUATION,
+        { params: { path: { project_id, evaluation_id: body?.clone_of ?? '' } } },
+        { enabled: !!body?.clone_of }
+    ).data;
+
+const DraftEditor = ({
+    draft,
+    draftId,
+    models,
+}: {
+    draft: DraftState & { body: DraftBody };
+    draftId: string;
+    models: SchemaModel[];
+}) => {
+    const { project_id } = useProjectId();
+    const navigate = useNavigate();
+    const location = useLocation();
+    const { body, problems, update, flush, setProblems, saveError } = draft;
+    const { data: environments = [] } = $api.useQuery('get', '/api/projects/{project_id}/environments', {
+        params: { path: { project_id } },
+    });
+    const { data: evaluations = [] } = useEvaluations(project_id);
+    const { scenes, snapshot, sceneSets } = useDraftScenes(project_id, body);
+    const copied = useCopiedEvaluation(project_id, body);
+    const originSetId = copied?.scene_set_origin_id ?? copied?.scene_set_id ?? snapshot?.scene_set_id ?? null;
+    // Run again says how the set changed; opened again later, the two scene lists say it.
+    const sceneSetChange =
+        (location.state as SetupLocationState | null)?.sceneSetChange ??
+        compareScenes(
+            copied,
+            sceneSets.find(({ id }) => id === originSetId)
+        );
+    const start = $api.useMutation('post', `${DRAFTS}/start`);
+    const starting = useRef(false);
+    // Back from the scene editor with the set just saved: that set, picked by the operator there.
+    const [search, setSearch] = useSearchParams();
+    const savedSet = search.get('set');
+    useEffect(() => {
+        if (savedSet !== null) {
+            update((current) => ({ ...current, scenes: { source: 'set', scene_set_id: savedSet } }));
+            const next = new URLSearchParams(search);
+            next.delete('set');
+            setSearch(next, { replace: true });
+        }
+    }, [savedSet, search, setSearch, update]);
+    const [startError, setStartError] = useState<string | null>(null);
+    const why = whyNotStartable(body, models, scenes.length);
+    // Beside Start, briefly: why the last save or Start failed. Start stays pressable: it saves again first.
+    const notice = why === null ? (saveError !== null ? `Not saved · ${saveError}` : startError) : null;
+    const newestFirst = useMemo(
+        () => evaluations.toSorted((a, b) => (evaluationWhen(b) ?? '').localeCompare(evaluationWhen(a) ?? '')),
+        [evaluations]
+    );
+
+    const onStart = async () => {
+        // One Start per press, however fast the clicks; the draft id makes a repeat return the same evaluation.
+        if (starting.current || whyNotStartable(body, models, scenes.length) !== null) {
+            return;
+        }
+        starting.current = true;
+        setStartError(null);
+        try {
+            // Start only the setup on screen: an edit the server has not acknowledged would start an older draft.
+            if (!(await flush())) {
+                setStartError('Not saved yet · try again');
+                starting.current = false;
+                return;
+            }
+            const evaluation = await start.mutateAsync({ params: { path: { project_id, draft_id: draftId } } });
+            navigate(paths.project.evaluations.run({ project_id, evaluation_id: evaluation.id ?? '' }));
+        } catch (error) {
+            if (
+                typeof error === 'object' &&
+                error !== null &&
+                'error_code' in error &&
+                error.error_code === 'draft_consumed'
+            ) {
+                // Used by an evaluation since deleted: this draft never starts again; Duplicate makes a new one.
+                draft.markConsumed();
+                starting.current = false;
+                return;
+            }
+            const refused = problemsOf(error);
+            if (refused !== null) {
+                setProblems(refused);
+            }
+            setStartError(refused?.[0]?.message ?? errorMessage(error, 'The evaluation did not start'));
+            starting.current = false;
+        }
+    };
+
+    return (
+        <div className={classes.grid}>
+            <div className={classes.column}>
+                <ModelsCard body={body} models={models} problems={problems} update={update} />
+                <ScenesCard
+                    project_id={project_id}
+                    body={body}
+                    problems={problems}
+                    update={update}
+                    returnTo={newEvaluationUrl(project_id, { draftId })}
+                    change={sceneSetChange}
+                    originSetId={originSetId}
+                />
+                <LabelsCard body={body} problems={problems} evaluations={newestFirst} update={update} />
+            </div>
+            <SummaryCard
+                body={body}
+                problems={problems}
+                environments={environments}
+                models={models}
+                sceneCount={scenes.length}
+                update={update}
+                why={why}
+                notice={notice}
+                isStarting={start.isPending}
+                onStart={() => void onStart()}
+                runSettings={<RunSettings body={body} from={copied} />}
+            />
+        </div>
+    );
+};
+
+const SetupForDraft = ({
+    draftId,
+    isNew,
+    seed,
+    models,
+}: {
+    draftId: string;
+    isNew: boolean;
+    seed: () => DraftBody;
+    models: SchemaModel[];
+}) => {
+    const { project_id } = useProjectId();
+    const navigate = useNavigate();
+    const draft = useEvaluationDraft(project_id, draftId, { seed, isNew });
+    const put = $api.useMutation('put', DRAFTS);
+    const { body } = draft;
+    const copied = useCopiedEvaluation(project_id, body);
+
+    const duplicate = async () => {
+        if (body === null) {
+            return;
+        }
+        // A changed plan is a new Start: the copy gets an id of its own.
+        const id = uuidv4();
+        await put.mutateAsync({ params: { path: { project_id, draft_id: id } }, body });
+        navigate(newEvaluationUrl(project_id, { draftId: id }));
+    };
+
+    if (body === null) {
+        return <Loading mode='inline' />;
+    }
+    return (
+        <>
+            <div className={classes.top}>
+                <h1 className={classes.title}>New evaluation</h1>
+                {body.clone_of && (
+                    <span className={classes.chip} title='Same models, order, repeats, time limit, labels and scenes'>
+                        <Copy width={13} height={13} aria-hidden />
+                        Copied from {formatWhen(copied ? evaluationWhen(copied) : null)}
+                    </span>
+                )}
+            </div>
+            {draft.submittedEvaluationId !== null || draft.isConsumed ? (
+                <SubmittedDraft
+                    body={body}
+                    models={models}
+                    evaluationId={draft.submittedEvaluationId}
+                    onDuplicate={() => void duplicate()}
+                />
+            ) : (
+                <DraftEditor draft={{ ...draft, body }} draftId={draftId} models={models} />
+            )}
+        </>
+    );
+};
+
+/**
+ * ``/evaluations/new``: a new evaluation's setup, kept as a server draft named by ``?draft=``. Opened without one
+ * (from Models, ``?models=`` in pick order, or New evaluation), it takes a new id at once and keeps it in the address.
+ */
+export const SetupPage = () => {
+    const { project_id } = useProjectId();
+    const [search, setSearch] = useSearchParams();
+    const { data: models } = $api.useSuspenseQuery('get', '/api/projects/{project_id}/models', {
+        params: { path: { project_id } },
+    });
+    const urlDraftId = readDraftId(search);
+    const [created] = useState(() => (urlDraftId === null ? { id: uuidv4(), modelIds: readModelIds(search) } : null));
+    const draftId = urlDraftId ?? created?.id ?? '';
+    const isNew = created !== null && draftId === created.id;
+    const seed = useCallback(() => seedBody(models, created?.modelIds ?? []), [models, created]);
+
+    useEffect(() => {
+        if (urlDraftId === null && created !== null) {
+            setSearch(withDraftId(search, created.id), { replace: true });
+        }
+    }, [urlDraftId, created, search, setSearch]);
+
+    return (
+        <div className={classes.page}>
+            <div className={classes.wrap}>
+                <Breadcrumbs>
+                    <Item key='evaluations' href={paths.project.evaluations.index({ project_id })}>
+                        Evaluations
+                    </Item>
+                    <Item key='new'>New</Item>
+                </Breadcrumbs>
+                <SetupForDraft key={draftId} draftId={draftId} isNew={isNew} seed={seed} models={models} />
+            </div>
+        </div>
+    );
+};

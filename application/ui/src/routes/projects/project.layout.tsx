@@ -37,6 +37,15 @@ const Header = ({ project_id }: { project_id: string }) => {
                                 Models
                             </Flex>
                         </Item>,
+                        <Item
+                            textValue='Evaluations'
+                            key={'evaluations'}
+                            href={paths.project.evaluations.index({ project_id })}
+                        >
+                            <Flex alignItems='center' gap='size-100'>
+                                Evaluations
+                            </Flex>
+                        </Item>,
                     ]}
                 </TabList>
                 <Flex alignItems={'center'} height={'100%'} marginStart='auto' gap='size-100'>

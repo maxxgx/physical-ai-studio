@@ -1,0 +1,409 @@
+.view {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+}
+
+.stage {
+    position: relative;
+    display: flex;
+    flex: 1;
+    min-height: 560px;
+}
+
+.wrap {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-global-dimension-size-100);
+    background-color: var(--spectrum-global-color-gray-75);
+    background-image: radial-gradient(var(--spectrum-global-color-gray-300) 1px, transparent 1px);
+    background-size: 24px 24px;
+    touch-action: none;
+    cursor: grab;
+}
+
+.dragging {
+    cursor: grabbing;
+}
+
+.reparenting {
+    cursor: crosshair;
+}
+
+.svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.tools {
+    /* Bottom left: the inspector takes the right side. */
+    position: absolute;
+    left: var(--spectrum-global-dimension-size-150);
+    bottom: var(--spectrum-global-dimension-size-150);
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-50);
+    padding: 2px var(--spectrum-global-dimension-size-75);
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-global-dimension-size-75);
+    background: var(--spectrum-global-color-gray-100);
+}
+
+.zoom {
+    min-width: 44px;
+    text-align: center;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-700);
+    font-variant-numeric: tabular-nums;
+}
+
+/* One solid style for every recorded parent link. */
+.edge {
+    fill: none;
+    stroke: var(--spectrum-global-color-gray-500);
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    transition: opacity 0.15s;
+}
+
+/* A base link: descent without a known direct parent, dotted. */
+.assumed {
+    stroke-dasharray: 1 6;
+    stroke-width: 2;
+}
+
+.hl .edge:not(.on),
+.hl .node:not(.on) {
+    opacity: 0.45;
+}
+
+.edge.on {
+    stroke: var(--energy-blue, var(--spectrum-global-color-blue-500));
+}
+
+/* Light travels parent → child along the selected family's edges. */
+.edge[data-flow='true'] {
+    stroke-dasharray: 2 10;
+    animation: flow 1.2s linear infinite;
+}
+
+.assumed[data-flow='true'] {
+    stroke-dasharray: 1 6;
+}
+
+@keyframes flow {
+    to {
+        stroke-dashoffset: -24;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .edge[data-flow='true'] {
+        animation: none;
+    }
+}
+
+.steps {
+    fill: var(--spectrum-global-color-gray-700);
+    font-size: 11px;
+}
+
+.assumedTag {
+    cursor: pointer;
+}
+
+.assumedTag rect {
+    fill: var(--spectrum-global-color-gray-100);
+    stroke: var(--spectrum-global-color-gray-500);
+    stroke-dasharray: 3 3;
+}
+
+.assumedTag text {
+    fill: var(--spectrum-global-color-gray-800);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.assumedTag:hover rect,
+.assumedTag:focus-visible rect {
+    stroke: var(--energy-blue, var(--spectrum-global-color-blue-500));
+    stroke-dasharray: none;
+}
+
+.base rect {
+    fill: var(--spectrum-global-color-gray-100);
+    stroke: var(--spectrum-global-color-gray-500);
+}
+
+.base circle {
+    fill: var(--spectrum-global-color-gray-600);
+}
+
+.base text {
+    fill: var(--spectrum-global-color-gray-900);
+    font-size: 15px;
+    font-weight: 700;
+}
+
+.pill circle {
+    fill: var(--spectrum-global-color-gray-100);
+    stroke: var(--spectrum-global-color-gray-500);
+}
+
+.pill text {
+    fill: var(--spectrum-global-color-gray-700);
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.node {
+    cursor: pointer;
+    outline: none;
+    transition: opacity 0.15s;
+}
+
+.nodeBox {
+    fill: var(--spectrum-global-color-gray-100);
+    stroke: var(--spectrum-global-color-gray-400);
+    stroke-width: 1;
+}
+
+.node:hover .nodeBox,
+.node:focus-visible .nodeBox {
+    stroke: var(--spectrum-global-color-gray-600);
+}
+
+.selected .nodeBox {
+    stroke: var(--energy-blue, var(--spectrum-global-color-blue-500));
+    stroke-width: 2.5;
+}
+
+.dim {
+    opacity: 0.3;
+}
+
+.dropTarget .nodeBox,
+rect.dropTarget {
+    stroke: var(--energy-blue, var(--spectrum-global-color-blue-500));
+    stroke-width: 2.5;
+    stroke-dasharray: 5 4;
+}
+
+.name {
+    fill: var(--spectrum-global-color-gray-900);
+    font-weight: 700;
+}
+
+.chip rect {
+    fill: color-mix(in srgb, var(--spectrum-global-color-static-green-500) 10%, var(--spectrum-global-color-gray-75));
+    stroke: var(--spectrum-global-color-gray-300);
+}
+
+.chip text {
+    fill: var(--spectrum-global-color-gray-900);
+    font-size: 13px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.dotSuccess {
+    fill: #4cc79c;
+}
+
+.dotFail {
+    fill: #f5a54a;
+}
+
+.dotNotRun {
+    fill: none;
+    stroke: var(--spectrum-global-color-gray-600);
+}
+
+/* The reparent handle: a 24 px target on the node's top edge, shown on hover and on the selection. */
+.handle {
+    fill: transparent;
+    cursor: grab;
+}
+
+.handleDot {
+    fill: var(--spectrum-global-color-gray-100);
+    stroke: var(--energy-blue, var(--spectrum-global-color-blue-500));
+    stroke-width: 2;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s;
+}
+
+.node:hover .handleDot,
+.selected .handleDot,
+.node:focus-visible .handleDot {
+    opacity: 1;
+}
+
+.dragLine path {
+    fill: none;
+    stroke: var(--energy-blue, var(--spectrum-global-color-blue-500));
+    stroke-width: 2;
+    stroke-dasharray: 6 4;
+}
+
+.outcome {
+    position: absolute;
+    top: var(--spectrum-global-dimension-size-150);
+    left: 50%;
+    transform: translateX(-50%);
+    padding: var(--spectrum-global-dimension-size-50) var(--spectrum-global-dimension-size-150);
+    border-radius: 999px;
+    background: var(--spectrum-global-color-gray-200);
+    border: 1px solid var(--energy-blue, var(--spectrum-global-color-blue-500));
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    pointer-events: none;
+}
+
+.outcomeRefused {
+    border-color: var(--spectrum-global-color-static-orange-400);
+    color: var(--spectrum-global-color-static-orange-300);
+}
+
+.empty {
+    padding: var(--spectrum-global-dimension-size-300);
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.inspector {
+    position: absolute;
+    top: var(--spectrum-global-dimension-size-150);
+    right: var(--spectrum-global-dimension-size-150);
+    bottom: var(--spectrum-global-dimension-size-150);
+    width: 330px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-200);
+    padding: var(--spectrum-global-dimension-size-200);
+    overflow-y: auto;
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-global-dimension-size-100);
+    background: var(--spectrum-global-color-gray-100);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+    box-sizing: border-box;
+}
+
+.inspectorTitle {
+    display: flex;
+    align-items: start;
+    justify-content: space-between;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.inspectorTitle h2 {
+    margin: 0;
+    font-size: var(--spectrum-global-dimension-font-size-200);
+}
+
+.facts {
+    display: grid;
+    grid-template-columns: 90px minmax(0, 1fr);
+    gap: var(--spectrum-global-dimension-size-100);
+    margin: 0;
+    padding-bottom: var(--spectrum-global-dimension-size-150);
+    border-bottom: 1px solid var(--spectrum-global-color-gray-300);
+}
+
+.facts dt {
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.facts dd {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
+    min-width: 0;
+}
+
+.parentButton {
+    padding: var(--spectrum-global-dimension-size-50) var(--spectrum-global-dimension-size-100);
+    border: 1px solid var(--spectrum-global-color-gray-400);
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    background: var(--spectrum-global-color-gray-75);
+    color: var(--spectrum-global-color-gray-900);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+}
+
+.smallButton {
+    align-self: start;
+    margin-top: var(--spectrum-global-dimension-size-50);
+}
+
+.muted {
+    color: var(--spectrum-global-color-gray-700);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.caps {
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.scores {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.scoreRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spectrum-global-dimension-size-100);
+    padding: var(--spectrum-global-dimension-size-50) 0;
+}
+
+.scoreWhen {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.scoreValue {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-75);
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.actions {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-100);
+    margin-top: auto;
+}
+
+.actionPair {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.status {
+    position: absolute;
+    left: var(--spectrum-global-dimension-size-150);
+    bottom: var(--spectrum-global-dimension-size-150);
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+    padding: var(--spectrum-global-dimension-size-50) var(--spectrum-global-dimension-size-150);
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-global-dimension-size-75);
+    background: var(--spectrum-global-color-gray-100);
+}

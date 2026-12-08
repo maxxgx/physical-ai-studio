@@ -1,0 +1,575 @@
+import { useEffect, useState } from 'react';
+
+import {
+    ActionButton,
+    AlertDialog,
+    Button,
+    DialogContainer,
+    Icon,
+    Item,
+    Loading,
+    Menu,
+    MenuTrigger,
+    Text,
+} from '@geti-ui/ui';
+import { Checkmark, Close, Image, List, MoreMenu } from '@geti-ui/ui/icons';
+import { clsx } from 'clsx';
+import { useNavigate } from 'react-router';
+
+import { $api } from '../../../api/client';
+import { SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionCamera } from '../../../api/openapi-spec';
+import { paths } from '../../../paths';
+import { useProjectId } from '../../projects/use-project';
+import { CameraCell } from '../../runtime-session/cells/camera-cell';
+import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
+import { scenePhotoUrl, useEvaluation } from '../api';
+import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
+import { EvaluationNotFound } from '../list/evaluations-layout';
+import { ScoreDots } from '../score-dots';
+import { SetupLocationState } from '../setup/setup-page';
+import { slotClass, SlotSwatch } from '../slot-swatch';
+import { TrialEditorDialog } from '../trial-editor';
+import { newEvaluationUrl } from '../urls';
+import { isNotFound, useEvaluationId } from '../use-evaluation-id';
+import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
+import { ArmSteps, jointName, poseOffsets, TAKEOVER_MAX_DEG, useArmReadings, WITHIN_DEG } from './arm-card';
+import { latestScored, RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
+import { ArmPillKind, isReadyToStart, RunPanel, useIsSimulatedRobot } from './run-panel';
+import { LeaveController, useLeave } from './use-leave';
+import { RunController, useRun } from './use-run';
+import { useRunKeys } from './use-run-keys';
+
+import classes from './run-page.module.css';
+
+/** What Take over now… warns of: the largest jump when the positions compare, else that it is not known. */
+const jumpText = (jump: { degrees: number; joint: string } | null) =>
+    jump
+        ? `The arm jumps up to ${jump.degrees}° (${jointName(jump.joint).toLowerCase()})`
+        : 'The arm jumps to the leader’s pose, however far';
+
+const RUN_AGAIN = '/api/projects/{project_id}/evaluations/{evaluation_id}/run-again';
+
+/** While the model drives or a start, stop or save is unresolved, the page is guarded: no Results, no ⋮ exits. */
+export const isGuarded = (phase: RunPhase) => phase.kind !== 'between' && phase.kind !== 'finished';
+
+const pickCamera = (cameras: SchemaSessionCamera[], pattern: RegExp, not?: SchemaSessionCamera) =>
+    cameras.find((camera) => camera !== not && pattern.test(`${camera.name} ${camera.key}`)) ??
+    cameras.find((camera) => camera !== not);
+
+/** Overview at 4:3, the gripper and the scene photo stacked beside it; the photo never covers the live view. */
+const Stage = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => {
+    const { project_id } = useProjectId();
+    const { state } = useRuntimeSession();
+    const cameras = state?.environment?.cameras ?? [];
+    const overview = pickCamera(cameras, /overview|top|front|scene/i);
+    const gripper = pickCamera(cameras, /grip|wrist|hand/i, overview);
+    const trial = run.trial ?? (evaluation.trials ?? []).at(-1) ?? null;
+    const scene = trialScene(evaluation, trial);
+    const number = trial ? sceneNumber(evaluation, trial.scene_id) : 0;
+    const isRecording = state?.dataset?.is_recording === true;
+
+    const camera = (item: SchemaSessionCamera | undefined, name: string) => (
+        <div className={classes.camera}>
+            {item ? <CameraCell camera_id={item.camera_id} /> : <span className={classes.noFeed}>{name}</span>}
+            <span className={classes.camName}>
+                <span className={classes.camDot} aria-hidden />
+                {item?.name ?? name}
+            </span>
+        </div>
+    );
+
+    return (
+        <div className={classes.stage}>
+            <div className={clsx(classes.camera, classes.main)}>
+                {overview ? (
+                    <CameraCell camera_id={overview.camera_id} />
+                ) : (
+                    <span className={classes.noFeed}>overview</span>
+                )}
+                {isRecording && (
+                    <span className={classes.rec} data-testid='recording'>
+                        <b aria-hidden />
+                        Recording
+                    </span>
+                )}
+                <span className={classes.camName}>
+                    <span className={classes.camDot} aria-hidden />
+                    {overview?.name ?? 'overview'}
+                </span>
+            </div>
+            <div className={classes.side}>
+                {camera(gripper, 'gripper')}
+                <div className={classes.camera} data-testid='scene-photo-tile'>
+                    {scene?.photo ? (
+                        <>
+                            <img src={scenePhotoUrl(project_id, scene.photo)} alt={`Scene ${number}`} />
+                            <span className={classes.camName}>Scene {number} photo</span>
+                        </>
+                    ) : (
+                        <span className={classes.noPhoto}>
+                            <Image aria-hidden />
+                            No photo for scene {number}
+                        </span>
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+};
+
+const QueueTile = ({
+    evaluation,
+    trial,
+    isCurrent,
+    phase,
+}: {
+    evaluation: SchemaEvaluation;
+    trial: SchemaEvaluationTrial;
+    isCurrent: boolean;
+    phase: RunPhase;
+}) => {
+    const model = trialModel(evaluation, trial);
+    const timeout = evaluation.labels.find((label) => label.builtin === 'timeout');
+    const seconds = trialSeconds(trial);
+    const right =
+        trial.status === 'scored'
+            ? timeout && (trial.label_ids ?? []).includes(timeout.id)
+                ? 'Timeout'
+                : seconds !== null
+                  ? formatDuration(seconds)
+                  : ''
+            : trial.status === 'skipped'
+              ? 'Skipped'
+              : isCurrent && phase.kind === 'running'
+                ? 'Now'
+                : isCurrent && phase.kind === 'starting'
+                  ? 'Starting'
+                  : isCurrent && phase.kind === 'stopping'
+                    ? 'Stopping'
+                    : '';
+    return (
+        <div
+            className={clsx(classes.tile, slotClass(slotOf(evaluation, trial.model_id)))}
+            data-current={isCurrent}
+            data-status={trial.status}
+            title={`${model?.name ?? ''} · Scene ${sceneNumber(evaluation, trial.scene_id)}`}
+            data-testid={`queue-${trialNumber(trial.index)}`}
+        >
+            <span className={classes.tileTop}>
+                <b>{trialNumber(trial.index)}</b>
+                <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />
+                <span className={classes.tileModel}>{model?.name}</span>
+            </span>
+            <span className={classes.tileBottom}>
+                <span>Scene {sceneNumber(evaluation, trial.scene_id)}</span>
+                <span>{right}</span>
+                {trial.status === 'scored' && (
+                    <span className={clsx(classes.mark, trial.result === 'success' ? classes.ok : classes.fail)}>
+                        {trial.result === 'success' ? <Checkmark /> : <Close />}
+                    </span>
+                )}
+            </span>
+        </div>
+    );
+};
+
+/** The trial queue: number, model, scene and result of every trial, docked under the cameras. */
+const Queue = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => (
+    <div className={classes.queue} aria-label='Trials'>
+        {(evaluation.trials ?? []).map((trial) => (
+            <QueueTile
+                key={trial.index}
+                evaluation={evaluation}
+                trial={trial}
+                phase={run.phase}
+                isCurrent={run.trial?.index === trial.index && run.phase.kind !== 'finished'}
+            />
+        ))}
+    </div>
+);
+
+/** Results so far, over the cameras: each model's trials by scene, and its score. */
+const ResultsSoFar = ({ evaluation, onClose }: { evaluation: SchemaEvaluation; onClose: () => void }) => {
+    const trials = evaluation.trials ?? [];
+    return (
+        <section className={classes.results} aria-label='Results so far'>
+            <div className={classes.resultsHead}>
+                <h2>Results so far</h2>
+                <span className={classes.dim}>
+                    {trials.filter((trial) => trial.status === 'scored').length} of {trials.length} scored
+                </span>
+                <span className={classes.spacer} />
+                <Button variant='secondary' onPress={onClose}>
+                    Cameras
+                </Button>
+            </div>
+            <table className={classes.resultsGrid}>
+                <thead>
+                    <tr>
+                        <th />
+                        {evaluation.scenes.map((scene, index) => (
+                            <th key={scene.id}>Scene {index + 1}</th>
+                        ))}
+                        <th />
+                    </tr>
+                </thead>
+                <tbody>
+                    {evaluation.models.map((model) => {
+                        const own = trials.filter((trial) => trial.model_id === model.model_id);
+                        const done = own.filter((trial) => trial.status === 'scored');
+                        return (
+                            <tr key={model.model_id}>
+                                <th>
+                                    <SlotSwatch slot={slotOf(evaluation, model.model_id)} /> {model.name}
+                                </th>
+                                {evaluation.scenes.map((scene) => (
+                                    <td key={scene.id}>
+                                        {own
+                                            .filter((trial) => trial.scene_id === scene.id)
+                                            .map((trial) => (
+                                                <span
+                                                    key={trial.index}
+                                                    className={clsx(
+                                                        classes.mark,
+                                                        trial.status !== 'scored'
+                                                            ? classes.todo
+                                                            : trial.result === 'success'
+                                                              ? classes.ok
+                                                              : classes.fail
+                                                    )}
+                                                >
+                                                    {trial.status === 'scored' &&
+                                                        (trial.result === 'success' ? <Checkmark /> : <Close />)}
+                                                </span>
+                                            ))}
+                                    </td>
+                                ))}
+                                <td>
+                                    <ScoreDots
+                                        successes={done.filter((trial) => trial.result === 'success').length}
+                                        n={done.length}
+                                        planned={own.length}
+                                        isFinished={done.length === own.length}
+                                    />
+                                </td>
+                            </tr>
+                        );
+                    })}
+                </tbody>
+            </table>
+        </section>
+    );
+};
+
+/** What the panel says while a stop is unacknowledged: leaving once held, still stopping, ending the session. */
+const StoppingBanner = ({ leave, onEnd }: { leave: LeaveController; onEnd: () => void }) => (
+    <>
+        {leave.leave === 'leaving' && (
+            <div className={classes.banner} data-tone='info' role='status'>
+                Leaving once the arm is held
+            </div>
+        )}
+        {leave.isStuck && leave.leave !== 'ending' && (
+            <div className={classes.banner} data-tone='bad' role='alert'>
+                <span className={classes.bannerText}>
+                    Still stopping
+                    <small>If the arm moves, use its emergency stop</small>
+                </span>
+                <Button variant='negative' onPress={onEnd}>
+                    End session…
+                </Button>
+            </div>
+        )}
+        {leave.leave === 'ending' && (
+            <div className={classes.banner} data-tone='bad' role='status'>
+                Ending session…
+            </div>
+        )}
+    </>
+);
+
+const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
+    const { project_id } = useProjectId();
+    const navigate = useNavigate();
+    const { state, send } = useRuntimeSession();
+    const run = useRun(evaluation);
+    const [isResultsOpen, setResultsOpen] = useState(false);
+    const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
+    const [isFinishing, setIsFinishing] = useState(false);
+    const [isEnding, setIsEnding] = useState(false);
+    const leave = useLeave(evaluation, run);
+    const restPill: ArmPillKind =
+        leave.leave === 'ending'
+            ? 'ending'
+            : leave.isUnknown
+              ? leave.leave === 'leaving'
+                  ? 'checking'
+                  : 'off'
+              : state?.control?.type === 'teleop'
+                ? 'leader'
+                : 'held';
+    const runAgain = $api.useMutation('post', RUN_AGAIN);
+    const guarded = isGuarded(run.phase);
+    const trials = evaluation.trials ?? [];
+    const notRun = trials.filter((trial) => trial.status === 'pending').length;
+    const shown = run.trial ? run.trial.index + 1 : trials.length;
+
+    useEffect(() => {
+        if (guarded) {
+            setResultsOpen(false);
+        }
+    }, [guarded]);
+
+    const { isSimulated, isKnown } = useIsSimulatedRobot();
+    const isRealArm = isKnown && !isSimulated;
+    const readings = useArmReadings();
+    const armJoints = (state?.environment?.joints ?? [])
+        .filter(({ role }) => (role ?? 'arm') === 'arm')
+        .map(({ name }) => name);
+    const isLeaderInControl = state?.control?.type === 'teleop';
+    const fresh = readings.freshFor(isLeaderInControl);
+    // A real arm starts only on a fresh robot reading: a missing reference pose warns, a missing reading blocks.
+    const armReady = state?.environment != null && (!isRealArm || fresh);
+    const [takeoverError, setTakeoverError] = useState<string | null>(null);
+    const [takeOver, setTakeOver] = useState<{ jump: { degrees: number; joint: string } | null } | null>(null);
+    const between = run.phase.kind === 'between';
+    // Armed once per trial in hand: the server hands the arm to the leader within 3° on fresh readings, by itself.
+    const armKey =
+        isRealArm &&
+        between &&
+        !isLeaderInControl &&
+        fresh &&
+        readings.alignment?.comparable &&
+        readings.alignment.unit === 'deg' &&
+        run.trial
+            ? `${run.trial.index}:${run.trial.attempt ?? 0}`
+            : null;
+    useEffect(() => {
+        if (armKey !== null) {
+            void send({ command: 'take_over_when_aligned', within_deg: Math.min(WITHIN_DEG, TAKEOVER_MAX_DEG) });
+        }
+    }, [armKey, send]);
+    const poseOffset =
+        isRealArm && fresh ? poseOffsets(readings.observation, trialScene(evaluation, run.trial), armJoints) : null;
+    const startOffset = poseOffset && poseOffset.length > 0 ? Math.round(Math.abs(poseOffset[0].delta)) : null;
+    const isReady = isReadyToStart(run, armReady);
+    const latest = latestScored(evaluation);
+    const editable =
+        latest?.editable && (run.phase.kind === 'between' || run.phase.kind === 'finished') ? latest : null;
+    const isRunning = run.phase.kind === 'running';
+    const labelKeys =
+        isRunning && run.trial
+            ? Object.fromEntries(
+                  evaluation.labels
+                      .filter((label) => label.key && label.builtin !== 'timeout')
+                      .map((label) => [
+                          (label.key ?? '').toLowerCase(),
+                          () => run.toggleLabel(label.id, !(run.trial?.label_ids ?? []).includes(label.id)),
+                      ])
+              )
+            : {};
+    useRunKeys({
+        // While Results cover the cameras, Space only uncovers them; the next one starts.
+        space: isResultsOpen ? () => setResultsOpen(false) : isReady ? () => void run.startTrial() : undefined,
+        success: isRunning ? () => void run.scoreTrial('success') : undefined,
+        fail: isRunning ? () => void run.scoreTrial('fail') : undefined,
+        stop: isRunning || run.phase.kind === 'starting' ? () => void run.abortTrial() : undefined,
+        edit: editable ? () => setEditing(editable) : undefined,
+        note: editable ? () => setEditing(editable) : undefined,
+        // The operator's word on the scene: never a measurement of the arm's pose.
+        ready: run.phase.kind === 'between' && !isSimulated ? () => run.setSceneReady(!run.sceneReady) : undefined,
+        labels: labelKeys,
+    });
+
+    const onRunAgain = async () => {
+        const draft = await runAgain.mutateAsync({
+            params: { path: { project_id, evaluation_id: evaluation.id ?? '' } },
+        });
+        const handover: SetupLocationState = { sceneSetChange: draft.scene_set };
+        navigate(newEvaluationUrl(project_id, { draftId: draft.id }), { state: handover });
+    };
+
+    return (
+        <>
+            <WorkspaceHeader
+                onBack={() => leave.request(null)}
+                title={evaluation.scene_set_name || evaluation.name}
+                subtitle={formatWhen(evaluationWhen(evaluation))}
+                robot={
+                    <span className={classes.robot}>
+                        <span className={classes.robotDot} data-state={state?.environment ? 'on' : 'off'} aria-hidden />
+                        {state?.environment?.name ?? 'Robot'}
+                    </span>
+                }
+            >
+                <span className={classes.progress} data-testid='trial-progress'>
+                    {run.phase.kind === 'finished' ? (
+                        `${trials.filter((trial) => trial.status === 'scored').length} of ${trials.length} scored`
+                    ) : (
+                        <>
+                            Trial <b>{trialNumber(shown - 1)}</b> / {String(trials.length).padStart(2, '0')}
+                        </>
+                    )}
+                </span>
+                <Button
+                    variant='secondary'
+                    style='outline'
+                    isDisabled={guarded}
+                    aria-pressed={isResultsOpen}
+                    onPress={() => setResultsOpen(!isResultsOpen)}
+                >
+                    <Icon>
+                        <List />
+                    </Icon>
+                    <Text>Results</Text>
+                </Button>
+                <MenuTrigger>
+                    <ActionButton isQuiet aria-label='More'>
+                        <MoreMenu />
+                    </ActionButton>
+                    <Menu
+                        disabledKeys={guarded ? ['leave', 'finish'] : run.phase.kind === 'finished' ? ['finish'] : []}
+                        onAction={(key) => (key === 'leave' ? leave.request(null) : setIsFinishing(true))}
+                    >
+                        <Item key='leave'>Leave, resume later</Item>
+                        <Item key='finish'>Finish early…</Item>
+                    </Menu>
+                </MenuTrigger>
+            </WorkspaceHeader>
+            <main className={classes.body}>
+                <div className={classes.left}>
+                    {isResultsOpen ? (
+                        <ResultsSoFar evaluation={evaluation} onClose={() => setResultsOpen(false)} />
+                    ) : (
+                        <Stage evaluation={evaluation} run={run} />
+                    )}
+                    <Queue evaluation={evaluation} run={run} />
+                </div>
+                <RunPanel
+                    evaluation={evaluation}
+                    run={run}
+                    restPill={restPill}
+                    armReady={armReady}
+                    armSteps={
+                        isRealArm && between ? (
+                            <ArmSteps
+                                scene={trialScene(evaluation, run.trial)}
+                                isLeaderInControl={isLeaderInControl}
+                                onTakeOverNow={(jump) => setTakeOver({ jump })}
+                                onReconnect={() => void send({ command: 'reload_environment' })}
+                                alignment={readings.alignment}
+                                observation={readings.observation}
+                                fresh={fresh}
+                                armJoints={armJoints}
+                                error={takeoverError}
+                            />
+                        ) : undefined
+                    }
+                    startNote={
+                        startOffset !== null && startOffset > WITHIN_DEG
+                            ? `Starts ${startOffset}° from the start pose · recorded`
+                            : null
+                    }
+                    isCovered={isResultsOpen}
+                    onUncover={() => setResultsOpen(false)}
+                    onEdit={setEditing}
+                    onNote={setEditing}
+                    stoppingBanner={<StoppingBanner leave={leave} onEnd={() => setIsEnding(true)} />}
+                    onRunAgain={() => void onRunAgain()}
+                />
+            </main>
+            <DialogContainer onDismiss={() => setEditing(null)}>
+                {editing !== null && (
+                    <TrialEditorDialog evaluation={evaluation} trial={editing} close={() => setEditing(null)} />
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={leave.keepRunning}>
+                {leave.leave === 'confirm' && run.trial !== null && (
+                    <AlertDialog
+                        title={`Stop trial ${trialNumber(run.trial.index)} and leave?`}
+                        variant='warning'
+                        primaryActionLabel='Stop and leave'
+                        cancelLabel='Keep running'
+                        onPrimaryAction={leave.stopAndLeave}
+                        onCancel={leave.keepRunning}
+                    >
+                        {trialModel(evaluation, run.trial)?.name}
+                    </AlertDialog>
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={() => setTakeOver(null)}>
+                {takeOver !== null && (
+                    <AlertDialog
+                        title='Take over now?'
+                        variant='warning'
+                        primaryActionLabel='Take over'
+                        cancelLabel='Cancel'
+                        onPrimaryAction={() =>
+                            void send({ command: 'set_control', control: { type: 'teleop' } as never }).then((ack) =>
+                                // The arm could not be released to the leader (``release_failed``): said on the step.
+                                setTakeoverError(ack.ok ? null : (ack.error?.message ?? 'The arm was not released'))
+                            )
+                        }
+                    >
+                        {jumpText(takeOver.jump)}
+                    </AlertDialog>
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={() => setIsEnding(false)}>
+                {isEnding && (
+                    <AlertDialog
+                        title='End session?'
+                        variant='destructive'
+                        primaryActionLabel='End session'
+                        cancelLabel='Cancel'
+                        onPrimaryAction={() => void leave.endSession()}
+                    >
+                        {`Trial ${run.trial ? trialNumber(run.trial.index) : ''} isn’t saved`}
+                    </AlertDialog>
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={() => setIsFinishing(false)}>
+                {isFinishing && (
+                    <AlertDialog
+                        title='Finish now?'
+                        variant='confirmation'
+                        primaryActionLabel='Finish'
+                        cancelLabel='Cancel'
+                        onPrimaryAction={() => void run.finishEarly()}
+                    >
+                        {notRun === 1 ? '1 trial won’t be run' : `${notRun} trials won’t be run`}
+                    </AlertDialog>
+                )}
+            </DialogContainer>
+        </>
+    );
+};
+
+/** ``/evaluations/:evaluation_id/run``: the evaluation's trials, one at a time, on its robot. */
+export const RunPage = () => {
+    const { project_id } = useProjectId();
+    const evaluation_id = useEvaluationId();
+    const { data: evaluation, error, isPending } = useEvaluation(project_id, evaluation_id, { poll: true });
+    const { setEnvironmentId } = useWorkspaceRobot();
+    const environmentId = evaluation?.environment_id ?? null;
+
+    // The run is on the evaluation's robot: the one the operator picked in setup.
+    useEffect(() => {
+        if (environmentId !== null) {
+            setEnvironmentId(environmentId);
+        }
+    }, [environmentId, setEnvironmentId]);
+
+    if (isPending) {
+        return <Loading mode='inline' />;
+    }
+    if (evaluation === undefined) {
+        return (
+            <>
+                <WorkspaceHeader backHref={paths.project.evaluations.index({ project_id })} title='Evaluation' />
+                {isNotFound(error) || error !== null ? <EvaluationNotFound /> : <Loading mode='inline' />}
+            </>
+        );
+    }
+    return <RunView evaluation={evaluation} />;
+};

@@ -53,6 +53,8 @@ export const NewDatasetForm = ({ project_id, onDone }: NewDatasetFormProps) => {
                     project_id,
                     environment_id: environmentId,
                     default_task: defaultTask,
+                    kind: 'training',
+                    origin: null,
                 },
             });
             onDone(result);

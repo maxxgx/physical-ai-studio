@@ -181,7 +181,7 @@ def _lerobot_mutation(tmp_path: Path) -> tuple[RecordingMutation, Path, Path]:
     cache_dataset = InternalLeRobotDataset(cache)
     cache_dataset.prepare_for_writing = lambda: None  # type: ignore[method-assign]
     cache_dataset.finalize = lambda: None  # type: ignore[method-assign]
-    cache_dataset.save_episode = lambda: None  # type: ignore[method-assign]
+    cache_dataset.save_episode = lambda _kind=None: None  # type: ignore[method-assign]
     mutation = RecordingMutation(InternalLeRobotDataset(source), cache_dataset)
     return mutation, source, cache
 
