@@ -38,6 +38,8 @@ export type SchemaTrainJob = Omit<SchemaJob, 'payload'> & {
 
 interface TrainModelDialogProps {
     baseModel?: SchemaModel;
+    /** The dataset to start from, e.g. an evaluation's recordings ("Train on these…"). */
+    initialDatasetId?: string;
     close: (job: SchemaJob | undefined) => void;
     defaultMaxEpochs?: number;
 }
@@ -60,7 +62,12 @@ const formatSummaryDevice = (target: string, device: SchemaDeviceInfo | null, mo
     return `${target} — ${device.type.toUpperCase()} ${device.index} — ${device.name}${memory}`;
 };
 
-export const TrainModelDialog = ({ baseModel, close, defaultMaxEpochs = 5 }: TrainModelDialogProps) => {
+export const TrainModelDialog = ({
+    baseModel,
+    initialDatasetId,
+    close,
+    defaultMaxEpochs = 5,
+}: TrainModelDialogProps) => {
     const { devices: localDevices } = useTrainingDevices();
     const bestDevice = pickBestDevice(localDevices);
     const { data: remoteTrainers = [] } = $api.useQuery('get', '/api/remote-trainers');
@@ -151,7 +158,9 @@ export const TrainModelDialog = ({ baseModel, close, defaultMaxEpochs = 5 }: Tra
     );
     const { datasets, id: projectId } = useProject();
 
-    const defaultDatasetId = baseModel?.dataset_id ?? (datasets.length === 1 ? datasets[0].id : null) ?? null;
+    const trainable = datasets.filter((dataset) => dataset.kind !== 'model_link');
+    const defaultDatasetId =
+        initialDatasetId ?? baseModel?.dataset_id ?? (trainable.length === 1 ? trainable[0].id : null) ?? null;
     const [selectedDataset, setSelectedDataset] = useState<Key | null>(defaultDatasetId);
     const { data: selectedDatasetEpisodes } = $api.useQuery(
         'get',

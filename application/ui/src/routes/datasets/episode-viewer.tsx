@@ -86,7 +86,7 @@ export const EpisodeViewer = ({ episode, dataset, environment, isPlaceholder = f
                     <Flex gap='size-100' marginBottom='size-100'>
                         <EpisodeTag episode={episode} variant='medium' />
                         <Divider orientation='vertical' size='S' />
-                        {isPlaceholder ? (
+                        {isPlaceholder || dataset.read_only === true ? (
                             <Text>{episode.tasks.join(', ')}</Text>
                         ) : (
                             // A new episode, also of another dataset, starts outside edit mode.

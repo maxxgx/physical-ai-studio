@@ -17,6 +17,7 @@ import { Layout as CamerasLayout } from './routes/cameras/layout';
 import { New as CamerasNew } from './routes/cameras/new';
 import { Index as Datasets } from './routes/datasets/index';
 import { Index as RecordingPage } from './routes/datasets/record/index';
+import { EvaluationRecordingPage, EvaluationRecordingsPage } from './routes/datasets/recordings';
 import { Edit as EnvironmentEdit } from './routes/environments/edit';
 import { Layout as EnvironmentsLayout } from './routes/environments/layout';
 import { New as EnvironmentNew } from './routes/environments/new';
@@ -148,6 +149,18 @@ export const router = createBrowserRouter([
                                 index: true,
                                 loader: datasetsIndexLoader,
                                 element: <Datasets />,
+                            },
+                            {
+                                path: paths.project.datasets.recordings.pattern,
+                                element: <EvaluationRecordingsPage />,
+                            },
+                            {
+                                path: paths.project.datasets.recording.pattern,
+                                element: <EvaluationRecordingPage />,
+                            },
+                            {
+                                path: paths.project.datasets.recordingEpisode.pattern,
+                                element: <EvaluationRecordingPage />,
                             },
                             {
                                 path: paths.project.datasets.show.pattern,

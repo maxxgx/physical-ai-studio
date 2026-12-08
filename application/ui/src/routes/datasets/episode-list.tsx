@@ -35,7 +35,7 @@ export const EpisodeList = ({
     thumbnailCamera,
     isThumbnailCameraLoading = false,
 }: EpisodeListProps) => {
-    const { dataset_id, selectedEpisodes, setSelectedEpisodes } = useDataset();
+    const { dataset, dataset_id, selectedEpisodes, setSelectedEpisodes } = useDataset();
     const sortedEpisodes = useMemo(
         () =>
             [...episodes].sort((a, b) =>
@@ -121,12 +121,14 @@ export const EpisodeList = ({
                                 >
                                     <EpisodeTag episode={episode} variant='small' />
 
-                                    <Checkbox
-                                        isEmphasized
-                                        isSelected={selectedEpisodes.includes(episode.episode_index)}
-                                        onPress={() => toggleSelection(episode.episode_index)}
-                                        UNSAFE_className={classes.episodeCheckbox}
-                                    />
+                                    {dataset.read_only !== true && (
+                                        <Checkbox
+                                            isEmphasized
+                                            isSelected={selectedEpisodes.includes(episode.episode_index)}
+                                            onPress={() => toggleSelection(episode.episode_index)}
+                                            UNSAFE_className={classes.episodeCheckbox}
+                                        />
+                                    )}
                                 </Flex>
                             </View>
                         );

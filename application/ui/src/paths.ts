@@ -38,6 +38,9 @@ export const paths = {
             show: dataset,
             showEpisode: datasetEpisode,
             record: dataset.path('record'),
+            recordings: datasets.path('recordings'),
+            recording: datasets.path('recordings/:dataset_id'),
+            recordingEpisode: datasets.path('recordings/:dataset_id/episodes/:episode_index'),
         },
         robots: {
             index: robots,
