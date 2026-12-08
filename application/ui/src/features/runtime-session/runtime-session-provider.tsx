@@ -17,6 +17,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { fetchClient } from '../../api/client';
 import {
     SchemaAckMessage,
+    SchemaCancelTakeoverCommand,
     SchemaDiscardEpisodeCommand,
     SchemaEnvironmentDraft,
     SchemaEnvironmentOutput,
@@ -35,6 +36,7 @@ import {
     SchemaStateMessage,
     SchemaStatusMessage,
     SchemaStopAutopilotRecordingCommand,
+    SchemaTakeOverWhenAlignedCommand,
     SchemaUnloadDatasetCommand,
     SchemaUnloadEnvironmentCommand,
     SchemaUnloadModelCommand,
@@ -61,7 +63,9 @@ type Command =
     | Omit<SchemaSaveEpisodeCommand, 'request_id'>
     | Omit<SchemaDiscardEpisodeCommand, 'request_id'>
     | Omit<SchemaStartAutopilotRecordingCommand, 'request_id'>
-    | Omit<SchemaStopAutopilotRecordingCommand, 'request_id'>;
+    | Omit<SchemaStopAutopilotRecordingCommand, 'request_id'>
+    | Omit<SchemaTakeOverWhenAlignedCommand, 'request_id'>
+    | Omit<SchemaCancelTakeoverCommand, 'request_id'>;
 
 /** A model export to load: which model, and the backend and device it runs on. */
 export type SessionModelToLoad = Omit<SchemaLoadModelCommand, 'request_id' | 'command'>;

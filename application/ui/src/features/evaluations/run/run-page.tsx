@@ -31,6 +31,7 @@ import { TrialEditorDialog } from '../trial-editor';
 import { newEvaluationUrl } from '../urls';
 import { isNotFound, useEvaluationId } from '../use-evaluation-id';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
+import { ArmSteps, jointName, poseOffsets, useArmReadings, WITHIN_DEG } from './arm-card';
 import { latestScored, RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
 import { ArmPillKind, isReadyToStart, RunPanel, useIsSimulatedRobot } from './run-panel';
 import { LeaveController, useLeave } from './use-leave';
@@ -280,7 +281,7 @@ const StoppingBanner = ({ leave, onEnd }: { leave: LeaveController; onEnd: () =>
 const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const { project_id } = useProjectId();
     const navigate = useNavigate();
-    const { state } = useRuntimeSession();
+    const { state, send } = useRuntimeSession();
     const run = useRun(evaluation);
     const [isResultsOpen, setResultsOpen] = useState(false);
     const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
@@ -309,8 +310,31 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         }
     }, [guarded]);
 
-    const { isSimulated } = useIsSimulatedRobot();
-    const armReady = state?.environment != null;
+    const { isSimulated, isKnown } = useIsSimulatedRobot();
+    const isRealArm = isKnown && !isSimulated;
+    const readings = useArmReadings();
+    const armJoints = (state?.environment?.joints ?? [])
+        .filter(({ role }) => (role ?? 'arm') === 'arm')
+        .map(({ name }) => name);
+    const isLeaderInControl = state?.control?.type === 'teleop';
+    const armReady = state?.environment != null && (!isRealArm || readings.fresh);
+    const [takeOver, setTakeOver] = useState<{ degrees: number; joint: string } | null>(null);
+    const between = run.phase.kind === 'between';
+    // Armed once per trial in hand: the server hands the arm to the leader within 3° on fresh readings, by itself.
+    const armKey =
+        isRealArm && between && !isLeaderInControl && readings.fresh && readings.alignment?.comparable && run.trial
+            ? `${run.trial.index}:${run.trial.attempt ?? 0}`
+            : null;
+    useEffect(() => {
+        if (armKey !== null) {
+            void send({ command: 'take_over_when_aligned', within_deg: WITHIN_DEG });
+        }
+    }, [armKey, send]);
+    const poseOffset =
+        isRealArm && readings.fresh
+            ? poseOffsets(readings.observation, trialScene(evaluation, run.trial), armJoints)
+            : null;
+    const startOffset = poseOffset && poseOffset.length > 0 ? Math.round(Math.abs(poseOffset[0].delta)) : null;
     const isReady = isReadyToStart(run, armReady);
     const latest = latestScored(evaluation);
     const editable =
@@ -407,6 +431,25 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     run={run}
                     restPill={restPill}
                     armReady={armReady}
+                    armSteps={
+                        isRealArm && between ? (
+                            <ArmSteps
+                                scene={trialScene(evaluation, run.trial)}
+                                isLeaderInControl={isLeaderInControl}
+                                onTakeOverNow={setTakeOver}
+                                onReconnect={() => void send({ command: 'reload_environment' })}
+                                alignment={readings.alignment}
+                                observation={readings.observation}
+                                fresh={readings.fresh}
+                                armJoints={armJoints}
+                            />
+                        ) : undefined
+                    }
+                    startNote={
+                        startOffset !== null && startOffset > WITHIN_DEG
+                            ? `Starts ${startOffset}° from the start pose · recorded`
+                            : null
+                    }
                     isCovered={isResultsOpen}
                     onUncover={() => setResultsOpen(false)}
                     onEdit={setEditing}
@@ -431,6 +474,21 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                         onCancel={leave.keepRunning}
                     >
                         {trialModel(evaluation, run.trial)?.name}
+                    </AlertDialog>
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={() => setTakeOver(null)}>
+                {takeOver !== null && (
+                    <AlertDialog
+                        title='Take over now?'
+                        variant='warning'
+                        primaryActionLabel='Take over'
+                        cancelLabel='Cancel'
+                        onPrimaryAction={() =>
+                            void send({ command: 'set_control', control: { type: 'teleop' } as never })
+                        }
+                    >
+                        {`The arm jumps up to ${takeOver.degrees}° (${jointName(takeOver.joint).toLowerCase()})`}
                     </AlertDialog>
                 )}
             </DialogContainer>

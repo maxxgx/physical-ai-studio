@@ -1,0 +1,154 @@
+import { describe, expect, it } from '@rstest/core';
+import { act, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+
+import { SchemaSceneStart, SchemaSessionState } from '../../../api/openapi-spec';
+import {
+    getMockedEvaluation,
+    getMockedEvaluationTrial,
+    getMockedScene,
+} from '../../../test-utils/mocks/mock-evaluation';
+import {
+    getMockedObservation,
+    getMockedSessionEnvironment,
+    getMockedSessionState,
+} from '../../../test-utils/mocks/mock-observation';
+import { renderRunPage } from '../../../test-utils/run-page-harness';
+
+/** The follower stands at 0, 10, 20, 30, 40, 50 (and the gripper at 60) in the mocked observation. */
+const START: SchemaSceneStart = {
+    joints: { shoulder_pan: 2, shoulder_lift: 16, elbow_flex: 21, wrist_flex: 30, wrist_yaw: 40, wrist_roll: 50 },
+};
+
+const evaluationWith = (start: SchemaSceneStart | null) =>
+    getMockedEvaluation({
+        models: [
+            { model_id: 'model-a', backend: 'openvino', device: 'auto', variant: 'original', name: 'pi05 SPS (s26c)' },
+        ],
+        scenes: [getMockedScene({ id: 's1', name: 'Scene 1', photo: 'p1', start })],
+        trials: [getMockedEvaluationTrial({ index: 0, model_id: 'model-a', scene_id: 's1' })],
+    });
+
+const realArm = (control: SchemaSessionState['control'] = null) =>
+    getMockedSessionState({
+        environment: getMockedSessionEnvironment({ name: 'reBot desk (real)', cameras: [] }),
+        model: { model_id: 'model-a', name: 'a', backend: 'openvino', device: 'auto', variant: 'original', tasks: [] },
+        control,
+    });
+
+/** Leader off the follower by these degrees (follower minus leader), the gripper far off too. */
+const LEADER = {
+    shoulder_lift: 14,
+    shoulder_pan: -8,
+    elbow_flex: 5,
+    wrist_flex: 3,
+    wrist_yaw: 1,
+    wrist_roll: 2,
+    gripper: -40,
+};
+
+const render = (start: SchemaSceneStart | null = START, control: SchemaSessionState['control'] = null) => {
+    const view = renderRunPage({ evaluation: evaluationWith(start), state: realArm(control) });
+    const publish = (overrides = {}, deltas: Record<string, number> = LEADER) =>
+        act(() => view.session.observations.publish(getMockedObservation(overrides, deltas)));
+    return { ...view, publish };
+};
+
+const startButton = () => screen.findByRole('button', { name: /^Start trial/ });
+
+describe('Real arm between trials', () => {
+    it('lists the six arm joints by name, largest first, and the gripper never drives the number', async () => {
+        const view = render();
+        view.publish();
+
+        const card = await screen.findByTestId('arm-card');
+        expect(within(card).getByText('Match the leader to the arm')).toBeInTheDocument();
+        expect(within(card).getByTestId('arm-number')).toHaveTextContent('14°');
+        const joints = within(card).getAllByRole('listitem');
+        expect(joints.map((joint) => joint.querySelector('b')?.textContent)).toEqual([
+            'Shoulder',
+            'Base',
+            'Elbow',
+            'Wrist',
+            'Wrist roll',
+            'Wrist yaw',
+        ]);
+        expect(within(card).queryByText('Gripper')).not.toBeInTheDocument();
+        expect(joints[0]).toHaveTextContent('↑');
+        // The server takes over within 3° by itself, armed once for the trial.
+        await waitFor(() =>
+            expect(view.session.sent).toContainEqual({ command: 'take_over_when_aligned', within_deg: 3 })
+        );
+    });
+
+    it('shows no number, no takeover and Reconnect when the readings are stale, and Start waits', async () => {
+        const view = render();
+        view.publish({ alignment: { ...getMockedObservation().alignment, fresh: false } });
+
+        const card = await screen.findByTestId('arm-card');
+        expect(within(card).getByText('No joint readings')).toBeInTheDocument();
+        expect(within(card).getByTestId('arm-number')).toHaveTextContent('—');
+        expect(screen.queryByRole('button', { name: 'Take over now…' })).not.toBeInTheDocument();
+        await userEvent.click(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ }));
+        expect(await startButton()).toBeDisabled();
+        await userEvent.click(within(card).getByRole('button', { name: /Reconnect/ }));
+        expect(view.session.sent).toContainEqual({ command: 'reload_environment' });
+
+        // Fresh again, then nothing for a second: stale.
+        view.publish();
+        expect(await screen.findByText('Match the leader to the arm')).toBeInTheDocument();
+        expect(await screen.findByText('No joint readings', {}, { timeout: 2500 })).toBeInTheDocument();
+    });
+
+    it('says Start pose · Not measured without a saved pose, while Match the leader still shows', async () => {
+        const view = render(null);
+        view.publish();
+
+        expect(await screen.findByText('Match the leader to the arm')).toBeInTheDocument();
+        expect(screen.getByTestId('pose-step')).toHaveTextContent('Start pose · Not measured');
+    });
+
+    it('warns about the start pose without gating Start, and R never certifies the pose', async () => {
+        const view = render(START, { type: 'teleop', hz: 30, grace_s: 3 } as never);
+        view.publish({}, {});
+
+        const pose = await screen.findByTestId('pose-step');
+        expect(pose).toHaveTextContent('Move to start pose');
+        expect(within(pose).getByTestId('arm-number')).toHaveTextContent('6°');
+        expect(screen.getAllByText('Leader in control').length).toBeGreaterThan(0);
+
+        await userEvent.keyboard('r');
+        expect(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ })).toBeChecked();
+        expect(screen.getByTestId('pose-step')).toHaveTextContent('Move to start pose');
+        await waitFor(async () => expect(await startButton()).toBeEnabled());
+        expect(screen.getByTestId('start-note')).toHaveTextContent('Starts 6° from the start pose · recorded');
+
+        await userEvent.click(await startButton());
+        await waitFor(() => expect(view.requests.find(({ path }) => path === 'start 0')).toBeDefined());
+        // Start asks for nothing about the pose: the server measures it.
+        expect(view.requests.find(({ path }) => path === 'start 0')?.body).toEqual({
+            session_id: 'session-1',
+            attempt: 0,
+        });
+    });
+
+    it('names the jump before Take over now, and Cancel (or Space on it) sends nothing', async () => {
+        const view = render();
+        view.publish();
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+
+        const dialog = await screen.findByRole('alertdialog');
+        expect(dialog).toHaveTextContent('The arm jumps up to 14° (shoulder)');
+        within(dialog).getByRole('button', { name: 'Cancel' }).focus();
+        await userEvent.keyboard(' ');
+        await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+        expect(view.session.sent.some(({ command }) => command === 'set_control')).toBe(false);
+        expect(view.requests.some(({ path }) => path.startsWith('start'))).toBe(false);
+
+        await userEvent.click(screen.getByRole('button', { name: 'Take over now…' }));
+        await userEvent.click(
+            within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Take over' })
+        );
+        expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
+    });
+});

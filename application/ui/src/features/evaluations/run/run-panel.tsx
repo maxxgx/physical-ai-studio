@@ -327,6 +327,8 @@ export interface PanelProps {
     onUncover: () => void;
     onEdit: (trial: SchemaEvaluationTrial) => void;
     onNote: (trial: SchemaEvaluationTrial) => void;
+    /** Under Start: how far from the start pose the trial will start (it warns, it doesn't gate). */
+    startNote?: string | null;
     /** Shown while stopping (still stopping, ending the session, leaving once held). */
     stoppingBanner?: ReactNode;
     /** The run again path, for a finished run. */
@@ -546,6 +548,16 @@ export const RunPanel = (panel: PanelProps) => {
                     </button>
                 ),
         };
+        if (ready && panel.startNote && !panel.isCovered) {
+            parts.bottom = (
+                <>
+                    {parts.bottom}
+                    <span className={classes.startWarn} data-testid='start-note'>
+                        {panel.startNote}
+                    </span>
+                </>
+            );
+        }
     } else if (trial !== null) {
         const busy = phase.kind !== 'running';
         const override: ArmPillKind | null = ['checking', 'off', 'ending'].includes(panel.restPill)
