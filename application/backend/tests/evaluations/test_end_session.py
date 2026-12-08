@@ -16,6 +16,10 @@ from tests.runtime_session.fixtures import make_environment
 from .test_runner import _evaluation, _go, _read, _until
 
 
+def read_next(evaluation) -> int | None:
+    return evaluation.next_trial
+
+
 async def _stuck(session) -> asyncio.Task[None]:
     """Hold the session's lock forever, as a hold_and_save stuck on a robot that never answers."""
     taken = asyncio.Event()
@@ -58,12 +62,9 @@ async def test_end_session_frees_a_stuck_stop_and_writes_the_trial_off(
     stored = (await _read(db_factory, seeded, evaluation)).trials[0]
     assert stored.episode_index is None  # No recording
     if stop == "abort":
-        assert (trial.status, stored.status, stored.ended_by, stored.result) == (
-            "stopped",
-            "stopped",
-            "session_closed",
-            None,
-        )
+        # Ended without a result: stopped once, and pending again so Resume runs it.
+        assert (trial.status, stored.status, stored.result, stored.aborts) == ("pending", "pending", None, 1)
+        assert read_next(await _read(db_factory, seeded, evaluation)) == 0
     else:
         assert (stored.status, stored.result) == ("scored", "success")  # the result given stands
     assert runner.live(evaluation.id) is None

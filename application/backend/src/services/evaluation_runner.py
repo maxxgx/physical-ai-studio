@@ -237,31 +237,23 @@ class EvaluationRunner:
         async with self._db() as db:
             service = EvaluationService(db)
             for trial in stale:
-                logger.warning("Evaluation {} trial {} was left running; stopped as lost", evaluation.id, trial.index)
-                await service.trial_stopped(
-                    project_id,
-                    evaluation.id,
-                    trial,
-                    ended_by="session_closed",
-                    episode_index=None,
-                    error="Studio stopped while the trial ran; its episode was not saved.",
+                logger.warning(
+                    "Evaluation {} trial {} was left running; stopped once, it runs again", evaluation.id, trial.index
                 )
+                await service.trial_reset(project_id, evaluation.id, trial)
             return await service.get_evaluation(project_id, evaluation.id)
 
     async def _lost(self, running: _Running, trial: EvaluationTrial) -> None:
-        """The session of a running trial closed: the trial is stopped by ``session_closed``, without an episode."""
+        """The session of a running trial ended (End session, or lost) before a result: the attempt counts as stopped
+        once (``aborts``) and the trial is pending again, so Resume runs it."""
         self._let_go(running)
         async with self._db() as db:
-            await EvaluationService(db).trial_stopped(
-                running.project_id,
-                running.evaluation_id,
-                trial,
-                ended_by="session_closed",
-                episode_index=None,
-                error="The runtime session closed during the trial; its episode was not saved.",
-                held_at=running.held_at,
-            )
-        logger.warning("Evaluation {} trial {}: its session closed; stopped", running.evaluation_id, running.index)
+            await EvaluationService(db).trial_reset(running.project_id, running.evaluation_id, trial)
+        logger.warning(
+            "Evaluation {} trial {}: its session closed; stopped once, it runs again",
+            running.evaluation_id,
+            running.index,
+        )
 
     def _let_go(self, running: _Running) -> None:
         """Forget the trial: no timer, no watcher; its save, if any, finishes on its own."""
@@ -672,11 +664,14 @@ class EvaluationRunner:
                             evaluation.id,
                             trial.index,
                         )
+                if running.ending is None:  # the session ended before the arm held: stopped once, runs again
+                    await service.trial_reset(running.project_id, evaluation.id, trial)
+                    return
                 await service.trial_stopped(
                     running.project_id,
                     evaluation.id,
                     trial,
-                    ended_by="time_limit" if running.ending is not None else "session_closed",
+                    ended_by="time_limit",
                     episode_index=episode_index,
                     error=error,
                     held_at=running.held_at,
