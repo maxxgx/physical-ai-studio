@@ -1,190 +1,196 @@
 import { rs } from '@rstest/core';
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
 import { http } from '../../../api/utils';
 import { server } from '../../../msw-node-setup';
-import { createQueryClient } from '../../../query-client/query-client';
 import {
-    getMockedImportLineage,
     getMockedLineage,
     LINEAGE_MODEL_IDS as ID,
-    IMPORT_PLACEHOLDER_DATASET,
     LINEAGE_EVALUATIONS,
     LINEAGE_MODELS,
-    LONG_NAMES,
 } from '../../../test-utils/mocks/mock-lineage';
 import { render } from '../../../test-utils/render';
-import { evaluationInvalidates } from '../../evaluations/api';
+import { layoutLineage, NODE_HEIGHT, NODE_WIDTH } from './lineage-layout';
 import { LineageView } from './lineage-view';
 
+/** Where the tree draws at 100 % before it is measured (jsdom has no layout): the fit's padding. */
+const ORIGIN = { x: 30, y: 64 };
+
 const mockApi = () => {
-    const asked: (string | null)[] = [];
+    const requests: { path: string; body: unknown }[] = [];
     server.use(
         http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
         http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
-        http.get('/api/projects/{project_id}/models/lineage', ({ request }) => {
-            const evaluationId = new URL(request.url).searchParams.get('scene_set');
-            asked.push(evaluationId);
-            return HttpResponse.json(getMockedLineage(evaluationId));
+        http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
+            HttpResponse.json(getMockedLineage(new URL(request.url).searchParams.get('scene_set')))
+        ),
+        http.put('/api/models/{model_id}/base', async ({ request, params }) => {
+            const body = await request.json();
+            requests.push({ path: `base ${params.model_id}`, body });
+            const node = getMockedLineage().nodes.find((item) => item.model_id === params.model_id);
+            return HttpResponse.json(node as never);
+        }),
+        http.put('/api/models/{model_id}/parent', async ({ request, params }) => {
+            const body = await request.json();
+            requests.push({ path: `parent ${params.model_id}`, body });
+            return HttpResponse.json(LINEAGE_MODELS.find((model) => model.id === params.model_id) as never);
         })
     );
-    return asked;
+    return requests;
 };
 
-const renderView = (onOpen = rs.fn(), queryClient = createQueryClient()) =>
-    render(<LineageView onOpen={onOpen} />, {
+const renderView = (props: { selectedId?: string } = {}) =>
+    render(<LineageView onOpen={rs.fn()} {...props} />, {
         route: '/projects/project-1/models',
         path: '/projects/:project_id/models',
-        queryClient,
     });
+
+/** A point in the middle of ``id``'s node, in the page's coordinates. */
+const centreOf = (id: string) => {
+    const lineage = getMockedLineage();
+    const node = layoutLineage(lineage.nodes, lineage.bases).nodes.get(id);
+    if (node === undefined) {
+        throw new Error(`no node ${id}`);
+    }
+    return { clientX: ORIGIN.x + node.x + NODE_WIDTH / 2, clientY: ORIGIN.y + node.y + NODE_HEIGHT / 2 };
+};
+
+const dragHandle = (from: string, to: string) => {
+    const tree = screen.getByTestId('lineage-tree');
+    fireEvent.pointerDown(screen.getByTestId(`handle-${from}`), { pointerId: 1, ...centreOf(from) });
+    fireEvent.pointerMove(tree, { pointerId: 1, ...centreOf(to) });
+};
 
 describe('LineageView', () => {
-    it('draws the data-mix bar from the episode counts', async () => {
+    afterEach(() => {
+        rs.unstubAllGlobals();
+    });
+
+    it('draws pi05 base above the models that descend from it, assumed until confirmed', async () => {
         mockApi();
         renderView();
-        const node = await screen.findByTestId(`lineage-node-${ID['r17 + real']}`);
-        // 300 sim, 60 real, 40 model, 20 unknown of 420 episodes, over a 76 px bar.
-        const width = (key: string) => Number(within(node).getByTestId(`mix-${key}`).getAttribute('width'));
-        expect(width('sim_teleop')).toBeCloseTo((76 * 300) / 420 - 1, 0);
-        expect(width('real_teleop')).toBeCloseTo((76 * 60) / 420 - 1, 0);
-        expect(width('model')).toBeCloseTo((76 * 40) / 420 - 1, 0);
-        expect(width('unknown')).toBeCloseTo((76 * 20) / 420 - 1, 0);
-        // Only sim demos: one part.
-        const sim = screen.getByTestId(`lineage-node-${ID['sim r20']}`);
-        expect(within(sim).queryByTestId('mix-real_teleop')).not.toBeInTheDocument();
+
+        expect(await screen.findByTestId('lineage-base-lerobot/pi05_base')).toHaveTextContent('pi05 base');
+        // Three roots assumed; real 11-20 hf was confirmed by hand and has no tag.
+        expect(screen.getAllByRole('button', { name: /descends from pi05 base/ })).toHaveLength(3);
+        expect(screen.queryByTestId(`assumed-${ID['real 11-20 hf']}`)).not.toBeInTheDocument();
+        // No mix bar, legend or caption: the composition is in the inspector, in words.
+        expect(screen.queryByTestId('mix-sim_teleop')).not.toBeInTheDocument();
+        expect(screen.queryByText(/Bar:/)).not.toBeInTheDocument();
     });
 
-    it("says a linked dataset has no episodes in the bar's place, and which dataset it is, apart from an unknown mix", async () => {
-        server.use(
-            http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
-            http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
-            http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
-                HttpResponse.json(getMockedImportLineage(new URL(request.url).searchParams.get('scene_set')))
-            )
-        );
-        renderView();
-        const imported = await screen.findByTestId(`lineage-node-${ID['real v2']}`);
-        expect(within(imported).getByTestId('no-episodes')).toHaveTextContent('No episodes inlinked dataset');
-        expect(within(imported).queryByTestId(/^mix-/)).not.toBeInTheDocument();
-        const tip = imported.querySelector('title')?.textContent ?? '';
-        expect(tip).toContain(`linked dataset: ${IMPORT_PLACEHOLDER_DATASET} · imported`);
-        expect(tip).toContain(`data: no episodes in its linked dataset “${IMPORT_PLACEHOLDER_DATASET}”`);
-        expect(imported).toHaveAttribute('aria-label', expect.stringContaining('no episodes in its linked dataset'));
-
-        // Tags it cannot read: the empty track stays, and the tooltip says the composition is unknown.
-        const unknown = screen.getByTestId(`lineage-node-${ID['sim r20']}`);
-        expect(within(unknown).queryByTestId('no-episodes')).not.toBeInTheDocument();
-        expect(unknown.querySelector('title')).toHaveTextContent('data: composition unknown');
-    });
-
-    it('fits long names: a font step smaller first, then cut in the middle, the full name in the tooltip', async () => {
-        server.use(
-            http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
-            http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
-            http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
-                HttpResponse.json(getMockedImportLineage(new URL(request.url).searchParams.get('scene_set')))
-            )
-        );
-        renderView();
-        const nameOf = (id: string) => within(screen.getByTestId(`lineage-node-${id}`)).getByTestId('node-name');
-
-        await screen.findByTestId(`lineage-node-${ID['r17 + dagger']}`);
-        const smaller = nameOf(ID['r17 + dagger']);
-        expect(smaller).toHaveTextContent(LONG_NAMES['r17 + dagger']);
-        expect(smaller).toHaveStyle({ fontSize: '14px' });
-        expect(nameOf(ID['sim r17'])).toHaveStyle({ fontSize: '17px' });
-
-        const cut = nameOf(ID['r17 + real']);
-        expect(cut.textContent).toMatch(/^bucket v2.*….*final\)$/);
-        expect(cut.textContent).not.toBe(LONG_NAMES['r17 + real']);
-        const node = screen.getByTestId(`lineage-node-${ID['r17 + real']}`);
-        expect(node.querySelector('title')).toHaveTextContent(LONG_NAMES['r17 + real']);
-
-        // The edge into an import linked to the placeholder: its whole name, a step smaller, the full one as title.
-        const edge = screen.getByTestId(`edge-label-${ID['real v2']}`);
-        expect(edge.querySelector('text')).toHaveTextContent(IMPORT_PLACEHOLDER_DATASET);
-        expect(edge.querySelector('title')).toHaveTextContent(IMPORT_PLACEHOLDER_DATASET);
-        // A longer dataset name and its steps: the name is cut in the middle, the steps stay whole.
-        const long = screen.getByTestId(`edge-label-${ID['sim r20']}`);
-        expect(long.querySelector('text')?.textContent).toMatch(/^bucket sim.*….* · 16k$/);
-        expect(long.querySelector('title')).toHaveTextContent('bucket sim r20 · held-out seeds 2026-12-05 · 16k');
-    });
-
-    it('opens a clicked model', async () => {
+    it('confirms an assumed base with one click, never as a parent, and undoes it with Undo and Ctrl+Z', async () => {
         const user = userEvent.setup();
-        const onOpen = rs.fn();
-        mockApi();
-        renderView(onOpen);
+        const requests = mockApi();
+        renderView();
 
-        await user.click(await screen.findByTestId(`lineage-node-${ID['real v2']}`));
-        expect(onOpen).toHaveBeenCalledWith(ID['real v2']);
+        await user.click(await screen.findByRole('button', { name: 'Confirm sim r17 descends from pi05 base' }));
+        await waitFor(() => expect(requests).toEqual([{ path: `base ${ID['sim r17']}`, body: { confirmed: true } }]));
+        expect(await screen.findByRole('status')).toHaveTextContent('sim r17 confirmed from pi05 base');
+
+        await user.click(screen.getByRole('button', { name: 'Undo' }));
+        await waitFor(() =>
+            expect(requests.at(-1)).toEqual({ path: `base ${ID['sim r17']}`, body: { confirmed: false } })
+        );
+
+        await user.click(screen.getByRole('button', { name: 'Confirm real demos descends from pi05 base' }));
+        await waitFor(() => expect(requests).toHaveLength(3));
+        await user.keyboard('{Control>}z{/Control}');
+        await waitFor(() =>
+            expect(requests.at(-1)).toEqual({ path: `base ${ID['real demos']}`, body: { confirmed: false } })
+        );
+        expect(requests.some(({ path }) => path.startsWith('parent'))).toBe(false);
     });
 
-    it('offers Set parent on a root and saves the picked parent', async () => {
+    it('reparents by dragging the top handle onto the new parent, and undoes it', async () => {
         const user = userEvent.setup();
-        let body: unknown;
-        mockApi();
-        server.use(
-            http.put('/api/models/{model_id}/parent', async ({ request, params }) => {
-                body = { model_id: params.model_id, ...((await request.json()) as object) };
-                return HttpResponse.json(LINEAGE_MODELS[0]);
+        const requests = mockApi();
+        renderView();
+        await screen.findByTestId(`handle-${ID['real v2']}`);
+
+        dragHandle(ID['real v2'], ID['sim r20']);
+        expect(screen.getByTestId('drop-outcome')).toHaveTextContent('Parent: sim r20');
+        fireEvent.pointerUp(screen.getByTestId('lineage-tree'), { pointerId: 1, ...centreOf(ID['sim r20']) });
+
+        await waitFor(() =>
+            expect(requests).toEqual([{ path: `parent ${ID['real v2']}`, body: { parent_model_id: ID['sim r20'] } }])
+        );
+        await user.click(await screen.findByRole('button', { name: 'Undo' }));
+        await waitFor(() =>
+            expect(requests.at(-1)).toEqual({
+                path: `parent ${ID['real v2']}`,
+                body: { parent_model_id: ID['real demos'] },
             })
         );
+    });
+
+    it('refuses a drop on a descendant ("Would loop") or on another policy, and sends nothing', async () => {
+        const requests = mockApi();
         renderView();
-        await screen.findByTestId(`lineage-node-${ID['real 11-20 hf']}`);
-        expect(screen.getAllByText(/No parent recorded/)).toHaveLength(3);
+        await screen.findByTestId(`handle-${ID['sim r17']}`);
 
-        await user.click(screen.getByRole('button', { name: 'Set parent of real 11-20 hf' }));
-        const dialog = await screen.findByRole('dialog');
-        await user.click(within(dialog).getByRole('option', { name: /^real demos/ }));
-        await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+        dragHandle(ID['sim r17'], ID['r17 + dagger']);
+        expect(screen.getByTestId('drop-outcome')).toHaveTextContent('Would loop');
+        fireEvent.pointerUp(screen.getByTestId('lineage-tree'), { pointerId: 1 });
 
-        await waitFor(() => expect(body).toEqual({ model_id: ID['real 11-20 hf'], parent_model_id: ID['real demos'] }));
+        dragHandle(ID['sim r20'], ID['ACT scratch']);
+        expect(screen.getByTestId('drop-outcome')).toHaveTextContent('Other policy');
+        fireEvent.pointerUp(screen.getByTestId('lineage-tree'), { pointerId: 1 });
+
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(requests).toEqual([]);
+    });
+
+    it("lights the selected family's edges with travelling light, and keeps them still under reduced motion", async () => {
+        mockApi();
+        const { unmount } = renderView({ selectedId: ID['sim r17'] });
+
+        await screen.findByTestId(`edge-${ID['r17 + dagger']}`);
+        expect(screen.getByTestId(`edge-${ID['r17 + dagger']}`)).toHaveAttribute('data-flow', 'true');
+        unmount();
+
+        rs.stubGlobal('matchMedia', (query: string) => ({
+            matches: query.includes('reduce'),
+            media: query,
+            addListener: () => undefined,
+            removeListener: () => undefined,
+            addEventListener: () => undefined,
+            removeEventListener: () => undefined,
+        }));
+        renderView({ selectedId: ID['sim r17'] });
+        await screen.findByTestId(`edge-${ID['r17 + dagger']}`);
+        expect(document.querySelector('[data-flow="true"]')).toBeNull();
+    });
+
+    it('opens an inspector on the selection: its parent, scores by set, and Evaluate vs the parent', async () => {
+        mockApi();
+        renderView({ selectedId: ID['r17 + dagger'] });
+
+        const inspector = await screen.findByRole('complementary', { name: 'r17 + dagger details' });
+        expect(within(inspector).getByRole('button', { name: 'sim r17' })).toBeInTheDocument();
+        expect(within(inspector).getByText('77% sim · 23% runs')).toBeInTheDocument();
+        await waitFor(() => expect(within(inspector).getByText('Desk twin · 30 seeds')).toBeInTheDocument());
+        expect(within(inspector).getByRole('button', { name: 'Evaluate vs sim r17' })).toBeInTheDocument();
     });
 
     it('shows why the lineage did not load, and loads it on Retry', async () => {
         const user = userEvent.setup();
-        mockApi();
         let fail = true;
+        mockApi();
         server.use(
-            http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
+            http.get('/api/projects/{project_id}/models/lineage', () =>
                 fail
-                    ? HttpResponse.json({ message: 'database is locked', error_code: 'boom' } as never, { status: 500 })
-                    : HttpResponse.json(getMockedLineage(new URL(request.url).searchParams.get('scene_set')))
+                    ? (HttpResponse.json({ message: 'boom' } as never, { status: 500 }) as never)
+                    : HttpResponse.json(getMockedLineage())
             )
         );
         renderView();
 
-        expect(await screen.findByText(/The lineage could not be loaded: database is locked/)).toBeInTheDocument();
+        expect(await screen.findByTestId('lineage-error')).toHaveTextContent('boom');
         fail = false;
         await user.click(screen.getByRole('button', { name: 'Retry' }));
-        expect(await screen.findByTestId(`lineage-node-${ID['sim r17']}`)).toBeInTheDocument();
-        expect(screen.queryByTestId('lineage-error')).not.toBeInTheDocument();
-    });
-
-    it('is read again when a trial is scored', async () => {
-        mockApi();
-        const queryClient = createQueryClient();
-        renderView(rs.fn(), queryClient);
-        await screen.findByTestId(`lineage-node-${ID['sim r17']}`);
-        const lineage = () =>
-            queryClient.getQueryCache().findAll({ queryKey: ['get', '/api/projects/{project_id}/models/lineage'] });
-        expect(lineage().length).toBeGreaterThan(0);
-
-        for (const queryKey of evaluationInvalidates('project-1', 'evaluation-real-1113')) {
-            await queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
-        }
-        // Every view of it, whichever evaluation it was scored from.
-        expect(lineage().every((query) => query.state.isInvalidated)).toBe(true);
-    });
-
-    it('calls the bar a composition, not what the model trained on', async () => {
-        mockApi();
-        renderView();
-        await screen.findByTestId(`lineage-node-${ID['sim r17']}`);
-        expect(screen.getByText(/training snapshot \(validation included\) or linked dataset now/)).toBeInTheDocument();
-        expect(screen.getByText(/not what it trained on/)).toBeInTheDocument();
+        expect(await screen.findByTestId('lineage-tree')).toBeInTheDocument();
     });
 });

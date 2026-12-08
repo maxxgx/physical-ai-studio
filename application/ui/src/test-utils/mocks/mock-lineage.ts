@@ -8,7 +8,7 @@ import {
 } from '../../api/openapi-spec';
 import { getMockedModel } from './mock-model';
 
-/** A bucket-sort project: 9 models in 3 generations; three roots, one an import with no parent recorded. */
+/** A bucket-sort project: 8 models in 2 generations under pi05 base, and an ACT model trained from scratch. */
 const PROJECT_ID = 'project-1';
 
 const mix = (sim: number, real: number, model: number, unknown: number, source = 'snapshot'): SchemaDataMix => ({
@@ -25,21 +25,10 @@ type Seed = Omit<SchemaLineageNode, 'score' | 'policy' | 'version' | 'trained_in
 
 const SEEDS: Seed[] = [
     {
-        model_id: '3f6a1c2e-0000-4000-8000-000000000001',
-        name: 'pi05 base',
-        created_at: '2026-11-01T09:00:00Z',
-        parent_model_id: null,
-        dataset_id: 'dataset-sim-r17',
-        dataset_name: 'bucket sim r17',
-        train_steps: null,
-        trained_in_studio: false,
-        data_mix: mix(0, 0, 0, 120, 'dataset'),
-    },
-    {
         model_id: '7b90d4a1-0000-4000-8000-000000000002',
         name: 'sim r17',
         created_at: '2026-11-05T09:00:00Z',
-        parent_model_id: '3f6a1c2e-0000-4000-8000-000000000001',
+        parent_model_id: null,
         dataset_id: 'dataset-sim-r17',
         dataset_name: 'bucket sim r17',
         train_steps: 8000,
@@ -50,7 +39,7 @@ const SEEDS: Seed[] = [
         model_id: 'c41e8f37-0000-4000-8000-000000000003',
         name: 'real demos',
         created_at: '2026-11-06T09:00:00Z',
-        parent_model_id: '3f6a1c2e-0000-4000-8000-000000000001',
+        parent_model_id: null,
         dataset_id: 'dataset-real-1112',
         dataset_name: 'real 11-12',
         train_steps: 4000,
@@ -61,7 +50,7 @@ const SEEDS: Seed[] = [
         model_id: '19d2b6c8-0000-4000-8000-000000000004',
         name: 'sim r20',
         created_at: '2026-11-07T09:00:00Z',
-        parent_model_id: '3f6a1c2e-0000-4000-8000-000000000001',
+        parent_model_id: null,
         dataset_id: 'dataset-sim-r20',
         dataset_name: 'bucket sim r20',
         train_steps: 16000,
@@ -241,7 +230,14 @@ const ancestryOf = (seed: Seed): SchemaLineageNode['ancestry'] => {
         return { kind: 'parent', parent_model_id: seed.parent_model_id };
     }
     if ((seed.policy ?? 'pi05') === 'pi05') {
-        return { kind: 'base', base_id: PI05_BASE.id, confirmed: false, confirmed_at: null };
+        // One root was confirmed by hand; the others are assumed.
+        const confirmed = seed.name === 'real 11-20 hf';
+        return {
+            kind: 'base',
+            base_id: PI05_BASE.id,
+            confirmed,
+            confirmed_at: confirmed ? '2026-12-08T09:00:00Z' : null,
+        };
     }
     return { kind: 'unknown' };
 };

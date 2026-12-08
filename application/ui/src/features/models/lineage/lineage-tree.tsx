@@ -3,14 +3,15 @@ import { KeyboardEvent, PointerEvent, useCallback, useEffect, useLayoutEffect, u
 import { ActionButton, Text } from '@geti-ui/ui';
 import { clsx } from 'clsx';
 
-import { SchemaLineageNode } from '../../../api/openapi-spec';
-import { estimateWidth, fitText } from './fit-text';
+import { SchemaLineageBase, SchemaLineageNode } from '../../../api/openapi-spec';
+import { fitText } from './fit-text';
 import {
-    COLUMN_GAP,
-    edgeWidth,
+    BASE_HEIGHT,
+    descendantsOf,
     familyOf,
     formatSteps,
     layoutLineage,
+    LineageLayout,
     NODE_HEIGHT,
     NODE_WIDTH,
     PILL_HEIGHT,
@@ -19,129 +20,194 @@ import {
 
 import classes from './lineage.module.css';
 
-/** The data-mix bar's parts, in drawing order. */
-export const MIX_PARTS = [
-    { key: 'sim_teleop', label: 'Sim teleop', className: classes.simTeleop },
-    { key: 'real_teleop', label: 'Real teleop', className: classes.realTeleop },
-    { key: 'model', label: 'Model (eval / DAgger)', className: classes.modelDriven },
-    { key: 'unknown', label: 'Unknown', className: classes.unknown },
-] as const;
-
-const BAR_WIDTH = 76;
-const CHIP_WIDTH = 74;
-/** The name's room in a node, and its font sizes: one step smaller before it is cut in the middle. */
-const NAME_WIDTH = NODE_WIDTH - 24;
-const NAME_SIZES = [17, 14];
-/** An edge label's pill at most as wide as a node and its gap allow (siblings' labels never touch), and its fonts. */
-const EDGE_LABEL_WIDTH = NODE_WIDTH + COLUMN_GAP - 8;
-const EDGE_LABEL_PADDING = 14;
-const EDGE_LABEL_SIZES = [11, 10];
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 3;
 const FIT_PADDING = 30;
-/** Room at the top for the zoom buttons and the help line, which float over the tree. */
+/** Room at the top for the zoom buttons, which float over the tree. */
 const FIT_TOP = 64;
+/** A selected model opens at this zoom, on its parent, itself and its children. */
+const FAMILY_ZOOM = 0.92;
 /** Pointer travel, in px, below which a press is a click and not a drag. */
 const CLICK_SLOP = 5;
+/** The reparent handle's radius: a 24 px target at 100 %. */
+export const HANDLE_RADIUS = 12;
+/** At most this many dots in a node's score chip; more read as a fraction only. */
+const NODE_DOTS = 6;
 
-const ROOT_COPY: Record<RootReason, { text: string; action?: string }> = {
-    none: { text: 'No parent recorded', action: 'Set parent' },
-    outside: { text: 'Parent in another project' },
-    loop: { text: 'Parent links loop', action: 'Set parent' },
+const ROOT_REASON: Record<RootReason, string> = {
+    none: 'No parent recorded',
+    outside: 'Parent in another project',
+    loop: 'Parent links loop',
 };
 
-export const scoreText = (node: SchemaLineageNode): string => {
-    const score = node.score;
-    if (!score) {
-        return '—';
-    }
-    if (score.n === 0) {
-        return '0 scored';
-    }
-    return `${score.successes}/${score.n} · ${Math.round((score.successes / score.n) * 100)}%`;
-};
-
-/** The dataset a node is linked to, by name (its id if the project has no such dataset). */
-const linkedDataset = (node: SchemaLineageNode) => node.dataset_name ?? node.dataset_id ?? null;
-
-/** Whether the node's linked dataset has no episodes: nothing recorded there, as imports often are. */
-export const hasNoEpisodes = (node: SchemaLineageNode) => node.data_mix?.total === 0;
-
-const mixText = (node: SchemaLineageNode) => {
-    const mix = node.data_mix;
-    const dataset = linkedDataset(node);
-    if (!mix) {
-        return dataset === null
-            ? 'none: no linked dataset'
-            : `composition unknown: the metadata or episode tags of “${dataset}” cannot be read`;
-    }
-    if (mix.total === 0) {
-        return `no episodes in its linked dataset “${dataset ?? '—'}” (nothing recorded there)`;
-    }
-    return (
-        `${mix.total} episodes in its ${mix.source === 'snapshot' ? 'training snapshot' : 'linked dataset now'}: ` +
-        MIX_PARTS.map((part) => `${part.label.toLowerCase()} ${mix[part.key] ?? 0}`).join(', ')
-    );
-};
-
-/** The edge's label: the child's dataset, cut in the middle if it must be, and its training steps whole. */
-export const edgeLabel = (child: SchemaLineageNode) => {
-    const steps = child.train_steps ? ` · ${formatSteps(child.train_steps)}` : '';
-    const room = EDGE_LABEL_WIDTH - EDGE_LABEL_PADDING;
-    const dataset = child.dataset_name ?? 'no dataset';
-    for (const size of EDGE_LABEL_SIZES) {
-        if (estimateWidth(`${dataset}${steps}`, size, true) <= room) {
-            return { text: `${dataset}${steps}`, fontSize: size, full: `${dataset}${steps}` };
-        }
-    }
-    const fontSize = EDGE_LABEL_SIZES[EDGE_LABEL_SIZES.length - 1];
-    const fitted = fitText(dataset, room - estimateWidth(steps, fontSize, true), [fontSize], true);
-    return { text: `${fitted.text}${steps}`, fontSize, full: `${dataset}${steps}` };
-};
-
-const tooltip = (node: SchemaLineageNode, evaluationName: string | null) =>
-    [
-        `${node.name} · v${node.version} · ${node.policy}`,
-        `id ${node.model_id}`,
-        `linked dataset: ${linkedDataset(node) ?? '—'}${node.train_steps ? ` · ${node.train_steps} steps` : ''}${
-            node.trained_in_studio ? '' : ' · imported'
-        }`,
-        `data: ${mixText(node)}`,
-        evaluationName
-            ? node.score
-                ? `${evaluationName}: ${node.score.successes}/${node.score.n} succeeded`
-                : `${evaluationName}: not in this evaluation`
-            : 'no evaluation selected',
-    ].join('\n');
-
-interface Transform {
+export interface Transform {
     k: number;
     x: number;
     y: number;
 }
 
-interface LineageTreeProps {
-    nodes: SchemaLineageNode[];
-    /** The evaluation the scores come from; null shows every chip as "—". */
-    evaluationName: string | null;
-    selectedId?: string | null;
-    onOpen: (modelId: string) => void;
-    onSetParent: (modelId: string) => void;
+/** Where a dragged model's handle can be dropped. */
+export type DropTarget = { kind: 'model'; id: string } | { kind: 'base'; id: string };
+
+/** What dropping there does: a new parent, nothing (refused, with why), or nothing to change. */
+export interface DropOutcome {
+    label: string;
+    isAllowed: boolean;
 }
 
-export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetParent }: LineageTreeProps) => {
-    const layout = useMemo(() => layoutLineage(nodes), [nodes]);
+/** What dropping ``dragId``'s handle on ``target`` would do. */
+export const dropOutcome = (
+    nodes: SchemaLineageNode[],
+    bases: SchemaLineageBase[],
+    dragId: string,
+    target: DropTarget
+): DropOutcome => {
+    const dragged = nodes.find((node) => node.model_id === dragId);
+    if (dragged === undefined) {
+        return { label: '', isAllowed: false };
+    }
+    if (target.kind === 'base') {
+        const base = bases.find(({ id }) => id === target.id);
+        if (base === undefined || base.policy !== dragged.policy) {
+            return { label: 'Other policy', isAllowed: false };
+        }
+        const already = dragged.ancestry?.kind === 'base' && dragged.ancestry.confirmed === true;
+        return { label: `Parent: ${base.name}`, isAllowed: !already };
+    }
+    const parent = nodes.find((node) => node.model_id === target.id);
+    if (parent === undefined || target.id === dragId) {
+        return { label: '', isAllowed: false };
+    }
+    const models = nodes.map((node) => ({ id: node.model_id, parent_model_id: node.parent_model_id }));
+    if (descendantsOf(models, dragId).has(target.id)) {
+        return { label: 'Would loop', isAllowed: false };
+    }
+    if (parent.policy !== dragged.policy) {
+        return { label: 'Other policy', isAllowed: false };
+    }
+    return { label: `Parent: ${parent.name}`, isAllowed: dragged.parent_model_id !== target.id };
+};
+
+/** The view's room for the tree: its box, less what the inspector covers on the right. */
+const frameOn = (
+    layout: LineageLayout,
+    ids: string[],
+    box: { width: number; height: number },
+    insetRight: number
+): Transform | null => {
+    const positions = ids.flatMap((id) => {
+        const node = layout.nodes.get(id);
+        return node ? [node] : [];
+    });
+    if (positions.length === 0 || box.width === 0) {
+        return null;
+    }
+    const left = Math.min(...positions.map((node) => node.x));
+    const right = Math.max(...positions.map((node) => node.x + NODE_WIDTH));
+    const top = Math.min(...positions.map((node) => node.y));
+    const bottom = Math.max(...positions.map((node) => node.y + NODE_HEIGHT));
+    const room = Math.max(120, box.width - insetRight - 2 * FIT_PADDING);
+    const k = Math.min(FAMILY_ZOOM, room / (right - left), (box.height - FIT_TOP - FIT_PADDING) / (bottom - top));
+    return {
+        k,
+        x: FIT_PADDING + (room - (right - left) * k) / 2 - left * k,
+        y: FIT_TOP + Math.max(0, (box.height - FIT_TOP - FIT_PADDING - (bottom - top) * k) / 2) - top * k,
+    };
+};
+
+/** The selected model's parent, itself and its children: what a selection opens on. */
+export const familyFrame = (layout: LineageLayout, id: string) => [
+    ...(layout.nodes.get(id)?.parentId ? [layout.nodes.get(id)!.parentId!] : []),
+    id,
+    ...(layout.children.get(id) ?? []),
+];
+
+const prefersReducedMotion = () =>
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const scoreLabel = (node: SchemaLineageNode) => (node.score ? `${node.score.successes}/${node.score.n}` : null);
+
+const ScoreChip = ({ node, x, y }: { node: SchemaLineageNode; x: number; y: number }) => {
+    const score = node.score;
+    if (!score) {
+        return null;
+    }
+    const label = `${score.successes}/${score.n}`;
+    const planned = Math.max(score.planned, score.n);
+    const dots = planned <= NODE_DOTS ? planned : 0;
+    const width = 16 + label.length * 8 + dots * 9;
+    const left = x - width;
+    return (
+        <g className={classes.chip} data-testid='score-chip'>
+            <rect x={left} y={y} width={width} height={24} rx={5} />
+            <text x={left + 8} y={y + 16.5}>
+                {label}
+            </text>
+            {Array.from({ length: dots }, (_, index) => (
+                <circle
+                    key={index}
+                    cx={left + 14 + label.length * 8 + index * 9}
+                    cy={y + 12}
+                    r={3.4}
+                    className={
+                        index < score.successes
+                            ? classes.dotSuccess
+                            : index < score.n
+                              ? classes.dotFail
+                              : classes.dotNotRun
+                    }
+                />
+            ))}
+        </g>
+    );
+};
+
+interface LineageTreeProps {
+    nodes: SchemaLineageNode[];
+    bases?: SchemaLineageBase[];
+    selectedId?: string | null;
+    /** A search: models that don't match dim. */
+    query?: string;
+    /** What the inspector covers on the right, kept clear when framing a selection. */
+    insetRight?: number;
+    onSelect: (modelId: string | null) => void;
+    /** One click on an "assumed" tag: the root does descend from its base. */
+    onConfirmBase: (modelId: string) => void;
+    /** A handle dropped on an allowed target. */
+    onReparent: (modelId: string, target: DropTarget) => void;
+}
+
+export const LineageTree = ({
+    nodes,
+    bases = [],
+    selectedId = null,
+    query = '',
+    insetRight = 0,
+    onSelect,
+    onConfirmBase,
+    onReparent,
+}: LineageTreeProps) => {
+    const layout = useMemo(() => layoutLineage(nodes, bases), [nodes, bases]);
     const byId = useMemo(() => new Map(nodes.map((node) => [node.model_id, node])), [nodes]);
     const wrapRef = useRef<HTMLDivElement>(null);
     const [transform, setTransform] = useState<Transform>({ k: 1, x: FIT_PADDING, y: FIT_TOP });
-    const [hovered, setHovered] = useState<string | null>(null);
     const [dragging, setDragging] = useState(false);
-    const drag = useRef<{ id: number; x: number; y: number; moved: number } | null>(null);
+    const [reduceMotion] = useState(prefersReducedMotion);
+    const pan = useRef<{ id: number; x: number; y: number; moved: number } | null>(null);
     const moved = useRef(0);
+    const [reparent, setReparent] = useState<{
+        id: string;
+        x: number;
+        y: number;
+        target: DropTarget | null;
+        outcome: DropOutcome | null;
+    } | null>(null);
 
     const size = () => {
         const box = wrapRef.current?.getBoundingClientRect();
-        return { width: box?.width || 0, height: box?.height || 0 };
+        return { width: box?.width || 0, height: box?.height || 0, left: box?.left || 0, top: box?.top || 0 };
     };
 
     const fit = useCallback(() => {
@@ -153,7 +219,7 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
         const k = Math.min(
             (width - 2 * FIT_PADDING) / layout.width,
             (height - FIT_TOP - FIT_PADDING) / layout.height,
-            1.25
+            1
         );
         setTransform({ k, x: (width - layout.width * k) / 2, y: FIT_TOP });
     }, [layout]);
@@ -165,32 +231,18 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
         });
     }, []);
 
-    const centreOn = useCallback(
-        (id: string) => {
-            const node = layout.nodes.get(id);
-            const { width, height } = size();
-            if (!node || width === 0) {
-                return;
-            }
-            setTransform((current) => {
-                const k = Math.max(current.k, 0.9);
-                return {
-                    k,
-                    x: width / 2 - (node.x + NODE_WIDTH / 2) * k,
-                    y: height / 2 - (node.y + NODE_HEIGHT / 2) * k,
-                };
-            });
-        },
-        [layout]
-    );
-
-    // Fit the whole tree when it first shows and whenever its shape changes; a deep link centres on its model.
+    // Fit the whole tree when it first shows and whenever its shape changes; a selection opens on its family.
     useLayoutEffect(() => {
-        fit();
-        if (selectedId && layout.nodes.has(selectedId)) {
-            centreOn(selectedId);
+        const framed =
+            selectedId && layout.nodes.has(selectedId)
+                ? frameOn(layout, familyFrame(layout, selectedId), size(), insetRight)
+                : null;
+        if (framed) {
+            setTransform(framed);
+        } else {
+            fit();
         }
-        // eslint-disable-next-line react-hooks/exhaustive-deps -- re-fit on a new layout only, not on selection
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- re-frame on a new layout only, not on selection
     }, [layout]);
 
     useEffect(() => {
@@ -211,16 +263,65 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
         return () => wrap.removeEventListener('wheel', onWheel);
     }, [zoomAt]);
 
+    /** The pointer in tree coordinates. */
+    const toTree = (event: { clientX: number; clientY: number }) => {
+        const { left, top } = size();
+        return {
+            x: (event.clientX - left - transform.x) / transform.k,
+            y: (event.clientY - top - transform.y) / transform.k,
+        };
+    };
+
+    const targetAt = (point: { x: number; y: number }): DropTarget | null => {
+        for (const position of layout.nodes.values()) {
+            if (
+                point.x >= position.x &&
+                point.x <= position.x + NODE_WIDTH &&
+                point.y >= position.y &&
+                point.y <= position.y + NODE_HEIGHT
+            ) {
+                return { kind: 'model', id: position.id };
+            }
+        }
+        for (const base of layout.bases) {
+            if (
+                point.x >= base.x &&
+                point.x <= base.x + base.width &&
+                point.y >= base.y &&
+                point.y <= base.y + BASE_HEIGHT
+            ) {
+                return { kind: 'base', id: base.id };
+            }
+        }
+        return null;
+    };
+
     const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-        if ((event.target as Element).closest('button')) {
+        const element = event.target as Element;
+        const handle = element.closest('[data-handle]');
+        if (handle) {
+            const id = handle.getAttribute('data-handle') ?? '';
+            const point = toTree(event);
+            wrapRef.current?.setPointerCapture?.(event.pointerId);
+            setReparent({ id, ...point, target: null, outcome: null });
             return;
         }
-        drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: 0 };
+        if (element.closest('button')) {
+            return;
+        }
+        pan.current = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: 0 };
         moved.current = 0;
     };
 
     const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-        const current = drag.current;
+        if (reparent) {
+            const point = toTree(event);
+            const target = targetAt(point);
+            const outcome = target ? dropOutcome(nodes, bases, reparent.id, target) : null;
+            setReparent({ ...reparent, ...point, target, outcome: outcome?.label ? outcome : null });
+            return;
+        }
+        const current = pan.current;
         if (!current || current.id !== event.pointerId) {
             return;
         }
@@ -231,7 +332,7 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
         if (current.moved < CLICK_SLOP) {
             return;
         }
-        // Captured only once it is a drag, so a plain click still reaches the node under the pointer.
+        // Captured only once it is a drag, so a plain click still reaches the node under the pointer. Lines pan.
         if (!dragging) {
             wrapRef.current?.setPointerCapture?.(event.pointerId);
             setDragging(true);
@@ -242,173 +343,221 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
     };
 
     const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-        if (drag.current?.id === event.pointerId) {
-            drag.current = null;
+        if (reparent) {
+            if (reparent.target && reparent.outcome?.isAllowed) {
+                onReparent(reparent.id, reparent.target);
+            }
+            setReparent(null);
+            moved.current = CLICK_SLOP;
+            return;
+        }
+        if (pan.current?.id === event.pointerId) {
+            pan.current = null;
             setDragging(false);
         }
     };
 
-    const open = (id: string) => {
-        if (moved.current < CLICK_SLOP) {
-            onOpen(id);
-        }
-    };
+    const isClick = () => moved.current < CLICK_SLOP;
 
     const onNodeKey = (event: KeyboardEvent<SVGGElement>, id: string) => {
         if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
-            onOpen(id);
+            onSelect(id);
         }
     };
 
-    const family = hovered ? familyOf(layout, hovered) : null;
-    const on = (id: string) => (family?.has(id) ? classes.on : undefined);
+    // The selected family lights up; light travels parent → child along its edges unless motion is reduced.
+    const family = selectedId && layout.nodes.has(selectedId) ? familyOf(layout, selectedId) : null;
+    const rootOfFamily = family ? layout.roots.find((root) => family.has(root)) : undefined;
+    const needle = query.trim().toLowerCase();
+    const matches = (id: string) => !needle || (byId.get(id)?.name.toLowerCase().includes(needle) ?? false);
     const centre = () => {
         const { width, height } = size();
         return [width / 2, height / 2] as const;
     };
 
     if (nodes.length === 0) {
-        return <div className={classes.empty}>No models in this project yet.</div>;
+        return <div className={classes.empty}>No models yet</div>;
     }
 
     return (
         <div
             ref={wrapRef}
-            className={clsx(classes.wrap, dragging && classes.dragging)}
+            className={clsx(classes.wrap, dragging && classes.dragging, reparent && classes.reparenting)}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
-            onPointerCancel={onPointerUp}
+            onPointerCancel={() => {
+                setReparent(null);
+                pan.current = null;
+                setDragging(false);
+            }}
+            onClick={(event) => {
+                if (event.target === event.currentTarget || (event.target as Element).tagName === 'svg') {
+                    if (isClick()) onSelect(null);
+                }
+            }}
             data-testid='lineage-tree'
         >
             <div className={classes.tools}>
-                <ActionButton aria-label='Zoom in' onPress={() => zoomAt(1.25, ...centre())}>
-                    <Text>+</Text>
-                </ActionButton>
-                <ActionButton aria-label='Zoom out' onPress={() => zoomAt(0.8, ...centre())}>
+                <ActionButton isQuiet aria-label='Zoom out' onPress={() => zoomAt(0.8, ...centre())}>
                     <Text>−</Text>
                 </ActionButton>
-                <ActionButton onPress={fit}>
-                    <Text>Fit</Text>
+                <span className={classes.zoom}>{Math.round(transform.k * 100)}%</span>
+                <ActionButton isQuiet aria-label='Zoom in' onPress={() => zoomAt(1.25, ...centre())}>
+                    <Text>+</Text>
+                </ActionButton>
+                <ActionButton isQuiet aria-label='Fit' onPress={fit}>
+                    <Text>⤢</Text>
                 </ActionButton>
             </div>
-            <div className={classes.help}>
-                drag to pan · scroll to zoom · hover a model for its family · click to open
-            </div>
-            <svg className={clsx(classes.svg, family && classes.hl)} role='img' aria-label='Model lineage tree'>
-                <g transform={`translate(${transform.x.toFixed(1)},${transform.y.toFixed(1)}) scale(${transform.k})`}>
+            <svg
+                className={clsx(classes.svg, family && classes.hl, needle && classes.searching)}
+                role='img'
+                aria-label='Model lineage tree'
+            >
+                <g
+                    data-testid='lineage-canvas'
+                    data-transform={`${transform.k},${transform.x},${transform.y}`}
+                    transform={`translate(${transform.x.toFixed(1)},${transform.y.toFixed(1)}) scale(${transform.k})`}
+                >
+                    {layout.baseLinks.map((link) => {
+                        const child = byId.get(link.childId)!;
+                        const my = (link.y1 + link.y2) / 2;
+                        const lit = family !== null && rootOfFamily === link.childId;
+                        return (
+                            <g key={`base-${link.childId}`}>
+                                <path
+                                    className={clsx(classes.edge, classes.assumed, lit && classes.on)}
+                                    data-flow={lit && !reduceMotion ? 'true' : undefined}
+                                    d={`M${link.x1},${link.y1} C${link.x1},${my} ${link.x2},${my} ${link.x2},${
+                                        link.y2
+                                    }`}
+                                >
+                                    {link.confirmed && <title>Set by hand</title>}
+                                </path>
+                                {!link.confirmed && (
+                                    <g
+                                        className={classes.assumedTag}
+                                        role='button'
+                                        tabIndex={0}
+                                        aria-label={`Confirm ${child.name} descends from ${
+                                            layout.bases.find(({ id }) => id === link.baseId)?.name ?? 'its base'
+                                        }`}
+                                        data-testid={`assumed-${link.childId}`}
+                                        onClick={(event) => {
+                                            event.stopPropagation();
+                                            if (isClick()) onConfirmBase(link.childId);
+                                        }}
+                                        onKeyDown={(event) => {
+                                            if (event.key === 'Enter' || event.key === ' ') {
+                                                event.preventDefault();
+                                                onConfirmBase(link.childId);
+                                            }
+                                        }}
+                                    >
+                                        <title>Click to confirm</title>
+                                        <rect x={link.x2 - 38} y={link.y2 - 36} width={76} height={22} rx={11} />
+                                        <text x={link.x2} y={link.y2 - 20.5} textAnchor='middle'>
+                                            assumed
+                                        </text>
+                                    </g>
+                                )}
+                            </g>
+                        );
+                    })}
+                    {layout.bases.map((base) => (
+                        <g key={base.id} className={classes.base} data-testid={`lineage-base-${base.id}`}>
+                            <title>{base.id}</title>
+                            <rect
+                                x={base.x}
+                                y={base.y}
+                                width={base.width}
+                                height={BASE_HEIGHT}
+                                rx={BASE_HEIGHT / 2}
+                                className={clsx(reparent?.target?.id === base.id && classes.dropTarget)}
+                            />
+                            <circle cx={base.x + 20} cy={base.y + BASE_HEIGHT / 2} r={4} />
+                            <text x={base.x + 32} y={base.y + 26}>
+                                {base.name}
+                            </text>
+                        </g>
+                    ))}
                     {layout.pills.map((pill) => {
-                        const copy = ROOT_COPY[pill.reason];
                         const node = layout.nodes.get(pill.id)!;
                         const centreX = pill.x + NODE_WIDTH / 2;
                         return (
-                            <g key={`pill-${pill.id}`} className={clsx(classes.pill, on(pill.id))}>
+                            <g key={`pill-${pill.id}`} className={classes.pill}>
+                                <title>{ROOT_REASON[pill.reason]}</title>
                                 <path
-                                    className={classes.edge}
-                                    strokeWidth={1.2}
+                                    className={clsx(classes.edge, classes.assumed)}
                                     d={`M${centreX},${pill.y + PILL_HEIGHT} L${centreX},${node.y}`}
                                 />
-                                <rect
-                                    x={pill.x}
-                                    y={pill.y}
-                                    width={NODE_WIDTH}
-                                    height={PILL_HEIGHT}
-                                    rx={PILL_HEIGHT / 2}
-                                />
-                                <text x={centreX} y={pill.y + 18} textAnchor='middle'>
-                                    {copy.text}
-                                    {copy.action && (
-                                        <>
-                                            {' · '}
-                                            <tspan
-                                                className={classes.pillAction}
-                                                role='button'
-                                                aria-label={`Set parent of ${byId.get(pill.id)?.name ?? 'model'}`}
-                                                onClick={(event) => {
-                                                    event.stopPropagation();
-                                                    if (moved.current < CLICK_SLOP) onSetParent(pill.id);
-                                                }}
-                                            >
-                                                {copy.action}
-                                            </tspan>
-                                        </>
-                                    )}
+                                <circle cx={centreX} cy={pill.y + PILL_HEIGHT / 2} r={PILL_HEIGHT / 2} />
+                                <text x={centreX} y={pill.y + 17} textAnchor='middle'>
+                                    ?
                                 </text>
                             </g>
                         );
                     })}
                     {layout.edges.map((edge) => {
-                        const child = byId.get(edge.childId)!;
                         const my = (edge.y1 + edge.y2) / 2;
+                        const lit = family?.has(edge.childId) && family.has(edge.parentId);
                         return (
                             <path
                                 key={`edge-${edge.childId}`}
-                                className={clsx(
-                                    classes.edge,
-                                    child.train_steps == null && classes.edgeUnknownSteps,
-                                    family?.has(edge.childId) && family.has(edge.parentId) && classes.on
-                                )}
-                                strokeWidth={edgeWidth(child.train_steps).toFixed(1)}
+                                className={clsx(classes.edge, lit && classes.on)}
+                                data-flow={lit && !reduceMotion ? 'true' : undefined}
+                                data-testid={`edge-${edge.childId}`}
                                 d={`M${edge.x1},${edge.y1} C${edge.x1},${my} ${edge.x2},${my} ${edge.x2},${edge.y2}`}
                             />
                         );
                     })}
                     {layout.edges.map((edge) => {
-                        const child = byId.get(edge.childId)!;
-                        const label = edgeLabel(child);
-                        const width = estimateWidth(label.text, label.fontSize, true) + EDGE_LABEL_PADDING;
+                        const steps = byId.get(edge.childId)?.train_steps;
+                        if (!steps) {
+                            return null;
+                        }
                         return (
-                            <g
-                                key={`label-${edge.childId}`}
-                                className={clsx(
-                                    classes.edgeLabel,
-                                    family?.has(edge.childId) && family.has(edge.parentId) && classes.on
-                                )}
-                                data-testid={`edge-label-${edge.childId}`}
+                            <text
+                                key={`steps-${edge.childId}`}
+                                className={classes.steps}
+                                x={edge.x2 + 8}
+                                y={(edge.y1 + edge.y2) / 2 + 4}
+                                data-testid={`edge-steps-${edge.childId}`}
                             >
-                                <title>{label.full}</title>
-                                <rect x={edge.x2 - width / 2} y={edge.y2 - 30} width={width} height={18} rx={9} />
-                                <text
-                                    x={edge.x2}
-                                    y={edge.y2 - 17.5}
-                                    textAnchor='middle'
-                                    style={{ fontSize: `${label.fontSize}px` }}
-                                >
-                                    {label.text}
-                                </text>
-                            </g>
+                                {`${formatSteps(steps)} steps`}
+                            </text>
                         );
                     })}
                     {[...layout.nodes.values()].map((position) => {
                         const node = byId.get(position.id)!;
                         const { x, y } = position;
-                        const mix = node.data_mix;
-                        let barX = x + 12;
-                        const total = mix?.total ?? 0;
-                        const name = fitText(node.name, NAME_WIDTH, NAME_SIZES);
+                        const chipRoom = node.score ? 16 + (scoreLabel(node)?.length ?? 0) * 8 + NODE_DOTS * 9 : 0;
+                        const name = fitText(node.name, NODE_WIDTH - 28 - chipRoom, [17, 14]);
+                        const isSelected = selectedId === position.id;
                         return (
                             <g
                                 key={position.id}
                                 className={clsx(
                                     classes.node,
-                                    on(position.id),
-                                    selectedId === position.id && classes.selected
+                                    family?.has(position.id) && classes.on,
+                                    isSelected && classes.selected,
+                                    !matches(position.id) && classes.dim,
+                                    reparent?.target?.id === position.id && classes.dropTarget
                                 )}
                                 data-testid={`lineage-node-${position.id}`}
                                 role='button'
                                 tabIndex={0}
-                                aria-label={`${node.name}, version ${node.version}, score ${scoreText(node)}${
-                                    hasNoEpisodes(node) ? ', no episodes in its linked dataset' : ''
-                                }`}
-                                onMouseEnter={() => setHovered(position.id)}
-                                onMouseLeave={() => setHovered(null)}
-                                onFocus={() => setHovered(position.id)}
-                                onBlur={() => setHovered(null)}
-                                onClick={() => open(position.id)}
+                                aria-pressed={isSelected}
+                                aria-label={`${node.name}${node.score ? `, ${scoreLabel(node)}` : ''}`}
+                                onClick={(event) => {
+                                    event.stopPropagation();
+                                    if (isClick()) onSelect(position.id);
+                                }}
                                 onKeyDown={(event) => onNodeKey(event, position.id)}
                             >
-                                <title>{tooltip(node, evaluationName)}</title>
+                                {name.isCut && <title>{node.name}</title>}
                                 <rect
                                     className={classes.nodeBox}
                                     x={x}
@@ -417,95 +566,50 @@ export const LineageTree = ({ nodes, evaluationName, selectedId, onOpen, onSetPa
                                     height={NODE_HEIGHT}
                                     rx={10}
                                 />
-                                <text className={classes.meta} x={x + 12} y={y + 20}>
-                                    {`${node.policy} · v${node.version}${node.trained_in_studio ? '' : ' · imported'}`}
-                                </text>
                                 <text
                                     className={classes.name}
-                                    x={x + 12}
-                                    y={y + 45}
+                                    x={x + 16}
+                                    y={y + 34}
                                     style={{ fontSize: `${name.fontSize}px` }}
                                     data-testid='node-name'
                                 >
                                     {name.text}
                                 </text>
-                                <text className={classes.id} x={x + 12} y={y + 62}>
-                                    {node.model_id.slice(0, 8)}
-                                </text>
-                                {hasNoEpisodes(node) ? (
-                                    // Not an empty track, which reads as "composition unknown": nothing is recorded.
-                                    <text
-                                        className={classes.noEpisodes}
-                                        x={x + 12}
-                                        y={y + 75.5}
-                                        data-testid='no-episodes'
-                                    >
-                                        <tspan x={x + 12}>No episodes in</tspan>
-                                        <tspan x={x + 12} dy={11}>
-                                            linked dataset
-                                        </tspan>
-                                    </text>
-                                ) : (
-                                    <rect
-                                        className={classes.barTrack}
-                                        x={x + 12}
-                                        y={y + 74}
-                                        width={BAR_WIDTH}
-                                        height={8}
-                                    />
-                                )}
-                                {total > 0 &&
-                                    MIX_PARTS.map((part) => {
-                                        const count = mix?.[part.key] ?? 0;
-                                        if (count === 0) {
-                                            return null;
-                                        }
-                                        const width = (BAR_WIDTH * count) / total;
-                                        const rect = (
-                                            <rect
-                                                key={part.key}
-                                                className={part.className}
-                                                data-testid={`mix-${part.key}`}
-                                                x={barX.toFixed(1)}
-                                                y={y + 74}
-                                                width={Math.max(width - 1, 0.6).toFixed(1)}
-                                                height={8}
-                                            />
-                                        );
-                                        barX += width;
-                                        return rect;
-                                    })}
-                                <rect
-                                    className={classes.chip}
-                                    x={x + NODE_WIDTH - 12 - CHIP_WIDTH}
-                                    y={y + 67}
-                                    width={CHIP_WIDTH}
-                                    height={20}
-                                    rx={4}
+                                <ScoreChip node={node} x={x + NODE_WIDTH - 10} y={y + 16} />
+                                <circle
+                                    className={classes.handle}
+                                    cx={x + NODE_WIDTH / 2}
+                                    cy={y}
+                                    r={HANDLE_RADIUS}
+                                    data-handle={position.id}
+                                    role='button'
+                                    aria-label={`Drag to change the parent of ${node.name}`}
+                                    data-testid={`handle-${position.id}`}
                                 />
-                                {node.score && (
-                                    <rect
-                                        className={classes.chipAccent}
-                                        x={x + NODE_WIDTH - 12 - CHIP_WIDTH}
-                                        y={y + 67}
-                                        width={2.5}
-                                        height={20}
-                                    />
-                                )}
-                                <text
-                                    className={node.score ? classes.chipText : classes.chipEmpty}
-                                    x={x + NODE_WIDTH - 12 - CHIP_WIDTH / 2}
-                                    y={y + 81}
-                                    textAnchor='middle'
-                                    data-testid='score-chip'
-                                >
-                                    {scoreText(node)}
-                                </text>
+                                <circle className={classes.handleDot} cx={x + NODE_WIDTH / 2} cy={y} r={4} />
                             </g>
                         );
                     })}
+                    {reparent && (
+                        <g className={classes.dragLine} pointerEvents='none'>
+                            <path
+                                d={`M${(layout.nodes.get(reparent.id)?.x ?? 0) + NODE_WIDTH / 2},${
+                                    layout.nodes.get(reparent.id)?.y ?? 0
+                                } L${reparent.x},${reparent.y}`}
+                            />
+                        </g>
+                    )}
                 </g>
             </svg>
+            {reparent?.outcome && (
+                <div
+                    className={clsx(classes.outcome, !reparent.outcome.isAllowed && classes.outcomeRefused)}
+                    role='status'
+                    data-testid='drop-outcome'
+                >
+                    {reparent.outcome.label}
+                </div>
+            )}
         </div>
     );
 };

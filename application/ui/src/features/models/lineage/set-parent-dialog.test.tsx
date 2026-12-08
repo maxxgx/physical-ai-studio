@@ -32,7 +32,7 @@ describe('SetParentDialog', () => {
         expect(names).not.toContain('r17 + dagger');
         expect(names).not.toContain('r17 + real');
         expect(names).not.toContain('ACT scratch'); // an ACT model is no parent for a pi05 one
-        expect(names.toSorted()).toEqual(['pi05 base', 'real 11-20 hf', 'real demos', 'real v2', 'sim r20']);
+        expect(names.toSorted()).toEqual(['real 11-20 hf', 'real demos', 'real v2', 'sim r20']);
     });
 
     it('says so when no model of its policy can be the parent, and filters by what is typed', async () => {
@@ -104,18 +104,18 @@ describe('SetParentDialog', () => {
                 HttpResponse.json(
                     {
                         message:
-                            "'real v2' descends from 'pi05 base', so it cannot be its parent: that would make a cycle.",
+                            "'real v2' descends from 'sim r20', so it cannot be its parent: that would make a cycle.",
                         error_code: 'invalid_model_parent',
                     } as never,
                     { status: 400 }
                 )
             )
         );
-        // The list it was opened with is out of date: real v2 is now below pi05 base.
+        // The list it was opened with is out of date: real v2 is now below sim r20.
         const stale = LINEAGE_MODELS.map((model) =>
             model.id === ID['real v2'] ? { ...model, parent_model_id: null } : model
         );
-        render(<SetParentDialog model={byName('pi05 base')} models={stale} close={close} />);
+        render(<SetParentDialog model={byName('sim r20')} models={stale} close={close} />);
         expect(screen.queryByRole('button', { name: 'Clear parent' })).not.toBeInTheDocument();
         expect(screen.getByText(/No parent recorded/)).toBeInTheDocument();
 

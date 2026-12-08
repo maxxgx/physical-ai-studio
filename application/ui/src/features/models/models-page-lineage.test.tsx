@@ -66,18 +66,43 @@ describe('ModelsPage - Lineage', () => {
         rs.unstubAllGlobals();
     });
 
-    it('opens on the Lineage view from a link, and a clicked node opens its row in the List', async () => {
+    it('opens on the Lineage view from a link; a clicked node opens its inspector, which shows it in the List', async () => {
         const user = userEvent.setup();
         mockApi();
         renderPage('?view=lineage');
 
         expect(await screen.findByRole('radio', { name: 'Lineage', checked: true })).toBeInTheDocument();
         await user.click(await screen.findByTestId(`lineage-node-${ID['real v2']}`));
+        const inspector = await screen.findByRole('complementary', { name: 'real v2 details' });
+        await user.click(within(inspector).getByRole('button', { name: 'Show in list' }));
 
         expect(await screen.findByRole('radio', { name: 'List', checked: true })).toBeInTheDocument();
-        // The row of the clicked model is open on its overview: its path from the root.
+        // The row of the model is open on its overview: its path from the root.
         const path = await screen.findByLabelText('Lineage');
         expect(within(path).getByText('real demos')).toBeInTheDocument();
+    });
+
+    it('shares the scene set scores come from between the List and the Lineage (?set=)', async () => {
+        const user = userEvent.setup();
+        const asked: (string | null)[] = [];
+        mockApi();
+        server.use(
+            http.get('/api/projects/{project_id}/models/lineage', ({ request }) => {
+                const set = new URL(request.url).searchParams.get('scene_set');
+                asked.push(set);
+                return HttpResponse.json(getMockedLineage(set));
+            })
+        );
+        renderPage('?set=set-sim');
+
+        await waitFor(() => expect(screen.getByTestId(ID['r17 + dagger'])).toHaveTextContent('30/30'), {
+            timeout: 5000,
+        });
+        await user.click(screen.getByRole('radio', { name: 'Lineage' }));
+        const node = await screen.findByTestId(`lineage-node-${ID['r17 + dagger']}`);
+        expect(within(node).getByTestId('score-chip')).toHaveTextContent('30/30');
+        expect(asked.every((set) => set === 'set-sim')).toBe(true);
+        expect(screen.getByRole('button', { name: /Scores/ })).toHaveTextContent('Desk twin · 30 seeds');
     });
 
     it('deleting a model makes every lineage view stale', async () => {

@@ -1,19 +1,22 @@
 /**
- * Top-down layout of the project's model lineage, as the team's model hub draws it.
+ * Top-down layout of the project's model lineage.
  *
- * A model whose parent is not among the project's models is a root. Each root gets a pill above it that says why it
- * is one: no parent recorded, a parent outside the project, or a parent link that loops back on itself (a loop the
- * server refuses to create, but older rows could hold one). Children sit left to right, oldest first; a parent is
- * centred over its children.
+ * A pretrained base (``pi05 base``) sits centred above the models that descend from it with no recorded parent. Any
+ * other model whose parent is not among the project's models is a root that floats with a "?" above it: no parent
+ * recorded (and no base to assume), a parent outside the project, or parent links that loop. Children sit left to
+ * right, oldest first; a parent is centred over its children.
  */
 
-export const NODE_WIDTH = 176;
-export const NODE_HEIGHT = 92;
-export const COLUMN_GAP = 24;
-export const ROW_GAP = 58;
-/** Room above the first row for the pills over the roots. */
+export const NODE_WIDTH = 190;
+export const NODE_HEIGHT = 56;
+export const COLUMN_GAP = 36;
+export const ROW_GAP = 64;
+/** Room above the first row for the "?" over a floating root. */
 export const ROOT_BAND = 54;
-export const PILL_HEIGHT = 28;
+export const PILL_HEIGHT = 24;
+/** Room above the first row for the base nodes and their "assumed" tags. */
+export const BASE_BAND = 132;
+export const BASE_HEIGHT = 40;
 /** Extra columns between the trees of two roots. */
 const TREE_GAP = 0.25;
 
@@ -23,6 +26,12 @@ export interface LineageInput {
     model_id: string;
     parent_model_id?: string | null;
     created_at?: string | null;
+    ancestry?: { kind?: 'parent' | 'base' | 'unknown'; base_id?: string; confirmed?: boolean } | null;
+}
+
+export interface LineageBaseInput {
+    id: string;
+    name: string;
 }
 
 export interface PositionedNode {
@@ -50,10 +59,33 @@ export interface LineageEdge {
     y2: number;
 }
 
+export interface PositionedBase {
+    id: string;
+    name: string;
+    x: number;
+    y: number;
+    width: number;
+    /** The roots that descend from it, left to right. */
+    roots: string[];
+}
+
+/** The dotted link from a base to a root that descends from it, assumed until confirmed (always a gap). */
+export interface BaseLink {
+    baseId: string;
+    childId: string;
+    confirmed: boolean;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+}
+
 export interface LineageLayout {
     nodes: Map<string, PositionedNode>;
     pills: RootPill[];
     edges: LineageEdge[];
+    bases: PositionedBase[];
+    baseLinks: BaseLink[];
     /** Children by parent id, in drawing order. */
     children: Map<string, string[]>;
     /** Root ids, left to right. */
@@ -67,25 +99,35 @@ const createdAt = (node: LineageInput) => (node.created_at ? Date.parse(node.cre
 const oldestFirst = (a: LineageInput, b: LineageInput) =>
     createdAt(a) - createdAt(b) || a.model_id.localeCompare(b.model_id);
 
-export const columnX = (column: number) => column * (NODE_WIDTH + COLUMN_GAP);
-export const rowY = (depth: number) => ROOT_BAND + depth * (NODE_HEIGHT + ROW_GAP);
+/** A base node's width: its name at 15 px bold plus a dot and padding. */
+export const baseWidth = (name: string) => Math.max(110, Math.round(name.length * 9.6 + 48));
 
-export const layoutLineage = (input: readonly LineageInput[]): LineageLayout => {
+export const columnX = (column: number) => column * (NODE_WIDTH + COLUMN_GAP);
+
+export const layoutLineage = (
+    input: readonly LineageInput[],
+    baseInput: readonly LineageBaseInput[] = []
+): LineageLayout => {
     const byId = new Map(input.map((node) => [node.model_id, node]));
     const sorted = input.toSorted(oldestFirst);
     const children = new Map<string, string[]>();
     const reasons = new Map<string, RootReason>();
+    const baseOf = new Map<string, string>();
+    const knownBases = new Set(baseInput.map(({ id }) => id));
 
     for (const node of sorted) {
         const parent = node.parent_model_id ?? null;
-        if (parent === null) {
-            reasons.set(node.model_id, 'none');
-        } else if (!byId.has(parent)) {
-            reasons.set(node.model_id, 'outside');
-        } else {
+        if (parent !== null && byId.has(parent)) {
             children.set(parent, [...(children.get(parent) ?? []), node.model_id]);
+        } else if (parent === null && node.ancestry?.kind === 'base' && knownBases.has(node.ancestry.base_id ?? '')) {
+            baseOf.set(node.model_id, node.ancestry.base_id ?? '');
+        } else {
+            reasons.set(node.model_id, parent === null ? 'none' : 'outside');
         }
     }
+    const usedBases = baseInput.filter(({ id }) => [...baseOf.values()].includes(id));
+    const top = usedBases.length > 0 ? BASE_BAND : ROOT_BAND;
+    const rowY = (depth: number) => top + depth * (NODE_HEIGHT + ROW_GAP);
 
     const columns = new Map<string, { column: number; depth: number }>();
     const parentOf = new Map<string, string | null>();
@@ -113,6 +155,11 @@ export const layoutLineage = (input: readonly LineageInput[]): LineageLayout => 
         nextColumn += TREE_GAP;
     };
 
+    // Each base's roots together, under it; then the roots that float.
+    for (const base of usedBases) {
+        sorted.filter((node) => baseOf.get(node.model_id) === base.id).forEach((node) => startTree(node.model_id));
+        nextColumn += TREE_GAP;
+    }
     sorted.filter((node) => reasons.has(node.model_id)).forEach((node) => startTree(node.model_id));
     // Whatever no root reaches sits on a loop of parent links: draw each loop from its oldest model.
     for (const node of sorted) {
@@ -135,10 +182,35 @@ export const layoutLineage = (input: readonly LineageInput[]): LineageLayout => 
         nodes.set(id, { id, depth, x: columnX(column), y: rowY(depth), parentId: parentOf.get(id) ?? null });
     }
 
-    const pills = roots.map((id) => {
-        const node = nodes.get(id)!;
-        return { id, reason: reasons.get(id)!, x: node.x, y: node.y - ROOT_BAND };
+    const pills = roots
+        .filter((id) => reasons.has(id))
+        .map((id) => {
+            const node = nodes.get(id)!;
+            return { id, reason: reasons.get(id)!, x: node.x, y: node.y - ROOT_BAND };
+        });
+
+    const bases: PositionedBase[] = usedBases.map((base) => {
+        const own = roots.filter((id) => baseOf.get(id) === base.id);
+        const left = Math.min(...own.map((id) => nodes.get(id)!.x));
+        const right = Math.max(...own.map((id) => nodes.get(id)!.x + NODE_WIDTH));
+        const width = baseWidth(base.name);
+        return { id: base.id, name: base.name, x: (left + right) / 2 - width / 2, y: 0, width, roots: own };
     });
+    const baseLinks: BaseLink[] = bases.flatMap((base) =>
+        base.roots.map((id) => {
+            const node = nodes.get(id)!;
+            const ancestry = byId.get(id)?.ancestry;
+            return {
+                baseId: base.id,
+                childId: id,
+                confirmed: ancestry?.confirmed === true,
+                x1: base.x + base.width / 2,
+                y1: base.y + BASE_HEIGHT,
+                x2: node.x + NODE_WIDTH / 2,
+                y2: node.y,
+            };
+        })
+    );
 
     const edges: LineageEdge[] = [];
     for (const node of nodes.values()) {
@@ -158,7 +230,7 @@ export const layoutLineage = (input: readonly LineageInput[]): LineageLayout => 
 
     const width = Math.max(0, columnX(nextColumn - TREE_GAP) - COLUMN_GAP);
     const height = nodes.size === 0 ? 0 : rowY(maxDepth) + NODE_HEIGHT;
-    return { nodes, pills, edges, children: drawn, roots, width, height };
+    return { nodes, pills, edges, bases, baseLinks, children: drawn, roots, width, height };
 };
 
 /** The model, its ancestors and its descendants: what hovering it lights up. */
@@ -213,7 +285,3 @@ export const formatSteps = (steps: number): string => {
     const thousands = steps / 1000;
     return `${Number.isInteger(thousands) ? thousands : Number(thousands.toFixed(1))}k`;
 };
-
-/** Thicker for more steps, as the hub draws it: 2k steps or fewer is the thinnest line. */
-export const edgeWidth = (steps: number | null | undefined): number =>
-    1.4 + Math.max(0, Math.log2((steps ?? 2000) / 2000)) * 1.1;

@@ -106,19 +106,20 @@ describe('ModelsPage - List', () => {
         mockApi();
         renderPage();
 
-        await select(user, 'pi05 base');
+        await select(user, 'ACT scratch');
         await user.type(screen.getByRole('searchbox', { name: 'Search models' }), 'r17');
         await waitFor(() =>
             expect(screen.queryByRole('checkbox', { name: 'Select real demos' })).not.toBeInTheDocument()
         );
         await user.click(screen.getByRole('checkbox', { name: 'Select all shown' }));
 
-        // sim r17, r17 + dagger and r17 + real; pi05 base stays selected, hidden rows are not added.
+        // sim r17, r17 + dagger and r17 + real; ACT scratch stays selected, hidden rows are not added.
         expect(await screen.findByRole('button', { name: 'Evaluate 4 models' })).toBeInTheDocument();
         await user.clear(screen.getByRole('searchbox', { name: 'Search models' }));
         expect(await screen.findByRole('checkbox', { name: 'Select real demos' })).not.toBeChecked();
         expect(screen.getByRole('checkbox', { name: 'Select sim r20' })).not.toBeChecked();
         expect(screen.getByRole('checkbox', { name: 'Select r17 + real' })).toBeChecked();
+        expect(screen.getByRole('checkbox', { name: 'Select ACT scratch' })).toBeChecked();
     }, 20_000);
 
     it('offers Fine-tune…, Download and Delete in the row menu', async () => {
