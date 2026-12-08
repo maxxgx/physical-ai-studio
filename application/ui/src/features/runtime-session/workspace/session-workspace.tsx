@@ -1,25 +1,7 @@
 import { ReactNode, Suspense, useState } from 'react';
 
-import {
-    ActionButton,
-    Button,
-    Divider,
-    Flex,
-    Grid,
-    Item,
-    Loading,
-    minmax,
-    Picker,
-    Text,
-    Tooltip,
-    TooltipTrigger,
-    View,
-} from '@geti-ui/ui';
-import { ChevronDownLight, ChevronRightSmallLight } from '@geti-ui/ui/icons';
+import { Button, Divider, Flex, Grid, Item, Loading, minmax, Picker, Text, View } from '@geti-ui/ui';
 
-import { EvaluateMain } from '../../evaluations/evaluate-main';
-import { EvaluateMode } from '../../evaluations/evaluate-mode';
-import { EvaluationProvider, useEvaluationContext } from '../../evaluations/evaluation-context';
 import { SessionPartName, useRuntimeSession } from '../runtime-session-provider';
 import { SessionViewer } from '../session-viewer';
 import { InferenceMode } from './inference-mode';
@@ -42,13 +24,11 @@ interface WorkspaceMode {
     panel: ReactNode;
 }
 
-export type ModeKey = 'record' | 'inference' | 'evaluate';
+export type ModeKey = 'record' | 'inference';
 
 const MODES: WorkspaceMode[] = [
     { key: 'record', label: 'Record', needs: ['environment', 'dataset'], panel: <RecordMode /> },
     { key: 'inference', label: 'Inference', needs: ['environment', 'model'], panel: <InferenceMode /> },
-    // Each trial loads its own model and the evaluation's dataset.
-    { key: 'evaluate', label: 'Evaluate', needs: ['environment'], panel: <EvaluateMode /> },
 ];
 
 const ARTICLE: Record<SessionPartName, string> = {
@@ -111,16 +91,13 @@ export const SessionWorkspace = ({ initialMode, cancelHref }: { initialMode: Mod
         <PartControlsProvider>
             {/* Above the mode panels, which unmount on a mode switch: the inference settings outlive them. */}
             <InferenceSettingsProvider>
-                <EvaluationProvider isActive={mode.key === 'evaluate'}>
-                    <WorkspaceLayout mode={mode} onSelectMode={selectMode} cancelHref={cancelHref} />
-                </EvaluationProvider>
+                <WorkspaceLayout mode={mode} onSelectMode={selectMode} cancelHref={cancelHref} />
             </InferenceSettingsProvider>
         </PartControlsProvider>
     );
 };
 
-/** The setup takes a wider side bar than a running mode: it edits scenes and compares models. */
-const SIDEBAR_WIDTH = { default: 'size-4600', setup: 'size-6000' } as const;
+const SIDEBAR_WIDTH = 'size-4600';
 
 const WorkspaceLayout = ({
     mode,
@@ -132,32 +109,24 @@ const WorkspaceLayout = ({
     cancelHref: string;
 }) => {
     const { state, isSettling } = useRuntimeSession();
-    const { isActive, evaluationId } = useEvaluationContext();
-    const isSetup = isActive && evaluationId === null;
-    // While an evaluation runs, what is loaded is the evaluation's business: one line, expandable.
-    const isRunning = isActive && evaluationId !== null;
 
     return (
         <Grid
-            columns={[minmax(0, '1fr'), isSetup ? SIDEBAR_WIDTH.setup : SIDEBAR_WIDTH.default]}
+            columns={[minmax(0, '1fr'), SIDEBAR_WIDTH]}
             gap='size-200'
             height='100%'
             minHeight={0}
             UNSAFE_style={{ gridTemplateRows: minmax(0, '1fr') }}
         >
-            <EvaluateMain>
-                <SessionViewer cancelHref={cancelHref} layout={isActive ? 'focus' : 'row'} />
-            </EvaluateMain>
+            <SessionViewer cancelHref={cancelHref} layout='row' />
             <View backgroundColor='gray-100' padding='size-200' overflow='auto' minHeight={0}>
-                <Flex direction='column' gap={isRunning ? 'size-150' : 'size-200'}>
+                <Flex direction='column' gap='size-200'>
                     <Suspense fallback={<Loading mode='inline' />}>
-                        {isRunning ? <CompactParts /> : <PartsPanel />}
+                        <PartsPanel />
                     </Suspense>
                     <Divider size='S' />
                     <Picker
                         label='Mode'
-                        // Beside the picker while an evaluation runs: the run screen's side bar fits without scrolling.
-                        labelPosition={isRunning ? 'side' : 'top'}
                         width='100%'
                         items={MODES}
                         selectedKey={mode.key}
@@ -192,40 +161,3 @@ const SessionSkeleton = () => (
         </div>
     </div>
 );
-
-/** What is loaded, on one line; expand it for the parts panel and its actions. */
-const CompactParts = () => {
-    const { state } = useRuntimeSession();
-    const [isExpanded, setIsExpanded] = useState(false);
-    // The line names the environment and the model; the evaluation's dataset is the header's, in full on hover.
-    const summary = [state?.environment?.name, state?.model?.name].filter(Boolean).join(' · ');
-    const full = [state?.environment?.name, state?.dataset?.name, state?.model?.name].filter(Boolean).join(' · ');
-
-    return (
-        <Flex direction='column' gap='size-100'>
-            <TooltipTrigger placement='bottom' isDisabled={full === ''}>
-                <ActionButton
-                    isQuiet
-                    aria-expanded={isExpanded}
-                    onPress={() => setIsExpanded(!isExpanded)}
-                    UNSAFE_style={{ justifyContent: 'start', minWidth: 0 }}
-                >
-                    {isExpanded ? <ChevronDownLight /> : <ChevronRightSmallLight />}
-                    <Text
-                        UNSAFE_style={{
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                            textAlign: 'start',
-                            flex: '1 1 auto',
-                        }}
-                    >
-                        State{summary ? ` · ${summary}` : ''}
-                    </Text>
-                </ActionButton>
-                <Tooltip>{full}</Tooltip>
-            </TooltipTrigger>
-            {isExpanded && <PartsPanel />}
-        </Flex>
-    );
-};

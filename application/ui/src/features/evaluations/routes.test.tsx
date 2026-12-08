@@ -21,7 +21,7 @@ rs.mock('../runtime-session/runtime-session-provider', () => ({
 }));
 
 const PROJECT = 'project-1';
-const OTHER = getMockedEvaluation({ id: 'evaluation-other', name: 'Other run' });
+const OTHER = getMockedEvaluation({ id: 'evaluation-other', name: 'Other run', scene_set_name: 'Other run' });
 
 const notFound = () => apiError(404, 'not_found', 'Evaluation not found');
 
@@ -98,8 +98,18 @@ describe('Evaluations routes', () => {
     });
 
     it('opens the newest evaluation from the tab', async () => {
-        const older = getMockedEvaluation({ id: 'e-old', name: 'Older', started_at: '2026-12-04T10:43:00Z' });
-        const newer = getMockedEvaluation({ id: 'e-new', name: 'Newer', started_at: '2026-12-07T21:00:00Z' });
+        const older = getMockedEvaluation({
+            id: 'e-old',
+            name: 'Older',
+            scene_set_name: 'Older',
+            started_at: '2026-12-04T10:43:00Z',
+        });
+        const newer = getMockedEvaluation({
+            id: 'e-new',
+            name: 'Newer',
+            scene_set_name: 'Newer',
+            started_at: '2026-12-07T21:00:00Z',
+        });
         server.use(
             http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json([older, newer])),
             http.get('/api/projects/{project_id}/evaluations/{evaluation_id}', ({ params }) =>

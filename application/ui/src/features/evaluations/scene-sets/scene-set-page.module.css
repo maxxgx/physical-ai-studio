@@ -225,6 +225,8 @@
 .pill {
     display: inline-flex;
     align-items: center;
+    flex: none;
+    white-space: nowrap;
     height: 26px;
     padding: 0 var(--spectrum-global-dimension-size-125);
     border-radius: 13px;

@@ -20,7 +20,7 @@ import { useProjectId } from '../projects/use-project';
 import { errorMessage, evaluationInvalidates } from './api';
 import { LabelChip } from './label-chip';
 import { editableLabels, TrialResult } from './labels';
-import { trialModel, trialNumber, trialScene } from './run/trial-phase';
+import { trialModel, trialNumber, trialScene } from './run/run-model';
 
 import shared from './evaluations.module.css';
 
