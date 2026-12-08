@@ -266,6 +266,7 @@ def test_takeover_commands_are_client_commands(spec) -> None:
     take = _props(spec, "TakeOverWhenAlignedCommand")
     assert _enum(take["command"]) == {"take_over_when_aligned"}
     assert take["within_deg"]["default"] == 3
+    assert take["within_deg"]["maximum"] == 3  # the server never engages wider (review #12)
     assert _enum(_props(spec, "CancelTakeoverCommand")["command"]) == {"cancel_takeover"}
     assert "evaluation_id" in _props(spec, "LoadDatasetCommand")
 

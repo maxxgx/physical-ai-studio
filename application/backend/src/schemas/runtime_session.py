@@ -242,7 +242,7 @@ class TakeOverWhenAlignedCommand(BaseModel):
 
     command: Literal["take_over_when_aligned"] = "take_over_when_aligned"
     request_id: str
-    within_deg: float = Field(3, gt=0, le=30)
+    within_deg: float = Field(3, gt=0, le=3, description="At most 3 degrees: the server never engages wider")
 
 
 class CancelTakeoverCommand(BaseModel):
