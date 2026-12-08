@@ -45,6 +45,7 @@ from internal_datasets.mutations.recording_mutation import (
     UnconfirmedCleanupError,
     UnusedCacheCleanupError,
 )
+from runtime_session.alignment import TakeoverGate, compare
 from runtime_session.autopilot_recording import AutopilotRecording
 from runtime_session.bus import (
     DEADLINE,
@@ -62,6 +63,7 @@ from runtime_session.dataset import COMPONENT as DATASET
 from runtime_session.dataset import Recording, dataset_spec
 from runtime_session.environment import COMPONENT as ENVIRONMENT
 from runtime_session.environment import RELOAD, Environment, describe_environment
+from runtime_session.leader_monitor import LeaderMonitor
 from runtime_session.model import COMPONENT as MODEL
 from runtime_session.model import ProcessModel, model_inputs
 from runtime_session.rerun import RerunObserver
@@ -69,7 +71,9 @@ from runtime_session.slot import Slot
 from runtime_session.store import ACTION, STATE, FeatureSpecMismatchError, Mismatch, Store
 from schemas.model_export import VariantId
 from schemas.runtime_session import (
+    Alignment,
     AutopilotControlConfig,
+    CancelTakeoverCommand,
     CommandDone,
     DiscardEpisodeCommand,
     EpisodeEnded,
@@ -95,6 +99,8 @@ from schemas.runtime_session import (
     StateMessage,
     StatusMessage,
     StopAutopilotRecordingCommand,
+    TakeoverState,
+    TakeOverWhenAlignedCommand,
     TeleopControlConfig,
     UnloadDatasetCommand,
     UnloadEnvironmentCommand,
@@ -271,12 +277,18 @@ class RuntimeSession:
         self._bus: Bus | None = None
         """Hosted for the session's lifetime; its parts join it."""
         self._observer: RerunObserver | None = None
+        self._leader_monitor = LeaderMonitor()
+        """Reads the leader while the follower holds (or a model drives it): never while teleop borrows it."""
+        self._leader_supervisor: asyncio.Task[None] | None = None
+        self._takeover: TakeoverState | None = None
+        self._takeover_task: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> Self:
         self._bus = Bus.host(self.id)
         self._serve_commands(self._bus)
         self._listen(self._bus)
         self._registry.add(self)
+        self._leader_supervisor = asyncio.create_task(self._supervise_leader(), name=f"leader-{self.id}")
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
@@ -293,6 +305,10 @@ class RuntimeSession:
         self.closed.set()
         with anyio.CancelScope(shield=True):
             try:
+                self._disarm_takeover("The session closed.")
+                if self._leader_supervisor is not None:
+                    self._leader_supervisor.cancel()
+                await self._leader_monitor.stop()
                 async with self._lock:
                     await self._stop_autopilot("The session closed.")
                     await self._control.unload()
@@ -337,6 +353,8 @@ class RuntimeSession:
             ),
             "load_model": (LoadModelCommand, self._load_model_command),
             "unload_model": (UnloadModelCommand, lambda _command: self.unload_model()),
+            "take_over_when_aligned": (TakeOverWhenAlignedCommand, self.take_over_when_aligned),
+            "cancel_takeover": (CancelTakeoverCommand, lambda _command: self.cancel_takeover()),
         }
         for name, (model, run) in commands.items():
             bus.serve(command_key(name), model, _as_command(name, run))
@@ -413,6 +431,7 @@ class RuntimeSession:
             dataset=dataset.state() if dataset else None,
             model=model.state() if model else None,
             autopilot_recording=self._autopilot_shown.state if self._autopilot_shown is not None else None,
+            takeover=self._takeover,
         )
 
     def info(self) -> RuntimeSessionInfo:
@@ -627,7 +646,10 @@ class RuntimeSession:
 
     async def _switch_control(self, environment: Environment, config: ControlConfig | None) -> None:
         """Hold the lock. One control at a time, by construction: the old one is joined before the next starts."""
+        self._disarm_takeover(None)
         with self._control_fence.changing():
+            if config is not None and config.type != "model":
+                await self._leader_monitor.stop()  # teleop borrows the leader: no other reader meanwhile
             await self._stop_autopilot("The control was switched.")
             # An episode records one way of driving the follower; a switch mid-episode would mix two.
             await self._stop_recording()
@@ -1210,6 +1232,7 @@ class RuntimeSession:
                 )
             if self._autopilot is not None:
                 raise RuntimeSessionCommandError("Autopilot recording runs.", error_code="autopilot_running")
+            self._disarm_takeover(None)
             model = self._model.value
             expect = command.expect
             if model is None or (model.model.id, model.backend, model.variant, model.device) != (
@@ -1349,6 +1372,118 @@ class RuntimeSession:
         self._background.add(task)  # type: ignore[arg-type]
         task.add_done_callback(self._background.discard)  # type: ignore[arg-type]
         return held
+
+    # The leader while the follower holds: its reading, the alignment, and a takeover once they match
+
+    def leader_reading(self) -> tuple[dict[str, float] | None, float | None]:
+        """The leader's latest joints by name and their age in seconds, while the monitor reads it."""
+        if not self._leader_monitor.running:
+            return None, None
+        return self._leader_monitor.reading()
+
+    def follower_reading(self) -> tuple[dict[str, float] | None, float | None]:
+        """The follower's latest joints by name and their age in seconds."""
+        store = self._store
+        sample = store.read(STATE) if store is not None else None
+        if sample is None:
+            return None, None
+        return sample.named_values(), max(0.0, time.monotonic() - sample.timestamp)
+
+    def alignment(self, within_deg: float | None = None) -> Alignment | None:
+        """The leader against the follower, on the environment's joints; ``None`` without both readings."""
+        loaded = self._environment.value
+        if loaded is None:
+            return None
+        follower, follower_age = self.follower_reading()
+        leader, leader_age = self.leader_reading()
+        within = within_deg if within_deg is not None else (self._takeover.within_deg if self._takeover else 3.0)
+        return compare(
+            loaded.environment.description.joints, follower, follower_age, leader, leader_age, within_deg=within
+        )
+
+    async def _supervise_leader(self) -> None:
+        """Keep the leader monitor running exactly while no teleop or autopilot control borrows the leader."""
+        while not self.closed.is_set():
+            try:
+                leader = self.leader
+                control = self._control.value
+                free = control is None or isinstance(control.config, ModelControlConfig)
+                loaded = self._environment.value
+                usable = leader is not None and loaded is not None and not loaded.environment.description.autopilot
+                if usable and free and not self._control_fence.active and self._autopilot is None:
+                    if self._leader_monitor.running and self._leader_monitor_leader is not leader:
+                        await self._leader_monitor.stop()
+                    self._leader_monitor.start(cast("Robot", leader))
+                    self._leader_monitor_leader = leader
+                elif self._leader_monitor.running and not (usable and free):
+                    await self._leader_monitor.stop()
+            except Exception:
+                logger.exception("Session {}: supervising the leader monitor failed", self.id)
+            await asyncio.sleep(0.1)
+
+    _leader_monitor_leader: object = None
+
+    async def take_over_when_aligned(self, command: TakeOverWhenAlignedCommand) -> None:
+        """Arm the takeover: teleop engages once every arm joint is within ``within_deg`` for 300 ms, on fresh
+        readings. Engaging shows as teleop control with ``takeover`` back to ``None``.
+
+        Raises:
+            RuntimeSessionCommandError: ``no_leader``, ``not_held``, ``readings_stale`` or ``not_comparable``.
+        """
+        async with self._lock:
+            loaded = self._environment.require("Load an environment first.")
+            if loaded.environment.description.leader is None or self.leader is None:
+                raise RuntimeSessionCommandError("The environment has no leader arm.", error_code="no_leader")
+            if self._control.value is not None or self._autopilot is not None:
+                raise RuntimeSessionCommandError("Something drives the arm; hold it first.", error_code="not_held")
+            alignment = self.alignment(command.within_deg)
+            if alignment is None or not alignment.fresh:
+                raise RuntimeSessionCommandError(
+                    "No fresh readings of the leader and the arm.", error_code="readings_stale"
+                )
+            if not alignment.comparable:
+                raise RuntimeSessionCommandError(
+                    "The leader's joints cannot be compared with the arm's (other joints, or not in degrees): "
+                    "take over by hand.",
+                    error_code="not_comparable",
+                )
+            self._disarm_takeover(None)
+            self._takeover = TakeoverState(within_deg=command.within_deg, since=datetime.datetime.now(tz=datetime.UTC))
+            self._takeover_task = asyncio.create_task(
+                self._watch_takeover(TakeoverGate(command.within_deg)), name=f"takeover-{self.id}"
+            )
+        logger.info("Session {}: takeover armed within {} deg", self.id, command.within_deg)
+        self._emit(StateMessage(data=self.state()))
+
+    async def cancel_takeover(self) -> None:
+        """Disarm the takeover; the follower stays held."""
+        self._disarm_takeover("cancelled")
+
+    def _disarm_takeover(self, reason: str | None) -> None:
+        task, self._takeover_task = self._takeover_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        if self._takeover is not None:
+            self._takeover = None
+            if reason is not None:
+                logger.info("Session {}: takeover disarmed ({})", self.id, reason)
+            self._emit(StateMessage(data=self.state()))
+
+    async def _watch_takeover(self, gate: TakeoverGate) -> None:
+        while self._takeover is not None:
+            decision = gate.step(self.alignment(gate.within_deg))
+            if decision.startswith("disarm"):
+                self._disarm_takeover(decision.partition(":")[2])
+                return
+            if decision == "engage":
+                logger.info("Session {}: the leader matches the arm; teleop takes over", self.id)
+                try:
+                    await self.set_control(TeleopControlConfig())  # disarms it
+                except Exception:
+                    logger.exception("Session {}: the takeover could not start teleop", self.id)
+                    self._disarm_takeover("teleop failed")
+                return
+            await asyncio.sleep(0.05)
 
     async def _discard_started_episode(self, command: StartEpisodeCommand, token: str | None) -> None:
         """Discard the episode the start with ``token`` opened, only if it is still the open one."""

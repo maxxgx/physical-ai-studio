@@ -10,6 +10,7 @@ and the store is sampled at ``hz`` into one binary observation per tick. See
 """
 
 import asyncio
+import time
 from collections.abc import Callable
 from typing import Annotated, Any
 from uuid import UUID
@@ -214,6 +215,7 @@ async def _sample_store(websocket: WebSocket, session: RuntimeSession, hz: float
 
     rate = Rate(hz, name=f"session-sampler-{session.id}")
     sent: dict[str, float] = {}
+    last_sent = 0.0
     while True:
         store = session.store
         if store is None:
@@ -226,7 +228,10 @@ async def _sample_store(websocket: WebSocket, session: RuntimeSession, hz: float
                 for key in store.spec.observations
                 if (frame := store.read_observation(key)) is not None and frame.timestamp != sent.get(key)
             }
-            if frames or (joints_at is not None and joints_at != sent.get(STATE)):
+            # Joints or frames that are new, and a heartbeat at least every HEARTBEAT_S: ages and the alignment
+            # keep moving while nothing new arrives (a stale reading shows as one).
+            due = time.monotonic() - last_sent >= HEARTBEAT_S
+            if frames or (joints_at is not None and joints_at != sent.get(STATE)) or due:
                 jpegs = await asyncio.gather(
                     *(asyncio.to_thread(encode_jpeg_rgb, frame.value) for frame in frames.values())
                 )
@@ -238,12 +243,29 @@ async def _sample_store(websocket: WebSocket, session: RuntimeSession, hz: float
                         ObservationFrame(key=key, timestamp=frame.timestamp, size=len(jpeg))
                         for (key, frame), jpeg in zip(frames.items(), jpegs, strict=True)
                     ],
+                    **_readings(session, state),
                 )
                 await websocket.send_bytes(observation_message(header, jpegs))
+                last_sent = time.monotonic()
                 if joints_at is not None:
                     sent[STATE] = joints_at
                 sent.update((key, frame.timestamp) for key, frame in frames.items())
         await rate.sleep()
+
+
+HEARTBEAT_S = 0.5
+"""An observation goes out at least this often, new data or not."""
+
+
+def _readings(session: RuntimeSession, state: Sample | None) -> dict[str, Any]:
+    """The follower's age, the leader's reading and the alignment, for the observation header."""
+    leader, leader_age = session.leader_reading()
+    return {
+        "state_age_s": round(max(0.0, time.monotonic() - state.timestamp), 3) if state is not None else None,
+        "leader": leader,
+        "leader_age_s": round(leader_age, 3) if leader_age is not None else None,
+        "alignment": session.alignment(),
+    }
 
 
 def observation_message(header: ObservationMessage, jpegs: list[bytes]) -> bytes:
