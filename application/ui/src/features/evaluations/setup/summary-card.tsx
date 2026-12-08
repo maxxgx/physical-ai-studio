@@ -141,6 +141,7 @@ export const SummaryCard = ({
     sceneCount,
     update,
     why,
+    notice = null,
     isStarting,
     onStart,
     runSettings,
@@ -153,6 +154,8 @@ export const SummaryCard = ({
     update: (change: (body: DraftBody) => DraftBody) => void;
     /** Why Start is off, or ``null``. */
     why: string | null;
+    /** Why the last save or Start failed, beside Start (which stays on: it saves again first). */
+    notice?: string | null;
     isStarting: boolean;
     onStart: () => void;
     /** Run again: the control loop the copied run used. */
@@ -276,6 +279,11 @@ export const SummaryCard = ({
                     <Tooltip>{why ?? ''}</Tooltip>
                 </TooltipTrigger>
                 {why !== null && <span className={classes.why}>{why}</span>}
+                {notice && (
+                    <span className={classes.problem} role='alert'>
+                        {notice}
+                    </span>
+                )}
             </div>
         </aside>
     );

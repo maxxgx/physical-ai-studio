@@ -312,4 +312,43 @@ describe('SetupPage', () => {
         expect(screen.getByRole('button', { name: '7 more' })).toBeInTheDocument();
         expect(within(screen.getByLabelText('Total')).getByText('20')).toBeInTheDocument();
     });
+
+    it('never starts an older draft: a failed save stays unsaved, shows beside Start, and Start saves it first', async () => {
+        let failing = true;
+        server.use(
+            http.put('/api/projects/{project_id}/evaluation-drafts/{draft_id}', async ({ params, request }) => {
+                const body = (await request.json()) as SchemaEvaluationDraftBody;
+                puts.push({ id: String(params.draft_id), body });
+                if (failing) {
+                    return apiError(500, 'db', 'Database is locked');
+                }
+                saved[params.draft_id] = draftFromPut(String(params.draft_id), body);
+                return HttpResponse.json(saved[params.draft_id]);
+            })
+        );
+        saved['draft-robot'] = getMockedDraft({
+            id: 'draft-robot',
+            body: getMockedDraftBody({
+                models: [{ model_id: 'model-a', backend: 'openvino', variant: 'original', device: null }],
+                scenes: { source: 'set', scene_set_id: 'set-1' },
+                environment_id: 'env-real',
+            }),
+        });
+        renderSetup(newEvaluationUrl(PROJECT, { draftId: 'draft-robot' }));
+        await pick(/Robot/, 'reBot desk twin (sim)');
+        await waitFor(() => expect(puts).toHaveLength(1));
+        expect(await screen.findByRole('alert')).toHaveTextContent('Not saved · Database is locked');
+
+        // Start saves the edit again first; while the server refuses it, nothing starts.
+        await userEvent.click(screen.getByRole('button', { name: 'Start evaluation' }));
+        await waitFor(() => expect(puts).toHaveLength(2));
+        expect(starts).toEqual([]);
+        expect(screen.getByTestId('location').textContent).toContain('evaluations/new');
+
+        failing = false;
+        await userEvent.click(screen.getByRole('button', { name: 'Start evaluation' }));
+        await waitFor(() => expect(starts).toEqual(['draft-robot']));
+        expect(puts.at(-1)?.body.environment_id).toBe('env-sim');
+        expect(saved['draft-robot'].body.environment_id).toBe('env-sim');
+    });
 });

@@ -136,7 +136,7 @@ const DraftEditor = ({
     const { project_id } = useProjectId();
     const navigate = useNavigate();
     const location = useLocation();
-    const { body, problems, update, flush, setProblems } = draft;
+    const { body, problems, update, flush, setProblems, saveError } = draft;
     const { data: environments = [] } = $api.useQuery('get', '/api/projects/{project_id}/environments', {
         params: { path: { project_id } },
     });
@@ -165,7 +165,9 @@ const DraftEditor = ({
         }
     }, [savedSet, search, setSearch, update]);
     const [startError, setStartError] = useState<string | null>(null);
-    const why = whyNotStartable(body, models, scenes.length) ?? startError;
+    const why = whyNotStartable(body, models, scenes.length);
+    // Beside Start, briefly: why the last save or Start failed. Start stays pressable: it saves again first.
+    const notice = why === null ? (saveError !== null ? `Not saved · ${saveError}` : startError) : null;
     const newestFirst = useMemo(
         () => evaluations.toSorted((a, b) => (evaluationWhen(b) ?? '').localeCompare(evaluationWhen(a) ?? '')),
         [evaluations]
@@ -179,7 +181,12 @@ const DraftEditor = ({
         starting.current = true;
         setStartError(null);
         try {
-            await flush();
+            // Start only the setup on screen: an edit the server has not acknowledged would start an older draft.
+            if (!(await flush())) {
+                setStartError('Not saved yet · try again');
+                starting.current = false;
+                return;
+            }
             const evaluation = await start.mutateAsync({ params: { path: { project_id, draft_id: draftId } } });
             navigate(paths.project.evaluations.run({ project_id, evaluation_id: evaluation.id ?? '' }));
         } catch (error) {
@@ -215,6 +222,7 @@ const DraftEditor = ({
                 sceneCount={scenes.length}
                 update={update}
                 why={why}
+                notice={notice}
                 isStarting={start.isPending}
                 onStart={() => void onStart()}
                 runSettings={<RunSettings body={body} from={copied} />}
