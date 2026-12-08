@@ -562,6 +562,12 @@ class StartModelEpisodeCommand(BaseModel):
     task: str
     control: ModelControlConfig
     expect: ExpectedModel
+    follower_id: UUID | None = None
+    """The robot this run drives: refused under the lock unless it is the loaded follower."""
+    environment_generation: int | None = None
+    """The environment load the runner checked: refused if another was loaded since."""
+    deadline: float | None = None
+    """``time.monotonic()`` after which nothing may start: the lock wait and both halves count against it."""
 
 
 class ModelEpisodeStarted(BaseModel):

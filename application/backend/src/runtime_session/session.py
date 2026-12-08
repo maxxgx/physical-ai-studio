@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import math
 import time
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
@@ -46,7 +47,7 @@ from internal_datasets.mutations.recording_mutation import (
     UnconfirmedCleanupError,
     UnusedCacheCleanupError,
 )
-from runtime_session.alignment import TakeoverGate, compare
+from runtime_session.alignment import FRESH_S, TakeoverGate, compare
 from runtime_session.autopilot_recording import AutopilotRecording
 from runtime_session.bus import (
     DEADLINE,
@@ -144,6 +145,9 @@ _RELEASE_S = 10.0
 
 _PARK_S = RobotWorker.stop_timeout_s + 5.0
 """How long a load waits for a closing session that holds one of its robots, which may park first."""
+
+_START_ENDED = frozenset({"start_cancelled", "start_expired"})
+"""Refusals of a Start that the runner treats as "never handed over"."""
 
 _HOLD_ASK_S = 2.0
 
@@ -297,14 +301,14 @@ class RuntimeSession:
         self._bus: Bus | None = None
         """Hosted for the session's lifetime; its parts join it."""
         self._observer: RerunObserver | None = None
-        self._leader_monitor = LeaderMonitor()
-        """Reads the leader while the follower holds (or a model drives it): never while teleop borrows it."""
+        self._leader_monitor = LeaderMonitor()  # reads the leader while held or model-driven, never under teleop
         self._leader_supervisor: asyncio.Task[None] | None = None
         self._takeover: TakeoverState | None = None
         self._takeover_task: asyncio.Task[None] | None = None
         self._teardown_task: asyncio.Task[None] | None = None
         self._force = asyncio.Event()  # End session: the teardown stops waiting for the lock
         self._model_loading = asyncio.Lock()  # model loads queue here, holding the session's lock only briefly
+        self._cancelled_starts: set[str] = set()  # Starts stopped before they handed over, by episode id
 
     async def __aenter__(self) -> Self:
         self._bus = Bus.host(self.id)
@@ -1362,9 +1366,16 @@ class RuntimeSession:
                 ``environment_failed``, ``autopilot_running``; ``episode_start_failed`` or ``control_start_failed``
                 (the half that failed; nothing is left open and nothing drives).
         """
-        async with self._lock:
+        async with self._locked_until(command.deadline, command.episode_id):
             loaded = self._environment.require("Load an environment first.")
             environment = loaded.environment
+            if (command.follower_id is not None and loaded.state.robot_id != command.follower_id) or (
+                command.environment_generation is not None and command.environment_generation != self._generation
+            ):
+                raise RuntimeSessionCommandError(
+                    "Another robot or environment is loaded than the one this run checked; prepare it again.",
+                    error_code="environment_mismatch",
+                )
             if environment.failure is not None:
                 raise RuntimeSessionCommandError(
                     f"The environment failed ({environment.failure}). Reload it first.",
@@ -1372,6 +1383,7 @@ class RuntimeSession:
                 )
             if self._autopilot is not None:
                 raise RuntimeSessionCommandError("Autopilot recording runs.", error_code="autopilot_running")
+            self._check_follower_reading()
             self._disarm_takeover(None)
             model = self._model.value
             expect = command.expect
@@ -1397,12 +1409,18 @@ class RuntimeSession:
                     _hold(environment.store)
                     token = await self._open_model_episode(command)
                     try:
+                        # The last moment to give up: nothing drives yet. An expired or cancelled Start never
+                        # hands over (the episode it opened is discarded, the arm stays held).
+                        self._check_start_alive(command)
                         await self._control.load(self._watched_control(command.control, environment))
+                        self._check_start_alive(command)
                     except Exception as error:
                         await self._control.unload()
                         _hold(environment.store)
                         start = StartEpisodeCommand(request_id="", task=command.task, dataset_id=command.dataset_id)
                         await self._discard_started_episode(start, token)
+                        if isinstance(error, RuntimeSessionCommandError) and error.error_code in _START_ENDED:
+                            raise
                         raise RuntimeSessionCommandError(
                             f"The model could not take over: {error}", error_code="control_start_failed"
                         ) from error
@@ -1411,6 +1429,68 @@ class RuntimeSession:
             acked = datetime.datetime.now(tz=datetime.UTC)
             logger.info("Session {} started model episode {}: {}", self.id, command.episode_id, command.task)
             return ModelEpisodeStarted(start_token=token, control_acked_at=acked, model=model.state())
+
+    def cancel_start(self, token: str) -> None:
+        """Stop during Start: the Start with this token (its episode id) never hands the follower to the model."""
+        self._cancelled_starts.add(token)
+
+    def _check_start_alive(self, command: StartModelEpisodeCommand) -> None:
+        """Raises: RuntimeSessionCommandError: ``start_cancelled`` or ``start_expired``."""
+        if command.episode_id in self._cancelled_starts:
+            raise RuntimeSessionCommandError("The Start was stopped.", error_code="start_cancelled")
+        if command.deadline is not None and time.monotonic() > command.deadline:
+            raise RuntimeSessionCommandError("The Start expired.", error_code="start_expired")
+
+    def _check_follower_reading(self) -> None:
+        """A model takes over only from a present, finite, fresh follower reading.
+
+        Raises:
+            RuntimeSessionCommandError: ``follower_stale``.
+        """
+        reading, age = self.follower_reading()
+        if (
+            reading is None
+            or age is None
+            or age > FRESH_S
+            or not all(math.isfinite(value) for value in reading.values())
+        ):
+            raise RuntimeSessionCommandError(
+                "No fresh reading of the arm: reconnect it before starting.", error_code="follower_stale"
+            )
+
+    @property
+    def environment_generation(self) -> int:
+        """Which environment load this is: a Start names the one it checked."""
+        return self._generation
+
+    @asynccontextmanager
+    async def _locked_until(self, deadline: float | None, token: str) -> AsyncIterator[None]:
+        """The session's lock, waited for no longer than ``deadline`` and only while the Start is not cancelled.
+
+        Raises:
+            RuntimeSessionCommandError: ``start_expired``, ``start_cancelled`` or ``session_closed``.
+        """
+        if deadline is None:
+            async with self._locked_unless_closed():
+                yield
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeSessionCommandError("The Start expired.", error_code="start_expired")
+        try:
+            await asyncio.wait_for(self._lock.acquire(), remaining)
+        except TimeoutError as error:
+            raise RuntimeSessionCommandError(
+                "The Start expired while the session was busy.", error_code="start_expired"
+            ) from error
+        try:
+            if token in self._cancelled_starts:
+                raise RuntimeSessionCommandError("The Start was stopped.", error_code="start_cancelled")
+            if self.closed.is_set():
+                raise RuntimeSessionCommandError("The session closed.", error_code="session_closed")
+            yield
+        finally:
+            self._lock.release()
 
     async def _open_model_episode(self, command: StartModelEpisodeCommand) -> str:
         """Hold the lock. Open the episode as a model run; its start token.
@@ -1430,8 +1510,11 @@ class RuntimeSession:
             episode_id=command.episode_id,
             kind=kind,
         )
+        budget = _COMMAND_WAIT_S if command.deadline is None else command.deadline - time.monotonic()
+        if budget <= 0:
+            raise RuntimeSessionCommandError("The Start expired before the episode opened.", error_code="start_expired")
         try:
-            status = await self.bus.request(dataset_rpc.START, tagged, RecordingStatus, timeout=_COMMAND_WAIT_S)
+            status = await self.bus.request(dataset_rpc.START, tagged, RecordingStatus, timeout=budget)
         except (BusRequestError, NoResponderError, TimeoutError) as error:
             raise RuntimeSessionCommandError(
                 f"The episode did not open: {error}", error_code="episode_start_failed"

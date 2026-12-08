@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,13 +45,7 @@ from schemas.evaluation import (
     TrialRuntime,
     TrialScore,
 )
-from schemas.runtime_session import (
-    ExpectedModel,
-    LoadDatasetCommand,
-    LoadModelCommand,
-    ModelEpisodeStarted,
-    StartModelEpisodeCommand,
-)
+from schemas.runtime_session import ExpectedModel, LoadDatasetCommand, LoadModelCommand, StartModelEpisodeCommand
 from services.dataset_service import DatasetService
 from services.evaluation_service import EvaluationService, check_label_ids, check_timeout_not_added
 from services.scene_reset import capture_start, move_follower, reset_simulation_objects
@@ -83,6 +78,12 @@ _COMMAND_S = 600.0
 """How long one command may take: loading a model or a big dataset takes a while; the socket waits as long."""
 
 _STOP_COMMAND_S = 60.0
+
+START_BUDGET_S = 30.0
+"""How long a Start may take, lock wait and both halves included; past it nothing hands over."""
+
+_START_GRACE_S = 5.0
+"""How much longer the runner waits for the session's answer before it calls the Start lost."""
 """How long holding the follower another way may take, when the session's own hold failed."""
 
 type DbFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
@@ -113,6 +114,8 @@ class _Running:
     watcher: asyncio.Task[None] | None = None
     ending: asyncio.Task[EpisodeEnded] | None = None
     """The save or discard after the hold."""
+    stop_requested: bool = False
+    """A stop arrived while it was starting."""
     finishing: asyncio.Task[None] | None = None
     """Writes the episode's index to the trial once ``ending`` is done, then lets the trial go."""
 
@@ -434,6 +437,7 @@ class EvaluationRunner:
         loaded: SessionModel,
         offset: PoseOffset | None,
     ) -> EvaluationTrial:
+        state = session.state()
         command = StartModelEpisodeCommand(
             dataset_id=running.dataset_id,
             episode_id=running.episode_id,
@@ -442,11 +446,27 @@ class EvaluationRunner:
             expect=ExpectedModel(
                 model_id=loaded.model_id, backend=loaded.backend, variant=loaded.variant, device=loaded.device
             ),
+            follower_id=state.environment.robot_id if state.environment is not None else None,
+            environment_generation=session.environment_generation,
+            deadline=time.monotonic() + START_BUDGET_S,
         )
         try:
-            reply: ModelEpisodeStarted = await _command(
-                session, "start_model_episode", command, ModelEpisodeStarted, timeout=_COMMAND_S
-            )
+            reply = await asyncio.wait_for(session.start_model_episode(command), START_BUDGET_S + _START_GRACE_S)
+        except TimeoutError as error:
+            # No answer in time: whatever the session does later, it must not hand over. Cancel it, and keep
+            # the trial (Stopping…) until the arm confirms it holds.
+            session.cancel_start(running.episode_id)
+            running.enter("stopping")
+            with contextlib.suppress(Exception):
+                held, _ending = await _unless_closed(
+                    session, session.hold_and_end(running.dataset_id, running.episode_id, save=False)
+                )
+                running.held_at = held.held_at
+            raise EvaluationError(
+                "The trial did not start in time; the arm holds. Start again.",
+                error_code="start_failed",
+                details={"half": "control"},
+            ) from error
         except RuntimeSessionCommandError as error:
             if error.error_code in _START_FAILED:
                 raise EvaluationError(
@@ -454,6 +474,8 @@ class EvaluationRunner:
                     error_code="start_failed",
                     details={"half": _START_FAILED[error.error_code]},
                 ) from error
+            if error.error_code in {"start_cancelled", "start_expired", "follower_stale", "environment_mismatch"}:
+                raise EvaluationError(error.message, error_code=error.error_code) from error
             if error.error_code in _NOT_READY:
                 raise EvaluationError(
                     f"Prepare the trial again: {error.message}", error_code="model_not_ready"
@@ -752,9 +774,27 @@ class EvaluationRunner:
         Raises:
             EvaluationError: The attempt is not running (scored, stopped, stopping, or another attempt started) (409).
         """
+        # Stop during Start wins: the client may only know the attempt before this Start (or this one). The
+        # session is told at once, without waiting for the Start (it holds the evaluation's lock): it then never
+        # hands over, or, if it already did, the abort below holds what it started.
+        early = self._running.get(evaluation_id)
+        during_start = (
+            early is not None
+            and early.index == index
+            and early.phase == "starting"
+            and attempt in {early.attempt, early.attempt - 1}
+        )
+        if during_start and early is not None:
+            early.stop_requested = True
+            if (starting := self._registry.get(early.session_id)) is not None:
+                starting.cancel_start(early.episode_id)
         async with self._locks[evaluation_id]:
             _evaluation, trial = await self._read(project_id, evaluation_id, index)
             running = self._running.get(evaluation_id)
+            if during_start:
+                if running is None or running.index != index:
+                    return trial  # the Start gave up before handing over: nothing ran, the trial waits
+                attempt = trial.attempt  # it handed over first: abort the attempt it started
             if (
                 trial.attempt == attempt
                 and running is not None
