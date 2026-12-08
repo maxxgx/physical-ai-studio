@@ -3,13 +3,15 @@ import { Suspense } from 'react';
 import { Button, Flex, Heading, Loading, Text } from '@geti-ui/ui';
 import { Add } from '@geti-ui/ui/icons';
 import { clsx } from 'clsx';
-import { Navigate, NavLink, Outlet, useParams } from 'react-router';
+import { Navigate, NavLink, Outlet, useMatch, useParams } from 'react-router';
 
 import { $api } from '../../../api/client';
 import { SchemaEvaluationSummary } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
 import { useProjectId } from '../../projects/use-project';
 import { evaluationWhen, formatWhen } from '../format';
+import { ScoreDots } from '../score-dots';
+import { SlotSwatch } from '../slot-swatch';
 import { newEvaluationUrl } from '../urls';
 
 import classes from './evaluations-layout.module.css';
@@ -19,20 +21,49 @@ const EVALUATIONS = '/api/projects/{project_id}/evaluations';
 const newestFirst = (evaluations: SchemaEvaluationSummary[]) =>
     evaluations.toSorted((a, b) => (evaluationWhen(b) ?? '').localeCompare(evaluationWhen(a) ?? ''));
 
-const EvaluationCard = ({ project_id, evaluation }: { project_id: string; evaluation: SchemaEvaluationSummary }) => (
-    <NavLink
-        to={paths.project.evaluations.show({ project_id, evaluation_id: evaluation.id ?? '' })}
-        className={({ isActive }) => clsx(classes.card, isActive && classes.cardActive)}
-    >
-        <span className={classes.cardTitle}>{formatWhen(evaluationWhen(evaluation))}</span>
-        <span className={classes.cardSet}>{evaluation.name}</span>
-        {evaluation.models.map((model) => (
-            <span key={model.model_id} className={classes.cardModel}>
-                {model.name}
-            </span>
-        ))}
-    </NavLink>
-);
+/** An evaluation in the rail: its date, scene set, and each model's score (in slot colours, pick order). */
+const EvaluationCard = ({ project_id, evaluation }: { project_id: string; evaluation: SchemaEvaluationSummary }) => {
+    const evaluation_id = evaluation.id ?? '';
+    const isActive = useMatch(paths.project.evaluations.show.pattern)?.params.evaluation_id === evaluation_id;
+    const isUnfinished = evaluation.status !== 'finished';
+    const next = evaluation.n_scored + 1;
+    return (
+        <div className={clsx(classes.card, isActive && classes.cardActive)}>
+            <NavLink to={paths.project.evaluations.show({ project_id, evaluation_id })} className={classes.cardLink}>
+                <span className={classes.cardTitle}>
+                    {formatWhen(evaluationWhen(evaluation))}
+                    {evaluation.finished_early ? (
+                        <span className={classes.tag}>Finished early</span>
+                    ) : (
+                        isUnfinished && <span className={classes.tag}>Unfinished</span>
+                    )}
+                </span>
+                <span className={classes.cardSet}>{evaluation.scene_set_name || evaluation.name}</span>
+                {(evaluation.model_scores ?? []).map((score) => {
+                    const model = evaluation.models.find(({ model_id }) => model_id === score.model_id);
+                    const planned = score.planned - score.skipped;
+                    return (
+                        <span key={score.model_id} className={classes.cardModel}>
+                            <SlotSwatch slot={score.slot} />
+                            <span className={classes.cardModelName}>{model?.name}</span>
+                            <ScoreDots
+                                successes={score.successes}
+                                n={score.n}
+                                planned={planned}
+                                isFinished={score.n === planned && !evaluation.finished_early}
+                            />
+                        </span>
+                    );
+                })}
+            </NavLink>
+            {isActive && isUnfinished && !evaluation.finished_early && (
+                <Button variant='accent' href={paths.project.evaluations.run({ project_id, evaluation_id })}>
+                    {`Resume · trial ${next} of ${evaluation.n_trials}`}
+                </Button>
+            )}
+        </div>
+    );
+};
 
 /** The Evaluations tab: the evaluations, newest first, beside the one open. */
 export const EvaluationsLayout = () => {

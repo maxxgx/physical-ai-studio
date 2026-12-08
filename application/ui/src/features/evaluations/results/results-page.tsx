@@ -4,7 +4,7 @@ import { useProjectId } from '../../projects/use-project';
 import { useEvaluation } from '../api';
 import { EvaluationNotFound } from '../list/evaluations-layout';
 import { isNotFound, useEvaluationId } from '../use-evaluation-id';
-import { EvaluationResults } from './evaluation-results';
+import { ResultsView } from './results-view';
 
 /** ``/evaluations/:evaluation_id``: that evaluation's results, or plainly that there is none. */
 export const ResultsPage = () => {
@@ -18,5 +18,5 @@ export const ResultsPage = () => {
     if (evaluation === undefined) {
         return isNotFound(error) || error !== null ? <EvaluationNotFound /> : <Loading mode='inline' />;
     }
-    return <EvaluationResults evaluation={evaluation} />;
+    return <ResultsView evaluation={evaluation} />;
 };

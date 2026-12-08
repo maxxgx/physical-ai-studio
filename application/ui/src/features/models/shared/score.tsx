@@ -28,13 +28,18 @@ export const ScoreDots = ({ score }: { score: Pick<SchemaLineageScore, 'successe
     );
 };
 
+/** "1 success · 1 of 3 run": what ran of what was planned, never a rate. */
+const ranText = ({ successes, n, planned }: Pick<SchemaLineageScore, 'successes' | 'n' | 'planned'>) =>
+    `${successes} success${successes === 1 ? '' : 'es'} · ${n} of ${planned} run`;
+
 /** "3/3 ●●●", with Unfinished or Finished early when the run did not end as planned. */
 export const Score = ({ score, source }: { score: SchemaLineageScore; source?: string }) => {
+    // Never a rate for a run that did not end as planned: what ran, out of what was planned.
     const tag = score.finished_early ? 'Finished early' : !score.finished ? 'Unfinished' : null;
     const content = (
         <span className={classes.score} data-testid='score'>
             <span className={classes.fraction}>
-                {score.successes}/{score.n}
+                {score.finished && !score.finished_early ? `${score.successes}/${score.n}` : ranText(score)}
             </span>
             <ScoreDots score={score} />
             {tag && <span className={classes.tag}>{tag}</span>}

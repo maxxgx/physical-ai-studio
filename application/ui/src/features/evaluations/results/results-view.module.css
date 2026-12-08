@@ -1,0 +1,301 @@
+.page {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-200);
+    padding: var(--spectrum-global-dimension-size-250) var(--spectrum-global-dimension-size-350);
+}
+
+.header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--spectrum-global-dimension-size-200);
+}
+
+.title {
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-150);
+    margin: 0;
+    font-size: var(--spectrum-global-dimension-font-size-300);
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.sub {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-50);
+    color: var(--spectrum-global-color-gray-700);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.actions {
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.card {
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-alias-border-radius-medium);
+    background: var(--spectrum-global-color-gray-100);
+    overflow-x: auto;
+}
+
+.section {
+    margin: var(--spectrum-global-dimension-size-100) 0 0;
+    font-size: var(--spectrum-global-dimension-font-size-150);
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.muted {
+    color: var(--spectrum-global-color-gray-700);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    font-weight: 400;
+}
+
+.tag {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 var(--spectrum-global-dimension-size-75);
+    border-radius: 4px;
+    background: color-mix(in srgb, #e68619 18%, transparent);
+    color: #f5a54a;
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.grid,
+.trials {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.grid th,
+.grid td {
+    padding: var(--spectrum-global-dimension-size-150);
+    border-bottom: 1px solid var(--spectrum-global-color-gray-300);
+    text-align: start;
+    vertical-align: middle;
+}
+
+.grid tbody tr:last-child th,
+.grid tbody tr:last-child td {
+    border-bottom: none;
+}
+
+.grid th + th,
+.grid td + td,
+.grid th + td {
+    border-left: 1px solid var(--spectrum-global-color-gray-300);
+}
+
+.sceneHead {
+    font-weight: 400;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-800);
+}
+
+.sceneHead img,
+.noPhoto {
+    display: block;
+    width: 72px;
+    height: 54px;
+    object-fit: cover;
+    border-radius: 4px;
+    margin-bottom: 6px;
+    background: var(--spectrum-global-color-gray-200);
+}
+
+.sceneHead b {
+    display: block;
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.scoreHead {
+    vertical-align: bottom !important;
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.modelHead {
+    font-weight: 400;
+    min-width: 200px;
+}
+
+.modelHead .tag {
+    margin-top: 6px;
+}
+
+.modelName {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.modelHead .muted {
+    display: block;
+    margin-top: 2px;
+}
+
+.cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    border: none;
+    background: none;
+    padding: 0;
+    color: var(--spectrum-global-color-gray-900);
+    font: inherit;
+    cursor: pointer;
+}
+
+.markButton {
+    border: none;
+    background: none;
+    padding: 0;
+    cursor: pointer;
+}
+
+.mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+}
+
+.mark svg {
+    width: 12px;
+    height: 12px;
+}
+
+.ok {
+    background: color-mix(in srgb, #2d9d78 25%, transparent);
+    color: #4cc79c;
+    fill: #4cc79c;
+}
+
+.fail {
+    background: color-mix(in srgb, #e68619 25%, transparent);
+    color: #f5a54a;
+    fill: #f5a54a;
+}
+
+.todo {
+    border: 1px solid var(--spectrum-global-color-gray-500);
+}
+
+.modelScore {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.trials th {
+    padding: var(--spectrum-global-dimension-size-125) var(--spectrum-global-dimension-size-150);
+    text-align: start;
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--spectrum-global-color-gray-700);
+    border-bottom: 1px solid var(--spectrum-global-color-gray-300);
+}
+
+.trials td {
+    padding: var(--spectrum-global-dimension-size-100) var(--spectrum-global-dimension-size-150);
+    border-bottom: 1px solid var(--spectrum-global-color-gray-300);
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.trials tbody tr {
+    cursor: pointer;
+}
+
+.trials tbody tr:hover {
+    background: var(--spectrum-global-color-gray-200);
+}
+
+.result {
+    font-weight: 600;
+    margin-right: 6px;
+}
+
+.okText {
+    color: #4cc79c;
+}
+
+.failText {
+    color: #f5a54a;
+}
+
+.chip {
+    display: inline-flex;
+    padding: 2px 10px;
+    margin-right: 4px;
+    border-radius: 12px;
+    border: 1px solid var(--spectrum-global-color-gray-400);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.note {
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--spectrum-global-color-gray-800);
+}
+
+.still {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    object-fit: cover;
+    border-radius: 4px;
+    background: var(--spectrum-global-color-gray-200);
+}
+
+.small {
+    width: 56px;
+    height: 42px;
+}
+
+.large {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+}
+
+.none {
+    font-size: 10px;
+    color: var(--spectrum-global-color-gray-700);
+    text-align: center;
+}
+
+.sheet {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--spectrum-global-dimension-size-200);
+}
+
+.facts {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: var(--spectrum-global-dimension-size-75) var(--spectrum-global-dimension-size-200);
+    margin: 0;
+}
+
+.facts dt {
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.facts dd {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
