@@ -22,9 +22,9 @@ export const formatDay = (iso: string | null | undefined): string => {
     return Number.isNaN(date.getTime()) ? '—' : DAY.format(date);
 };
 
-/** When an evaluation happened, for its title: when it started, else when it was created. */
+/** An evaluation's date everywhere (title, rail, lineage, recordings): the moment Start was pressed. */
 export const evaluationWhen = (evaluation: { started_at?: string | null; created_at?: string | null }) =>
-    evaluation.started_at ?? evaluation.created_at ?? null;
+    evaluation.created_at ?? evaluation.started_at ?? null;
 
 /** "0:42" for 42 s, "1:00" for 60 s: a trial's duration or a live clock. */
 export const formatDuration = (seconds: number): string => {

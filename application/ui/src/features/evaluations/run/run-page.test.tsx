@@ -4,6 +4,8 @@ import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
 import { SchemaEvaluationTrial, SchemaSessionState } from '../../../api/openapi-spec';
+import { http } from '../../../api/utils';
+import { server } from '../../../msw-node-setup';
 import { apiError } from '../../../test-utils/mocks/mock-api-error';
 import {
     getMockedEvaluation,
@@ -278,5 +280,29 @@ describe('Run page', () => {
         await userEvent.keyboard('s');
         await waitFor(() => expect(view.requests.some(({ path }) => path === 'result 0')).toBe(true));
         expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('shows a quiet placeholder for a scene without a photo, with no photo label', async () => {
+        renderRunPage({ evaluation: evaluationWith(), state: loaded('model-a'), simulated: true });
+
+        const tile = await screen.findByTestId('scene-photo-tile');
+        expect(tile).toHaveTextContent('No photo for scene 1');
+        expect(within(tile).queryByText(/Scene 1 photo/)).not.toBeInTheDocument();
+    });
+
+    it('says on the reset step why a reset failed, once, without a toast', async () => {
+        const view = renderRunPage({ evaluation: evaluationWith(), state: loaded('model-a'), simulated: true });
+        server.use(
+            http.post('/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/reset-scene', () =>
+                apiError(409, 'scene_reset_refused', 'The follower is not held')
+            )
+        );
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+
+        const step = await screen.findByTestId('scene-step');
+        expect(await within(step).findByRole('alert')).toHaveTextContent('The follower is not held');
+        expect(step).toHaveAttribute('data-state', 'bad');
+        expect(await start()).toBeDisabled();
+        expect(view.requests.some(({ path }) => path.startsWith('start'))).toBe(false);
     });
 });

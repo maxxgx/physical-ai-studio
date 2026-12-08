@@ -69,3 +69,31 @@ for (const running of [true, false]) {
         expect(await page.evaluate(() => document.scrollingElement?.scrollTop ?? 0)).toBe(0);
     });
 }
+
+test('a finished evaluation opened directly keeps both side tiles at full width, a photo-less scene a quiet placeholder', async ({
+    page,
+    network,
+}) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const base = runEvaluation(6);
+    const evaluation = {
+        ...base,
+        // The last scene was saved without a photo (a prompt-only scene).
+        scenes: base.scenes.map((scene, index) => (index === 2 ? { ...scene, photo: null } : scene)),
+    };
+    network.use(
+        ...baseHandlers(),
+        http.get('/api/projects/{project_id}/evaluations', () => json([evaluation])),
+        http.get('/api/projects/{project_id}/evaluations/{evaluation_id}', () => json(evaluation))
+    );
+    await routeSession(page, sessionState({ model: loadedModel('m-s26c') }));
+    await page.goto(`/projects/${PROJECT_ID}/evaluations/${evaluation.id}/run`);
+    await expect(page.getByRole('heading', { name: /trials scored|of 6 scored/ })).toBeVisible({ timeout: 20_000 });
+
+    const tile = page.getByTestId('scene-photo-tile');
+    await expect(tile).toContainText('No photo for scene 3');
+    await expect(tile).not.toContainText('Scene 3 photo');
+    const box = await tile.boundingBox();
+    expect(box?.width ?? 0).toBeGreaterThan(200);
+    expect(Math.abs((box?.width ?? 0) / (box?.height ?? 1) - 4 / 3)).toBeLessThan(0.05);
+});

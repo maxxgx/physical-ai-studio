@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@rstest/core';
+import { beforeEach, describe, expect, it } from '@rstest/core';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
@@ -16,8 +16,10 @@ import {
 } from '../../../test-utils/mocks/mock-evaluation';
 import { render } from '../../../test-utils/render';
 import { Score } from '../../models/shared/score';
+import { formatWhen } from '../format';
 import { EvaluationsLayout } from '../list/evaluations-layout';
 import { ResultsPage } from './results-page';
+import { THUMBNAIL_RETRY } from './results-view';
 
 const MODELS = [
     { model_id: 'model-a', backend: 'openvino', device: 'auto', variant: 'original' as const, name: 'pi05 SPS (s26c)' },
@@ -70,6 +72,38 @@ const evaluationOf = (trials: SchemaEvaluationTrial[], extra: Partial<SchemaEval
     getMockedEvaluation({ models: MODELS, scenes: SCENES, trials, dataset_id: 'dataset-eval', ...extra });
 
 describe('Results', () => {
+    beforeEach(() => {
+        THUMBNAIL_RETRY.ms = 20;
+        THUMBNAIL_RETRY.times = 2;
+    });
+
+    it('fills a still in without a reload once its recording is saved', async () => {
+        renderResults(evaluationOf([SCORED(0, { episode_index: 3 }), PENDING(1), PENDING(2)]));
+
+        const still = await screen.findByRole('img', { name: 'Trial 01' });
+        fireEvent.error(still);
+        expect(within(screen.getByTestId('trial-01')).getByTestId('still-pending')).toBeInTheDocument();
+        const retry = await within(screen.getByTestId('trial-01')).findByRole('img', { name: 'Trial 01' });
+        fireEvent.load(retry);
+        expect(retry.getAttribute('src')).toContain('/episodes/3/thumbnail');
+        expect(within(screen.getByTestId('trial-01')).queryByText('No preview')).not.toBeInTheDocument();
+    });
+
+    it('dates an evaluation by when Start was pressed, everywhere', async () => {
+        renderResults(
+            evaluationOf([SCORED(0), PENDING(1), PENDING(2)], {
+                created_at: '2026-12-08T14:14:00Z',
+                started_at: '2026-12-08T14:21:00Z',
+            })
+        );
+
+        const pressed = formatWhen('2026-12-08T14:14:00Z');
+        expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent(pressed);
+        const rail = screen.getByRole('navigation', { name: 'Evaluations' });
+        expect(within(rail).getByText(pressed)).toBeInTheDocument();
+        expect(screen.queryByText(formatWhen('2026-12-08T14:21:00Z'))).not.toBeInTheDocument();
+    });
+
     it('reads an unfinished run as successes and trials run, never a rate, in the grid and the rail', async () => {
         renderResults(evaluationOf([SCORED(0), PENDING(1), PENDING(2)], { status: 'running' }));
 
@@ -124,7 +158,18 @@ describe('Results', () => {
         expect(first.getAttribute('src')).toContain('/api/dataset/dataset-eval/episodes/3/thumbnail');
         const second = screen.getByRole('img', { name: 'Trial 02' });
         expect(second.getAttribute('src')).toContain('/episodes/4/thumbnail');
+        // Missing at first (the recording is not finalized yet): a neutral tile, asked for again, then No preview.
         fireEvent.error(second);
+        expect(within(screen.getByTestId('trial-02')).getByTestId('still-pending')).toBeInTheDocument();
+        expect(within(screen.getByTestId('trial-02')).queryByText('No preview')).not.toBeInTheDocument();
+        for (let attempt = 2; attempt <= THUMBNAIL_RETRY.times + 1; attempt++) {
+            await waitFor(() =>
+                expect(
+                    within(screen.getByTestId('trial-02')).getByRole('img', { name: 'Trial 02' }).getAttribute('src')
+                ).toContain(`try=${attempt}`)
+            );
+            fireEvent.error(within(screen.getByTestId('trial-02')).getByRole('img', { name: 'Trial 02' }));
+        }
         expect(await within(screen.getByTestId('trial-02')).findByText('No preview')).toBeInTheDocument();
         expect(within(screen.getByTestId('trial-03')).getByText('No recording')).toBeInTheDocument();
     });

@@ -10,6 +10,7 @@ import { paths } from '../../../paths';
 import { useProjectId } from '../../projects/use-project';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { useRobotSimulationLaunch } from '../../simulation/robot-simulation';
+import { errorMessage } from '../api';
 import { formatDuration, trialSeconds } from '../format';
 import { ScoreDots } from '../score-dots';
 import { SlotSwatch } from '../slot-swatch';
@@ -257,6 +258,10 @@ const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: Run
     const trial = run.trial;
     const { isSimulated } = useIsSimulatedRobot();
     const reset = $api.useMutation('post', RESET_SCENE);
+    // Why the last reset of this attempt failed, said on the step itself (no toast).
+    const [resetError, setResetError] = useState<{ trial: string; message: string } | null>(null);
+    const trialKey = trial ? `${trial.index}:${trial.attempt ?? 0}` : '';
+    const failed = resetError !== null && resetError.trial === trialKey ? resetError.message : null;
     if (trial === null) {
         return null;
     }
@@ -267,7 +272,7 @@ const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: Run
         const hasPose = scene?.start?.joints != null && Object.keys(scene.start.joints).length > 0;
         return (
             <Step
-                state={reset.isPending ? 'run' : run.sceneReady ? 'ok' : 'todo'}
+                state={reset.isPending ? 'run' : run.sceneReady ? 'ok' : failed ? 'bad' : 'todo'}
                 testId='scene-step'
                 actions={
                     run.sceneReady || reset.isPending ? undefined : (
@@ -285,8 +290,16 @@ const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: Run
                                         },
                                         body: { session_id: state.session_id, arm: hasPose, objects: true },
                                     })
-                                    .then(() => run.setSceneReady(true))
-                                    .catch(() => undefined)
+                                    .then(() => {
+                                        setResetError(null);
+                                        run.setSceneReady(true);
+                                    })
+                                    .catch((error: unknown) =>
+                                        setResetError({
+                                            trial: trialKey,
+                                            message: errorMessage(error, 'The scene did not reset'),
+                                        })
+                                    )
                             }
                         >
                             <Icon>
@@ -300,13 +313,18 @@ const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: Run
                 {reset.isPending
                     ? `Resetting scene ${number}`
                     : `Scene ${number} ${run.sceneReady ? 'reset' : 'not reset'}`}
+                {failed && !reset.isPending && (
+                    <span className={classes.sub} role='alert'>
+                        {failed}
+                    </span>
+                )}
             </Step>
         );
     }
     return (
         <div className={classes.check} data-testid='scene-step'>
             <Checkbox isSelected={run.sceneReady} onChange={run.setSceneReady}>
-                {scene?.photo ? `Scene ${number} matches photo` : `Scene ${number} ready`}
+                {scene?.photo ? `Scene ${number} matches photo` : `Scene ${number} set up`}
             </Checkbox>
             <Key>R</Key>
         </div>
@@ -514,11 +532,14 @@ export const RunPanel = (panel: PanelProps) => {
                 <>
                     <Who evaluation={evaluation} trial={trial} />
                     <hr className={classes.rule} />
-                    <div className={classes.steps}>
-                        <ModelStep run={run} />
-                        {panel.armSteps}
-                        <SceneStep evaluation={evaluation} run={run} />
-                    </div>
+                    {/* While the session ends, nothing loads or resets: no step (a failed load included) shows. */}
+                    {panel.restPill !== 'ending' && (
+                        <div className={classes.steps}>
+                            <ModelStep run={run} />
+                            {panel.armSteps}
+                            <SceneStep evaluation={evaluation} run={run} />
+                        </div>
+                    )}
                     {(trial.aborts ?? 0) > 0 && (
                         <div className={classes.banner} data-tone='info'>
                             Stopped once · not scored

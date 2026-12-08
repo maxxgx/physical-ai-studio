@@ -1,5 +1,5 @@
 import { Button, Icon, Item, Picker, Text } from '@geti-ui/ui';
-import { Add, Edit } from '@geti-ui/ui/icons';
+import { Add, Edit, Image } from '@geti-ui/ui/icons';
 
 import { $api } from '../../../api/client';
 import { SchemaDraftProblem, SchemaScene, SchemaSceneSetChange } from '../../../api/openapi-spec';
@@ -21,7 +21,9 @@ const SceneCard = ({ project_id, scene, number }: { project_id: string; scene: S
         {scene.photo ? (
             <img src={scenePhotoUrl(project_id, scene.photo)} alt='' />
         ) : (
-            <span className={classes.scenePhotoEmpty} />
+            <span className={classes.scenePhotoEmpty} aria-label='No photo'>
+                <Image aria-hidden />
+            </span>
         )}
         <div className={classes.sceneText}>
             <span className={classes.sceneName}>

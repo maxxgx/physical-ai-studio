@@ -93,15 +93,18 @@ const Stage = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunCont
             </div>
             <div className={classes.side}>
                 {camera(gripper, 'gripper')}
-                <div className={classes.camera}>
+                <div className={classes.camera} data-testid='scene-photo-tile'>
                     {scene?.photo ? (
-                        <img src={scenePhotoUrl(project_id, scene.photo)} alt={`Scene ${number}`} />
+                        <>
+                            <img src={scenePhotoUrl(project_id, scene.photo)} alt={`Scene ${number}`} />
+                            <span className={classes.camName}>Scene {number} photo</span>
+                        </>
                     ) : (
-                        <span className={classes.noFeed}>
-                            <Image />
+                        <span className={classes.noPhoto}>
+                            <Image aria-hidden />
+                            No photo for scene {number}
                         </span>
                     )}
-                    <span className={classes.camName}>Scene {number} photo</span>
                 </div>
             </div>
         </div>

@@ -102,13 +102,13 @@ describe('Evaluations routes', () => {
             id: 'e-old',
             name: 'Older',
             scene_set_name: 'Older',
-            started_at: '2026-12-04T10:43:00Z',
+            created_at: '2026-12-04T10:43:00Z',
         });
         const newer = getMockedEvaluation({
             id: 'e-new',
             name: 'Newer',
             scene_set_name: 'Newer',
-            started_at: '2026-12-07T21:00:00Z',
+            created_at: '2026-12-07T21:00:00Z',
         });
         server.use(
             http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json([older, newer])),

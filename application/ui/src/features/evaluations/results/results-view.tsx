@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import {
     ActionButton,
@@ -41,6 +41,9 @@ import { newEvaluationUrl } from '../urls';
 import classes from './results-view.module.css';
 
 const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
+
+/** How often, and how many times, a missing trial still is asked for again before it reads "No preview". */
+export const THUMBNAIL_RETRY = { ms: 5000, times: 24 };
 
 const isTimeout = (evaluation: SchemaEvaluation, trial: SchemaEvaluationTrial) => {
     const timeout = evaluation.labels.find((label) => label.builtin === 'timeout');
@@ -95,11 +98,23 @@ export const TrialStill = ({
     trial: SchemaEvaluationTrial;
     size?: 'small' | 'large';
 }) => {
-    const [failed, setFailed] = useState(false);
+    // A still exists once the episode is saved and its recording finalized (when the session closes): until then a
+    // missing one is asked for again, under a neutral tile; "No preview" only once the retries are spent.
+    const freshness = `${trial.episode_index}:${trial.ended_at}:${evaluation.status}`;
+    const [misses, setMisses] = useState({ freshness, count: 0 });
+    const count = misses.freshness === freshness ? misses.count : 0;
+    const isWaiting = Number.isInteger(count) && count > 0 && count <= THUMBNAIL_RETRY.times;
+    useEffect(() => {
+        if (!isWaiting) {
+            return;
+        }
+        const timer = window.setTimeout(() => setMisses({ freshness, count: count + 0.5 }), THUMBNAIL_RETRY.ms);
+        return () => window.clearTimeout(timer);
+    }, [isWaiting, count, freshness]);
     if (trial.episode_index == null || !evaluation.dataset_id) {
         return <span className={clsx(classes.still, classes[size], classes.none)}>No recording</span>;
     }
-    if (failed) {
+    if (Math.floor(count) > THUMBNAIL_RETRY.times) {
         return <span className={clsx(classes.still, classes[size], classes.none)}>No preview</span>;
     }
     const src = fetchClient.PATH('/api/dataset/{dataset_id}/episodes/{episode_index}/thumbnail', {
@@ -108,12 +123,18 @@ export const TrialStill = ({
             query: size === 'large' ? { width: 640, height: 480 } : { width: 160, height: 120 },
         },
     });
+    // A whole count is a failed try waiting for its retry; a half one is the retry in flight.
+    const tries = Math.ceil(count);
+    if (count > 0 && Number.isInteger(count)) {
+        return <span className={clsx(classes.still, classes[size])} data-testid='still-pending' />;
+    }
     return (
         <img
+            key={tries}
             className={clsx(classes.still, classes[size])}
-            src={src}
+            src={tries === 0 ? src : `${src}${src.includes('?') ? '&' : '?'}try=${tries}`}
             alt={`Trial ${trialNumber(trial.index)}`}
-            onError={() => setFailed(true)}
+            onError={() => setMisses({ freshness, count: Math.floor(count) + 1 })}
         />
     );
 };

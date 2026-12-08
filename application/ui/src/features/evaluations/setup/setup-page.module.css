@@ -171,7 +171,12 @@
 }
 
 .scenePhotoEmpty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
     background: var(--spectrum-global-color-gray-200);
+    color: var(--spectrum-global-color-gray-600);
+    fill: currentColor;
 }
 
 .sceneText {

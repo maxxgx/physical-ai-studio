@@ -54,11 +54,28 @@
     flex-direction: column;
     gap: var(--spectrum-global-dimension-size-150);
     height: min(100cqh, calc((100cqw - 12px) / 2));
+    /* Two 4:3 tiles stacked: as wide as one tile, whatever (if anything) each shows. */
+    width: calc((min(100cqh, calc((100cqw - 12px) / 2)) - var(--spectrum-global-dimension-size-150)) / 2 * 4 / 3);
+    flex: none;
 }
 
 .side .camera {
     flex: 1;
-    aspect-ratio: 4 / 3;
+    width: 100%;
+    min-height: 0;
+}
+
+.main {
+    flex: none;
+}
+
+.noPhoto {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    color: var(--spectrum-global-color-gray-600);
+    font-size: var(--spectrum-global-dimension-font-size-75);
 }
 
 .noFeed {
