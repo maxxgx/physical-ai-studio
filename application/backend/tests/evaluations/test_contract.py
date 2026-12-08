@@ -124,6 +124,10 @@ def test_dataset_kind_origin_and_read_only(spec) -> None:
     assert _enum(dataset["kind"]) == {"training", "evaluation", "model_link"}
     assert _ref(dataset["origin"]) == "DatasetOrigin"
     assert dataset["read_only"]["type"] == "boolean"
+    assert "read_only" in _schema(spec, "Dataset-Output")["required"]
+    created = _props(spec, "Dataset-Input")  # what POST /api/dataset takes: read_only is output only
+    assert "read_only" not in created
+    assert {"kind", "origin"} <= set(created)
     assert set(_props(spec, "DatasetOrigin")) == {
         "evaluation_id",
         "evaluation_started_at",
