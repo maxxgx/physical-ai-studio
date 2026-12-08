@@ -243,3 +243,135 @@ async def test_start_recovery_never_claims_a_hold_it_did_not_get(
     assert "holds" not in refused.value.message.replace("confirm it holds", "")
     live = runner.live(evaluation.id)
     assert live is not None and (live.phase, live.held_at) == ("stopping", None)  # kept, not let go
+
+
+async def test_esc_during_the_trial_write_stops_the_model_at_once(
+    session, runner, db_factory, seeded, monkeypatch
+) -> None:
+    """Review r3 #7: the model has the arm and the Start is writing the trial down; Esc must not wait for that
+    (nor for either lock) to stop the model, and the time limit runs from the control's acknowledgement."""
+    from services.evaluation_service import EvaluationService
+
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=30)
+    await _until(lambda: session.follower_reading()[0] is not None)
+    writing, written = asyncio.Event(), asyncio.Event()
+    trial_started = EvaluationService.trial_started
+
+    async def slow_write(self, *args, **kwargs):
+        writing.set()
+        await written.wait()  # SQLite is busy
+        return await trial_started(self, *args, **kwargs)
+
+    monkeypatch.setattr(EvaluationService, "trial_started", slow_write)
+    starting = asyncio.create_task(_start(runner, seeded, evaluation, 0, session, 0, request_id="start-slowdb-1"))
+    await asyncio.wait_for(writing.wait(), 30)
+    control = session._control.value
+    assert control is not None and not control.gate.revoked  # the model drives
+    live = runner.live(evaluation.id)
+    assert live is not None and live.phase == "starting"
+    assert runner._running[evaluation.id].timer is not None  # armed from the acknowledgement
+    stopping = asyncio.create_task(
+        runner.abort_trial(seeded.project_id, evaluation.id, 0, request_id="start-slowdb-1", session_id=session.id)
+    )
+    await asyncio.sleep(0.2)
+    assert control.gate.revoked  # stopped before the write finished, before any lock was free
+    written.set()
+    await starting
+    aborted = await asyncio.wait_for(stopping, 30)
+    assert (aborted.status, aborted.attempt) == ("pending", 1)  # held on a receipt, then the episode discarded
+    assert session.state().control is None
+
+
+async def test_a_stop_naming_another_start_is_refused_and_holds_nothing(session, runner, db_factory, seeded) -> None:
+    """Review r3 #8: a stale Start id must not hold the caller's session and answer success for a running trial."""
+    evaluation = await _prepared(session, runner, db_factory, seeded)
+    await _start(runner, seeded, evaluation, 0, session, 0, request_id="start-live-1")
+    control = session._control.value
+    with pytest.raises(EvaluationError) as refused:
+        await runner.abort_trial(seeded.project_id, evaluation.id, 0, request_id="start-old-01", session_id=session.id)
+    assert refused.value.error_code == "start_mismatch"
+    assert session._control.value is control and not control.gate.revoked  # the real run was not touched
+    assert runner.live(evaluation.id).phase == "running"
+
+
+async def test_a_start_refused_at_the_grant_is_held_on_a_receipt(
+    session, runner, db_factory, seeded, monkeypatch
+) -> None:
+    """Review r3 #11: the follower went stale at the final grant, after the Start released its latch: the trial is
+    secured by a hold receipt whatever the error code says."""
+    evaluation = await _prepared(session, runner, db_factory, seeded)
+    check, calls, holds = session._check_follower_reading, [0], []
+
+    def stale_at_grant() -> None:
+        calls[0] += 1
+        if calls[0] >= 2:  # the check at the grant
+            raise RuntimeSessionCommandError("No fresh reading of the arm.", error_code="follower_stale")
+        check()
+
+    hold = session.hold
+
+    async def counted(*args, **kwargs):
+        held = await hold(*args, **kwargs)
+        holds.append(held)
+        return held
+
+    monkeypatch.setattr(session, "_check_follower_reading", stale_at_grant)
+    monkeypatch.setattr(session, "hold", counted)
+    with pytest.raises(EvaluationError) as refused:
+        await _start(runner, seeded, evaluation, 0, session, 0)
+    assert refused.value.error_code == "follower_stale"
+    assert len(holds) == 1 and holds[0].held_at is not None  # only a receipt lets the trial go
+    assert runner.live(evaluation.id) is None
+    assert session.state().control is None
+
+
+async def test_a_failed_trial_write_without_a_receipt_keeps_the_trial_stopping(
+    session, runner, db_factory, seeded, monkeypatch
+) -> None:
+    """Review r3 #11: the model drove, the trial could not be written, and the recovery hold got no receipt."""
+    from services.evaluation_service import EvaluationService
+
+    evaluation = await _prepared(session, runner, db_factory, seeded)
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("database is locked")
+
+    async def no_receipt(*_args, **_kwargs):
+        raise RuntimeSessionCommandError("no answer", error_code="hold_unconfirmed")
+
+    monkeypatch.setattr(EvaluationService, "trial_started", broken)
+    monkeypatch.setattr(session, "hold_and_end", no_receipt)
+    with pytest.raises(EvaluationError) as refused:
+        await _start(runner, seeded, evaluation, 0, session, 0)
+    assert refused.value.error_code == "hold_unconfirmed"
+    live = runner.live(evaluation.id)
+    assert live is not None and (live.phase, live.held_at) == ("stopping", None)
+
+
+async def test_a_lost_episode_before_the_grant_never_moves_the_arm(
+    session, runner, db_factory, seeded, monkeypatch
+) -> None:
+    """Review r3 #12: a camera loss discarded the opened episode while the control started; no grant then."""
+    from runtime_session.bus import command_key
+    from schemas.runtime_session import DiscardEpisodeCommand
+    from workers.dataset_worker import RecordingStatus
+
+    evaluation = await _prepared(session, runner, db_factory, seeded)
+    release = session.release_follower
+
+    async def camera_lost() -> None:
+        await session.bus.request(
+            command_key("discard_episode"), DiscardEpisodeCommand(request_id=""), RecordingStatus, timeout=5
+        )
+        await release()
+
+    monkeypatch.setattr(session, "release_follower", camera_lost)
+    before = session.follower_reading()[0]
+    with pytest.raises(EvaluationError) as refused:
+        await _start(runner, seeded, evaluation, 0, session, 0)
+    assert refused.value.error_code == "start_failed"
+    assert session.state().control is None
+    assert session.follower_reading()[0] == pytest.approx(before, abs=0.05)
+    trial = (await _read(db_factory, seeded, evaluation)).trials[0]
+    assert (trial.status, trial.attempt) == ("pending", 0)

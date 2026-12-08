@@ -37,3 +37,28 @@ async def test_training_datasets_keep_their_old_rule(session, seeded, monkeypatc
     monkeypatch.setitem(recordings._OPEN, training.id, ["another-session"])
     await session.load_dataset(training)  # unchanged for training data
     assert session.state().dataset.dataset_id == training.id
+
+
+async def test_a_dataset_whose_worker_did_not_exit_stays_quarantined(monkeypatch) -> None:
+    """Review r3 #15: a worker that survived its kill may still be copying back: the lease is kept until it exits."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from runtime_session.dataset import Recording
+
+    alive = [True]
+    recording = object.__new__(Recording)
+    recording.dataset = SimpleNamespace(id=uuid4(), name="Eval")
+    recording._session_id = "stuck-session"
+    recording._started = True
+    recording._worker = SimpleNamespace(is_alive=lambda: alive[0])
+    monkeypatch.setitem(recordings._OPEN, recording.dataset.id, ["stuck-session"])
+    recording._release_lease()
+    await asyncio.sleep(0.1)
+    assert recordings.sessions_recording_into(recording.dataset.id) == ["stuck-session"]
+    alive[0] = False
+    for _ in range(30):
+        if not recordings.sessions_recording_into(recording.dataset.id):
+            break
+        await asyncio.sleep(0.1)
+    assert recordings.sessions_recording_into(recording.dataset.id) == []

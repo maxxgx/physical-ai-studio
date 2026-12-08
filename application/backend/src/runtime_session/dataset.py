@@ -19,6 +19,8 @@ from contextlib import AsyncExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
+from loguru import logger
+
 from exceptions import RuntimeSessionCommandError
 from runtime_session.bus import Bus, publish_status, until_serving
 from runtime_session.store import FeatureSpec, ImageSpec
@@ -41,6 +43,9 @@ _READY_S = 10.0
 
 _OPEN: dict[UUID, list[str]] = {}
 """The sessions recording into each dataset, from before the worker opens it until it has copied back."""
+
+_QUARANTINED: set[asyncio.Task[None]] = set()
+"""Waiting for a dataset worker whose exit was not verified, to release its dataset only once it is gone."""
 
 
 def sessions_recording_into(dataset_id: UUID) -> list[str]:
@@ -227,8 +232,9 @@ class Recording:
             )
         async with AsyncExitStack() as stack:
             _OPEN.setdefault(self.dataset.id, []).append(self._session_id)
-            # Registered first, so it runs last: after the worker has stopped and copied back.
-            stack.callback(_close, self.dataset.id, self._session_id)
+            # Registered first, so it runs last: after the worker has stopped and copied back. A worker whose exit is
+            # not verified keeps the dataset quarantined until it is gone (its copy-back may still be writing).
+            stack.callback(self._release_lease)
             bus = stack.enter_context(Bus.join(self._session_id))
             publish_status(bus, COMPONENT, "starting")
             # Runs after the worker has stopped, while the bus is still open.
@@ -249,6 +255,22 @@ class Recording:
             self._started = True
             self._stack = stack.pop_all()
         return self
+
+    def _release_lease(self) -> None:
+        if not (self._started and self._worker.is_alive()):
+            _close(self.dataset.id, self._session_id)
+            return
+        logger.error(
+            "Dataset {!r}: its worker has not exited; it stays closed to other sessions until it has", self.dataset.name
+        )
+        task = asyncio.get_running_loop().create_task(self._release_when_gone())
+        _QUARANTINED.add(task)
+        task.add_done_callback(_QUARANTINED.discard)
+
+    async def _release_when_gone(self) -> None:
+        while self._worker.is_alive():  # noqa: ASYNC110 - a process exit has no awaitable here
+            await asyncio.sleep(1.0)
+        _close(self.dataset.id, self._session_id)
 
     async def __aexit__(self, *_exc: object) -> None:
         stack, self._stack = self._stack, None

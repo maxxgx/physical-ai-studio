@@ -506,8 +506,6 @@ class EvaluationRunner:
             raise
         running.control_acked_at = started.started_at
         running.enter("running")
-        if evaluation.time_limit_s is not None:
-            running.timer = asyncio.create_task(self._time_limit(running, evaluation.time_limit_s))
         running.watcher = asyncio.create_task(self._watch_session(running, session))
         logger.info(
             "Evaluation {} trial {} started in session {}: {} on scene {} ({!r})",
@@ -556,23 +554,37 @@ class EvaluationRunner:
                 error_code="start_failed",
                 details={"half": "control"},
             ) from error
-        except RuntimeSessionCommandError as error:
-            if error.error_code in _MAY_HAVE_MOVED:
-                # The session may have changed what drives the arm: say "holds" only on the worker's receipt.
+        except Exception as error:
+            # Decided by what the Start already did, not by how it failed: once it took the follower from what drove
+            # it (its latch or the previous control), only the worker's receipt (or a verified teardown) says the
+            # arm holds; until then the trial stays Stopping….
+            code = error.error_code if isinstance(error, RuntimeSessionCommandError) else None
+            if session.start_touched(running.episode_id) or code in _MAY_HAVE_MOVED:
                 await self._secure_after_start(session, running)
+            if not isinstance(error, RuntimeSessionCommandError):
+                raise
             if error.error_code in _START_FAILED:
                 raise EvaluationError(
                     f"The trial did not start ({error.message}); the arm holds. Start again.",
                     error_code="start_failed",
                     details={"half": _START_FAILED[error.error_code]},
                 ) from error
-            if error.error_code in {"start_cancelled", "start_expired", "follower_stale", "environment_mismatch"}:
+            if error.error_code in {
+                "start_cancelled",
+                "start_expired",
+                "follower_stale",
+                "environment_mismatch",
+                "session_departing",
+            }:
                 raise EvaluationError(error.message, error_code=error.error_code) from error
             if error.error_code in _NOT_READY:
                 raise EvaluationError(
                     f"Prepare the trial again: {error.message}", error_code="model_not_ready"
                 ) from error
             raise EvaluationError(error.message, error_code=error.error_code) from error
+        # The time limit runs from the control's acknowledgement, not from when the trial was written down.
+        if evaluation.time_limit_s is not None:
+            running.timer = asyncio.create_task(self._time_limit(running, evaluation.time_limit_s))
         runtime = trial_runtime(reply.model)
         try:
             async with self._db() as db:
@@ -585,13 +597,14 @@ class EvaluationRunner:
                     start_pose_offset=offset,
                 )
         except BaseException:
-            # The model drives and records, but the trial could not say so: hold and drop the episode.
-            with contextlib.suppress(Exception):
-                _held, ending = await session.hold_and_end(running.dataset_id, running.episode_id, save=False)
-                await ending
+            # The model drives and records, but the trial could not say so: hold (on a receipt, else the trial stays
+            # Stopping…) and drop the episode.
+            if running.timer is not None:
+                running.timer.cancel()
+            await self._secure_after_start(session, running, discard=True)
             raise
 
-    async def _secure_after_start(self, session: RuntimeSession, running: _Running) -> None:
+    async def _secure_after_start(self, session: RuntimeSession, running: _Running, *, discard: bool = False) -> None:
         """Hold the follower after a Start that did not go through, and wait for the worker's receipt.
 
         Raises:
@@ -600,7 +613,14 @@ class EvaluationRunner:
         running.enter("stopping")
         running.owner = "start"
         try:
-            held = await _unless_closed(session, session.hold(running.episode_id))
+            if discard:
+                held, ending = await _unless_closed(
+                    session, session.hold_and_end(running.dataset_id, running.episode_id, save=False)
+                )
+                with contextlib.suppress(Exception):
+                    await ending
+            else:
+                held = await _unless_closed(session, session.hold(running.episode_id))
             running.held_at = held.held_at
         except _SessionClosedError:
             try:
@@ -934,32 +954,21 @@ class EvaluationRunner:
         Raises:
             EvaluationError: The attempt is not running (409); ``hold_unconfirmed`` / ``teardown_unconfirmed``.
         """
-        if request_id is not None:
-            self._remember_stop(request_id)
-        early = self._running.get(evaluation_id)
-        during_start = (
-            early is not None
-            and early.index == index
-            and early.phase == "starting"
-            and (
-                (request_id is not None and early.request_id == request_id)
-                or (request_id is None and attempt is not None and attempt in {early.attempt, early.attempt - 1})
-            )
-        )
-        if during_start and early is not None:
-            early.stop_requested = True
-            if (starting := self._registry.get(early.session_id)) is not None:
-                starting.cancel_start(early.episode_id)  # without waiting for the Start, which holds the lock
+        early, during_start = self._stop_first(evaluation_id, index, attempt, request_id, session_id)
         async with self._locks[evaluation_id]:
             _evaluation, trial = await self._read(project_id, evaluation_id, index)
             running = self._running.get(evaluation_id)
             ours = running is not None and running.index == index
-            if request_id is not None and not (ours and running is not None and running.request_id == request_id):
-                if ours and running is not None and running.phase == "stopping" and running.owner is None:
-                    pass  # an unconfirmed stop of this Start: fall through and hold it again
-                else:
+            if request_id is not None:
+                if ours and running is not None and running.request_id != request_id:
+                    raise _start_mismatch(index)
+                if not ours:
+                    if trial.status != "pending":
+                        raise _start_mismatch(index)
                     # That Start never handed over (or never came): stop wins; hold the follower it would drive.
                     return await self._hold_unstarted(trial, session_id or (early.session_id if early else None))
+                if running is not None and running.phase == "stopping" and trial.status == "pending":
+                    return await self._retry_unstarted(running, trial)  # its own unconfirmed stop: hold again
             if (request_id is not None or during_start) and running is not None and ours:
                 attempt = running.attempt  # it handed over first: abort the attempt it started
             elif during_start:
@@ -981,6 +990,55 @@ class EvaluationRunner:
                     return (await EvaluationService(db).trial(project_id, evaluation_id, index))[1]
             async with self._db() as db:
                 return await EvaluationService(db).trial_reset(project_id, evaluation_id, trial)
+
+    def _stop_first(
+        self, evaluation_id: UUID, index: int, attempt: int | None, request_id: str | None, session_id: str | None
+    ) -> tuple[_Running | None, bool]:
+        """Before either lock: whatever drives the follower this stop is for stops now (revoked and latched), even
+        while the Start waits for the session or writes the trial down. The live entry seen, and whether it is a
+        Start this stop cancels.
+
+        Raises:
+            EvaluationError: ``start_mismatch``: another Start runs this trial (the caller's session is not held).
+        """
+        if request_id is not None:
+            self._remember_stop(request_id)
+        early = self._running.get(evaluation_id)
+        live = early if early is not None and early.index == index else None
+        if request_id is not None and live is not None and live.request_id != request_id:
+            raise _start_mismatch(index)
+        during_start = (
+            live is not None
+            and live.phase == "starting"
+            and (request_id is not None or (attempt is not None and attempt in {live.attempt, live.attempt - 1}))
+        )
+        if live is not None and (request_id is not None or during_start):
+            live.stop_requested = True
+            if (bound := self._registry.get(live.session_id)) is not None:
+                if live.phase == "starting":
+                    bound.cancel_start(live.episode_id)
+                bound.latch_now()
+        elif request_id is not None and session_id is not None and (caller := self._registry.get(session_id)):
+            caller.latch_now()  # the Start never came: stop wins over whatever drives this session (teleop too)
+        return early, during_start
+
+    async def _retry_unstarted(self, running: _Running, trial: EvaluationTrial) -> EvaluationTrial:
+        """A Start that never handed over left the trial Stopping… without a receipt: hold again; on the receipt
+        (or a verified teardown) the trial is let go, pending on the same attempt.
+
+        Raises:
+            EvaluationError: ``trial_stopping`` (another stop owns it), ``hold_unconfirmed``, ``teardown_unconfirmed``.
+        """
+        if running.owner is not None:
+            raise EvaluationError(f"Trial {trial.index} is stopping already.", error_code="trial_stopping")
+        running.owner = "operator"
+        try:
+            held = await self._hold_unstarted(trial, running.session_id)
+        except BaseException:
+            running.owner = None
+            raise
+        self._let_go(running)
+        return held
 
     def _remember_stop(self, request_id: str) -> None:
         now = time.monotonic()
@@ -1278,6 +1336,13 @@ async def _command[R](
 def _retryable(running: _Running) -> bool:
     """A stop that could not confirm the hold (nothing owns it): it may be tried again."""
     return running.phase == "stopping" and running.owner is None and running.held_at is None
+
+
+def _start_mismatch(index: int) -> EvaluationError:
+    return EvaluationError(
+        f"That Start is not the one running trial {index} (another Start or session runs it); reload the trial.",
+        error_code="start_mismatch",
+    )
 
 
 def _not_abortable(trial: EvaluationTrial, attempt: int) -> EvaluationError:

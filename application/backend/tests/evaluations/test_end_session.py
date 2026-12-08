@@ -193,3 +193,36 @@ async def test_end_session_waits_for_an_environment_still_connecting(session, re
     await asyncio.wait_for(session._until_finished(None), 30)
     assert session._environment.value is None  # never installed after close
     assert registry.get(session.id) is None
+
+
+async def test_end_session_waits_for_an_old_follower_still_parking_in_a_reconnect(
+    session, registry, monkeypatch
+) -> None:
+    """Review r3 #1: an in-place reconnect detached its devices and awaited their close (the follower parking);
+    End saw an empty environment and confirmed while the old worker was still running."""
+    from runtime_session.environment import Environment
+
+    await session.load_environment(make_environment())
+    parked = asyncio.Event()
+    parking = asyncio.Event()
+    close = Environment._close
+
+    async def slow_park(self, devices):
+        parking.set()
+        await parked.wait()  # the old follower is still driving to its park pose
+        await close(self, devices)
+
+    monkeypatch.setattr(Environment, "_close", slow_park)
+    monkeypatch.setattr(runtime_sessions, "END_WITHIN_S", 0.5)
+    reconnecting = asyncio.create_task(session.reload_environment())
+    await asyncio.wait_for(parking.wait(), 10)
+    with pytest.raises(StudioError) as refused:
+        await end_runtime_session(session.id, registry)
+    assert refused.value.http_status == 504  # not while the old follower's worker has not exited
+    assert not session.finished.is_set()
+    parked.set()
+    with pytest.raises(Exception):
+        await asyncio.wait_for(reconnecting, 30)
+    await asyncio.wait_for(session._until_finished(None), 30)
+    assert session._environment.value is None
+    assert registry.get(session.id) is None

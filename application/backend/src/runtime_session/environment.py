@@ -39,7 +39,7 @@ from schemas.runtime_session import (
     SessionJoint,
     StatusMessage,
 )
-from workers.base import WorkerStartupError
+from workers.base import WorkerExitUnconfirmedError, WorkerStartupError
 from workers.camera_worker import CameraWorker, camera_image_spec
 from workers.robot_worker import DEFAULT_ROBOT_HZ, RobotRecipe, RobotWorker, claim_robot
 
@@ -203,6 +203,14 @@ class Environment:
         """Why the devices are not running, from when one failed until the next connect."""
         self._bus: Bus | None = None
         self._devices: AsyncExitStack | None = None
+        self._transition = asyncio.Lock()
+        """Held by a reload's disconnect and connect, and by the exit: one at a time, and the exit waits for both."""
+        self._closing: asyncio.Future[None] | None = None
+        """The devices' close in progress (shielded: a cancelled reload leaves it running, and the exit awaits it)."""
+        self._sealed = False
+        """Set as the environment is left: no reload connects anything after that."""
+        self._unconfirmed: list[Any] = []
+        """Device workers killed and still alive: their exit, and so the environment's, is not verified."""
 
     async def __aenter__(self) -> Self:
         """Join the bus and try to connect the devices; if that fails, it is reported failed, to reload."""
@@ -218,11 +226,21 @@ class Environment:
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
+        """Release the devices, after any reload's disconnect or connect in progress (an old follower still parking
+        is waited for, never skipped).
+
+        Raises:
+            WorkerExitUnconfirmedError: A device worker (of this or an earlier connect) was killed and is still alive.
+        """
+        self._sealed = True
         try:
-            await self._disconnect()
+            async with self._transition:
+                await self._disconnect()
         finally:
             publish_status(self.bus, COMPONENT, "stopped")
             self.bus.close()
+        if self._unconfirmed:
+            raise WorkerExitUnconfirmedError(_AllOf(self._unconfirmed))
 
     @property
     def bus(self) -> Bus:
@@ -237,12 +255,25 @@ class Environment:
         Raises:
             RuntimeSessionCommandError: A device failed to connect.
         """
-        await self._disconnect()
-        try:
-            await self._connect()
-        except Exception as error:
-            raise RuntimeSessionCommandError(_reason(error), error_code="device_connection_failed") from error
+        async with self._transition:
+            self._refuse_sealed()
+            await self._disconnect()
+            if self._unconfirmed:
+                raise RuntimeSessionCommandError(
+                    "A device of the last connection has not exited; end the session.",
+                    error_code="device_exit_unconfirmed",
+                )
+            self._refuse_sealed()
+            try:
+                await self._connect()
+            except Exception as error:
+                raise RuntimeSessionCommandError(_reason(error), error_code="device_connection_failed") from error
         return CommandDone()
+
+    def _refuse_sealed(self) -> None:
+        """Raises: RuntimeSessionCommandError: ``session_closed``: the environment is being left."""
+        if self._sealed:
+            raise RuntimeSessionCommandError("The session is closing.", error_code="session_closed")
 
     async def _connect(self) -> None:
         """Connect every device; on any failure, release what was acquired, report it and raise.
@@ -290,10 +321,31 @@ class Environment:
         publish_status(self.bus, COMPONENT, "running")
 
     async def _disconnect(self) -> None:
-        """Release the devices, if they are connected."""
+        """Release the devices, if they are connected, and wait for any close in progress to finish."""
         devices, self._devices, self.leader = self._devices, None, None
         if devices is not None:
+            self._closing = asyncio.ensure_future(self._close(devices))
+        closing = self._closing
+        if closing is None:
+            return
+        try:
+            await asyncio.shield(closing)
+        finally:
+            if closing.done() and self._closing is closing:
+                self._closing = None
+
+    async def _close(self, devices: AsyncExitStack) -> None:
+        try:
             await devices.aclose()
+        except BaseException as error:
+            # Every device whose exit is unverified, though another device's error may be the one raised.
+            seen: BaseException | None = error
+            while seen is not None:
+                if isinstance(seen, WorkerExitUnconfirmedError):
+                    self._unconfirmed.append(seen.worker)
+                seen = seen.__context__
+            if not isinstance(error, WorkerExitUnconfirmedError):
+                raise
 
     async def _handle_failures(self, devices: Subscription[StatusMessage]) -> None:
         """Recover a device that failed, or fail with it. Nothing is recoverable yet."""
@@ -307,6 +359,17 @@ class Environment:
                 self.failure = f"{device}: {status.error}"
                 publish_status(self.bus, COMPONENT, "failed", self.failure)
                 return
+
+
+class _AllOf:
+    """Several workers whose exit is not verified, as one: alive while any of them is."""
+
+    def __init__(self, workers: list[Any]) -> None:
+        self.workers = list(workers)
+        self.name = ", ".join(str(getattr(worker, "name", worker)) for worker in self.workers)
+
+    def is_alive(self) -> bool:
+        return any(worker.is_alive() for worker in self.workers)
 
 
 _OPTIONAL = frozenset({"leader"})

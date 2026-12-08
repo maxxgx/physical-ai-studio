@@ -229,6 +229,12 @@ class SetControlCommand(BaseModel):
     command: Literal["set_control"] = "set_control"
     request_id: str
     control: ControlConfig | None
+    within_deg: float | None = Field(default=None, gt=0, le=90)
+    """Teleop only, a manual takeover: the jump the operator confirmed. Granted only if, after the switch, the
+    leader is still within it of a fresh follower reading (else ``takeover_bound_exceeded``: confirm again)."""
+    environment_generation: int | None = None
+    """With ``within_deg``: the environment load the operator confirmed it on (``state.environment_generation``);
+    another is ``environment_mismatch``."""
 
 
 class TakeOverWhenAlignedCommand(BaseModel):
@@ -243,6 +249,14 @@ class TakeOverWhenAlignedCommand(BaseModel):
     command: Literal["take_over_when_aligned"] = "take_over_when_aligned"
     request_id: str
     within_deg: float = Field(3, gt=0, le=3, description="At most 3 degrees: the server never engages wider")
+
+
+class ResumeControlCommand(BaseModel):
+    """End a departure: after ``release_and_hold``, no takeover or Start is granted (``session_departing``) until
+    this. Send it when the operator is back on the run page and means to drive again."""
+
+    command: Literal["resume_control"] = "resume_control"
+    request_id: str
 
 
 class ReleaseAndHoldCommand(BaseModel):
@@ -279,7 +293,8 @@ RuntimeSessionCommand = Annotated[
     | StopAutopilotRecordingCommand
     | TakeOverWhenAlignedCommand
     | CancelTakeoverCommand
-    | ReleaseAndHoldCommand,
+    | ReleaseAndHoldCommand
+    | ResumeControlCommand,
     Field(discriminator="command"),
 ]
 
@@ -428,6 +443,10 @@ class SessionState(BaseModel):
     """The running or last autopilot recording of this session; ``None`` before the first."""
     takeover: TakeoverState | None = None
     """``take_over_when_aligned`` is armed; ``None`` otherwise (and once teleop engaged)."""
+    departing: bool = False
+    """``release_and_hold`` was asked: no takeover or Start is granted until ``resume_control``."""
+    environment_generation: int = 0
+    """Which environment load (or reload, in place too) this is; a manual takeover names the one it confirmed."""
 
 
 class StateMessage(BaseModel):
@@ -620,12 +639,21 @@ class HoldRequest(BaseModel):
 
     near: list[float]
     settle: list[float]
+    robot_id: str | None = None
+    """The follower to hold: a worker driving another robot refuses (``follower_changed``)."""
 
 
 class HeldReply(BaseModel):
     """The follower holds: nothing drives it."""
 
     held_at: UTCDatetime
+
+
+class HoldReceipt(HeldReply):
+    """Internal: the robot worker's answer to a hold, bound to its robot and to which of its latches proved it."""
+
+    robot_id: str
+    latch: int
 
 
 class SessionEnded(BaseModel):
