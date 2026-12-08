@@ -2,7 +2,7 @@ import { describe, expect, it } from '@rstest/core';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
-import { SchemaSceneStart, SchemaSessionState } from '../../../api/openapi-spec';
+import { SchemaSceneStart, SchemaSessionJoint, SchemaSessionState } from '../../../api/openapi-spec';
 import {
     getMockedEvaluation,
     getMockedEvaluationTrial,
@@ -16,6 +16,7 @@ import {
     REBOT_JOINTS,
 } from '../../../test-utils/mocks/mock-observation';
 import { renderRunPage } from '../../../test-utils/run-page-harness';
+import { jointName } from './arm-card';
 
 /** The follower stands at 0, 10, 20, 30, 40, 50 (and the gripper at 60) in the mocked observation. */
 const START: SchemaSceneStart = {
@@ -194,6 +195,82 @@ describe('Real arm between trials', () => {
         ).toEqual(['Shoulder', 'Base', 'Elbow', 'Wrist', 'Wrist roll', 'Wrist yaw']);
         expect(within(card).getAllByRole('listitem')[0]).toHaveTextContent('↑');
         expect(within(card).getByTestId('arm-number')).toHaveTextContent('14°');
+    });
+
+    it('names the OpenArm joints and groups a bimanual arm in Left and Right, each with its arrows', async () => {
+        const OPENARM = [
+            'shoulder_pitch',
+            'shoulder_roll',
+            'shoulder_yaw',
+            'elbow',
+            'wrist_yaw',
+            'wrist_pitch',
+            'wrist_roll',
+        ];
+        expect([...OPENARM, 'gripper'].map((name) => jointName(`${name}.pos`))).toEqual([
+            'Shoulder pitch',
+            'Shoulder roll',
+            'Shoulder yaw',
+            'Elbow',
+            'Wrist yaw',
+            'Wrist pitch',
+            'Wrist roll',
+            'Gripper',
+        ]);
+        const joints = ['left', 'right'].flatMap((side): SchemaSessionJoint[] => [
+            ...OPENARM.map((name): SchemaSessionJoint => ({ name: `${side}_${name}.pos`, unit: 'deg', role: 'arm' })),
+            { name: `${side}_gripper.pos`, unit: 'deg', role: 'gripper' },
+        ]);
+        const view = renderRunPage({
+            evaluation: evaluationWith(null),
+            state: getMockedSessionState({
+                environment: getMockedSessionEnvironment({
+                    name: 'OpenArm bimanual (real)',
+                    cameras: [],
+                    joints,
+                    joint_names: joints.map(({ name }) => name),
+                }),
+                model: {
+                    model_id: 'model-a',
+                    name: 'a',
+                    backend: 'openvino',
+                    device: 'auto',
+                    variant: 'original',
+                    tasks: [],
+                },
+            }),
+        });
+        const deltas = {
+            'left_shoulder_pitch.pos': 12,
+            'right_elbow.pos': -9,
+            'left_wrist_roll.pos': 5,
+            'right_shoulder_yaw.pos': 4,
+            'left_gripper.pos': -30,
+        };
+        act(() =>
+            view.session.observations.publish(
+                getMockedObservation({
+                    state: Object.fromEntries(joints.map(({ name }, index) => [name, index])),
+                    alignment: getMockedAlignment(deltas, {}, joints),
+                })
+            )
+        );
+
+        const card = await screen.findByTestId('arm-card');
+        const read = (label: string) =>
+            within(within(card).getByRole('list', { name: label }))
+                .getAllByRole('listitem')
+                .map((joint) => joint.textContent);
+        expect(read('Left joints')).toEqual(['Shoulder pitch↑12°', 'Wrist roll↺5°']);
+        expect(read('Right joints')).toEqual(['Elbow↓9°', 'Shoulder yaw↺4°']);
+        expect(within(card).queryByText('Gripper')).not.toBeInTheDocument();
+        expect(within(card).getByTestId('arm-number')).toHaveTextContent('12°');
+        // The threshold sent never passes the server's 3° cap.
+        await waitFor(() =>
+            expect(view.session.sent.filter(({ command }) => command === 'take_over_when_aligned')).toEqual([
+                { command: 'take_over_when_aligned', within_deg: 3 },
+            ])
+        );
     });
 
     it.each([

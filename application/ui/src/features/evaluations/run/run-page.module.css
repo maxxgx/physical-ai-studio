@@ -815,3 +815,9 @@
     font-size: var(--spectrum-global-dimension-font-size-75);
     color: #f5a54a;
 }
+
+.armSide {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}

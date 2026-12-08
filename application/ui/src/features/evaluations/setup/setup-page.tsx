@@ -190,6 +190,17 @@ const DraftEditor = ({
             const evaluation = await start.mutateAsync({ params: { path: { project_id, draft_id: draftId } } });
             navigate(paths.project.evaluations.run({ project_id, evaluation_id: evaluation.id ?? '' }));
         } catch (error) {
+            if (
+                typeof error === 'object' &&
+                error !== null &&
+                'error_code' in error &&
+                error.error_code === 'draft_consumed'
+            ) {
+                // Used by an evaluation since deleted: this draft never starts again; Duplicate makes a new one.
+                draft.markConsumed();
+                starting.current = false;
+                return;
+            }
             const refused = problemsOf(error);
             if (refused !== null) {
                 setProblems(refused);
@@ -273,7 +284,7 @@ const SetupForDraft = ({
                     </span>
                 )}
             </div>
-            {draft.submittedEvaluationId !== null ? (
+            {draft.submittedEvaluationId !== null || draft.isConsumed ? (
                 <SubmittedDraft
                     body={body}
                     models={models}

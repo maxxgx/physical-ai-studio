@@ -260,6 +260,36 @@ describe('SetupPage', () => {
         await waitFor(() => expect(screen.getByTestId('location').textContent).toContain(`draft=${puts[0].id}`));
     });
 
+    it('shows a draft whose evaluation was deleted as already used (draft_consumed), with Duplicate only', async () => {
+        const body = getMockedDraftBody({
+            models: [{ model_id: 'model-a', backend: 'openvino', variant: 'original', device: null }],
+            scenes: { source: 'set', scene_set_id: 'set-1' },
+            environment_id: 'env-sim',
+        });
+        saved['draft-gone'] = getMockedDraft({ id: 'draft-gone', body });
+        server.use(
+            http.post('/api/projects/{project_id}/evaluation-drafts/{draft_id}/start', () =>
+                apiError(409, 'draft_consumed', 'This draft was used by an evaluation since deleted')
+            )
+        );
+        renderSetup(newEvaluationUrl(PROJECT, { draftId: 'draft-gone' }));
+        const start = await screen.findByRole('button', { name: 'Start evaluation' });
+        await waitFor(() => expect(start).toBeEnabled());
+        await userEvent.click(start);
+
+        expect(await screen.findByText('Already used')).toBeInTheDocument();
+        expect(screen.queryAllByRole('combobox')).toHaveLength(0);
+        const actions = screen.getAllByRole('button').filter((button) => button.closest('nav') === null);
+        expect(actions.map((button) => button.textContent)).toEqual(['Duplicate']);
+        await settle();
+        const before = puts.length;
+
+        await userEvent.click(screen.getByRole('button', { name: 'Duplicate' }));
+        await waitFor(() => expect(puts).toHaveLength(before + 1));
+        expect(puts.at(-1)?.id).not.toBe('draft-gone');
+        expect(puts.at(-1)?.body).toEqual(body);
+    });
+
     it('lets Run again use the scenes as run then or as the set is now', async () => {
         const snapshot = getMockedEvaluation({
             id: 'evaluation-old',

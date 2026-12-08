@@ -27,11 +27,13 @@ export const SubmittedDraft = ({
 }: {
     body: DraftBody;
     models: SchemaModel[];
-    evaluationId: string;
+    /** The evaluation it became; ``null`` when that evaluation was deleted since (the draft stays used). */
+    evaluationId: string | null;
     onDuplicate: () => void;
 }) => {
     const { project_id } = useProjectId();
     const { data: evaluation } = useEvaluation(project_id, evaluationId);
+    const isGone = evaluationId === null;
     const { data: environments = [] } = $api.useQuery('get', '/api/projects/{project_id}/environments', {
         params: { path: { project_id } },
     });
@@ -43,16 +45,22 @@ export const SubmittedDraft = ({
         <>
             <div className={classes.submitted} role='status'>
                 <Checkmark aria-hidden />
-                <Text>
-                    Started as <b>{when}</b>
-                </Text>
+                {isGone ? (
+                    <Text>Already used</Text>
+                ) : (
+                    <Text>
+                        Started as <b>{when}</b>
+                    </Text>
+                )}
                 <span className={classes.spacer} />
-                <Button
-                    variant='secondary'
-                    href={paths.project.evaluations.run({ project_id, evaluation_id: evaluationId })}
-                >
-                    Open
-                </Button>
+                {evaluationId !== null && (
+                    <Button
+                        variant='secondary'
+                        href={paths.project.evaluations.run({ project_id, evaluation_id: evaluationId })}
+                    >
+                        Open
+                    </Button>
+                )}
                 <Button variant='accent' onPress={onDuplicate}>
                     <Icon>
                         <Copy />

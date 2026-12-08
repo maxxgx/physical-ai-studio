@@ -305,4 +305,69 @@ describe('Run page', () => {
         expect(await start()).toBeDisabled();
         expect(view.requests.some(({ path }) => path.startsWith('start'))).toBe(false);
     });
+
+    it.each(['start_expired', 'start_cancelled'])(
+        'takes a Start answered %s back to Ready, unscored, quietly',
+        async (code) => {
+            renderRunPage({
+                evaluation: evaluationWith(),
+                state: loaded('model-a'),
+                simulated: true,
+                answers: { start: () => apiError(409, code) },
+            });
+            await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+            await userEvent.click(await start());
+
+            expect(await screen.findByRole('heading', { name: 'Prepare trial 01' })).toBeInTheDocument();
+            await waitFor(async () => expect(await start()).toBeEnabled());
+            expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        }
+    );
+
+    it('holds Start after follower_stale until Reconnect', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(),
+            state: loaded('model-a'),
+            simulated: true,
+            answers: { start: () => apiError(409, 'follower_stale', 'No fresh reading') },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await userEvent.click(await start());
+
+        const stale = await screen.findByTestId('follower-stale');
+        expect(await start()).toBeDisabled();
+        await userEvent.click(within(stale).getByRole('button', { name: /Reconnect/ }));
+        expect(view.session.sent).toContainEqual({ command: 'reload_environment' });
+        await waitFor(async () => expect(await start()).toBeEnabled());
+    });
+
+    it('says the robot changed on environment_mismatch, and prepares the trial again', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(),
+            state: loaded('model-a'),
+            simulated: true,
+            answers: { start: () => apiError(409, 'environment_mismatch') },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        expect(view.requests.some(({ path }) => path === 'prepare 0')).toBe(false);
+        await userEvent.click(await start());
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('The robot changed since this trial was prepared');
+        expect(screen.getByRole('heading', { name: 'Prepare trial 01' })).toBeInTheDocument();
+        await waitFor(() => expect(view.requests.some(({ path }) => path === 'prepare 0')).toBe(true));
+    });
+
+    it('says on the reset step that the arm could not be released (release_failed)', async () => {
+        renderRunPage({ evaluation: evaluationWith(), state: loaded('model-a'), simulated: true });
+        server.use(
+            http.post('/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/reset-scene', () =>
+                apiError(409, 'release_failed', 'The held arm could not be released')
+            )
+        );
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+
+        expect(await within(await screen.findByTestId('scene-step')).findByRole('alert')).toHaveTextContent(
+            'The held arm could not be released'
+        );
+    });
 });

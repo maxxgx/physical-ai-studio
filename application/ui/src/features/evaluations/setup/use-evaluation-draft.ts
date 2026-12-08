@@ -26,6 +26,9 @@ export interface DraftState {
     /** Why the last save failed, while the edits it carried are still unsaved. */
     saveError: string | null;
     setProblems: (problems: SchemaDraftProblem[]) => void;
+    /** The draft was used by an evaluation since deleted: it is read only, as a submitted one. */
+    isConsumed: boolean;
+    markConsumed: () => void;
 }
 
 /**
@@ -45,6 +48,8 @@ export const useEvaluationDraft = (
     const [body, setBody] = useState<DraftBody | null>(null);
     const [problems, setProblems] = useState<SchemaDraftProblem[]>([]);
     const [submittedEvaluationId, setSubmittedEvaluationId] = useState<string | null>(null);
+    /** Start said the draft was used by an evaluation since deleted (``draft_consumed``): read only, Duplicate. */
+    const [isConsumed, setIsConsumed] = useState(false);
     const bodyRef = useRef<DraftBody | null>(null);
     /** The body the server last acknowledged: Start runs only once it is the body on screen. */
     const acked = useRef<DraftBody | null>(null);
@@ -143,7 +148,7 @@ export const useEvaluationDraft = (
 
     const update = useCallback(
         (change: (current: DraftBody) => DraftBody) => {
-            if (bodyRef.current === null || submittedEvaluationId !== null) {
+            if (bodyRef.current === null || submittedEvaluationId !== null || isConsumed) {
                 return;
             }
             const next = change(bodyRef.current);
@@ -151,8 +156,18 @@ export const useEvaluationDraft = (
             setBody(next);
             schedule(next);
         },
-        [schedule, submittedEvaluationId]
+        [schedule, submittedEvaluationId, isConsumed]
     );
 
-    return { body, problems, submittedEvaluationId, update, flush, saveError, setProblems };
+    return {
+        body,
+        problems,
+        submittedEvaluationId,
+        isConsumed,
+        markConsumed: () => setIsConsumed(true),
+        update,
+        flush,
+        saveError,
+        setProblems,
+    };
 };

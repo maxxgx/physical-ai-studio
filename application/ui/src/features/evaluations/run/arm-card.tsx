@@ -10,12 +10,14 @@ import classes from './run-page.module.css';
 
 /** Within this many degrees, a joint (and the arm) counts as matched; the server takes over at the same threshold. */
 export const WITHIN_DEG = 3;
+/** The largest takeover threshold the server accepts (``TakeOverWhenAlignedCommand.within_deg``). */
+export const TAKEOVER_MAX_DEG = 3;
 /** Readings older than this are stale: no number, no takeover, no Start. */
 const STALE_MS = 1000;
 /** The oldest follower reading that still counts as fresh, as the server judges it. */
 const FRESH_S = 0.5;
 
-/** The names an operator knows the reBot joints by. Other robots keep their driver's names. */
+/** The names an operator knows the joints by: reBot's, then OpenArm's. Other robots keep their driver's names. */
 const JOINT_NAMES: Record<string, string> = {
     shoulder_pan: 'Base',
     shoulder_lift: 'Shoulder',
@@ -23,18 +25,32 @@ const JOINT_NAMES: Record<string, string> = {
     wrist_flex: 'Wrist',
     wrist_yaw: 'Wrist yaw',
     wrist_roll: 'Wrist roll',
+    shoulder_pitch: 'Shoulder pitch',
+    shoulder_roll: 'Shoulder roll',
+    shoulder_yaw: 'Shoulder yaw',
+    elbow: 'Elbow',
+    wrist_pitch: 'Wrist pitch',
     gripper: 'Gripper',
 };
 
-/** A joint's driver name without the store's ``.pos`` feature suffix (``shoulder_pan.pos`` → ``shoulder_pan``). */
-export const bareJoint = (name: string) => name.replace(/\.pos$/, '');
+const SIDE = /^(left|right)_/;
+
+/**
+ * A joint's driver name without the store's ``.pos`` feature suffix (``shoulder_pan.pos`` → ``shoulder_pan``) and,
+ * on a bimanual arm, without its side (``left_elbow.pos`` → ``elbow``).
+ */
+export const bareJoint = (name: string) => name.replace(/\.pos$/, '').replace(SIDE, '');
+
+/** The arm a bimanual joint belongs to (``left_`` / ``right_``), else ``null``. */
+export const jointSide = (name: string): 'left' | 'right' | null =>
+    (SIDE.exec(name)?.[1] as 'left' | 'right' | undefined) ?? null;
 
 export const jointName = (name: string) => {
     const bare = bareJoint(name);
     return JOINT_NAMES[bare] ?? bare.replaceAll('_', ' ').replace(/^./, (first) => first.toUpperCase());
 };
 
-/** Which way to move a joint, as an arrow: turns for pan, yaw and roll; up and down for lift and flex. */
+/** Which way to move a joint, as an arrow: turns for pan, yaw and roll; up and down for lift, flex, pitch, elbow. */
 export const jointArrow = (joint: string, move: '+' | '-' | null) => {
     if (move === null) {
         return '';
@@ -43,7 +59,7 @@ export const jointArrow = (joint: string, move: '+' | '-' | null) => {
     if (/pan|yaw|roll/.test(name)) {
         return move === '+' ? '↺' : '↻';
     }
-    if (/lift|flex/.test(name)) {
+    if (/lift|flex|pitch|elbow/.test(name)) {
         return move === '+' ? '↑' : '↓';
     }
     return move;
@@ -113,8 +129,8 @@ export const poseOffsets = (
 
 const round = (value: number) => Math.round(Math.abs(value));
 
-const Joints = ({ joints }: { joints: Offset[] }) => (
-    <div className={classes.joints} role='list' aria-label='Joints'>
+const JointList = ({ joints, label }: { joints: Offset[]; label: string }) => (
+    <div className={classes.joints} role='list' aria-label={label}>
         {joints.map(({ name, delta, move }) => {
             const within = Math.abs(delta) <= WITHIN_DEG;
             return (
@@ -127,6 +143,27 @@ const Joints = ({ joints }: { joints: Offset[] }) => (
         })}
     </div>
 );
+
+/** The joints off, largest first; a bimanual arm's in a Left and a Right group. */
+const Joints = ({ joints }: { joints: Offset[] }) => {
+    if (!joints.some(({ name }) => jointSide(name) !== null)) {
+        return <JointList joints={joints} label='Joints' />;
+    }
+    return (
+        <>
+            {(['left', 'right'] as const).map((side) => {
+                const own = joints.filter(({ name }) => jointSide(name) === side);
+                const title = side === 'left' ? 'Left' : 'Right';
+                return own.length === 0 ? null : (
+                    <div key={side} className={classes.armSide}>
+                        <span className={classes.cap}>{title}</span>
+                        <JointList joints={own} label={`${title} joints`} />
+                    </div>
+                );
+            })}
+        </>
+    );
+};
 
 const BigNumber = ({ value, label }: { value: number | null; label: string }) => (
     <div className={classes.bigNumber} data-ok={value !== null && value <= WITHIN_DEG} data-testid='arm-number'>
@@ -142,6 +179,8 @@ export interface ArmStepsProps {
     /** Take over now…: with the jump when the positions compare, else ``null`` (how far is not known). */
     onTakeOverNow: (jump: { degrees: number; joint: string } | null) => void;
     onReconnect: () => void;
+    /** Why the last Take over now… failed (the arm was not released), on the step. */
+    error?: string | null;
     alignment: SchemaAlignment | null;
     observation: SchemaObservationMessage | null;
     fresh: boolean;
@@ -157,6 +196,7 @@ export const ArmSteps = ({
     isLeaderInControl,
     onTakeOverNow,
     onReconnect,
+    error = null,
     alignment,
     observation,
     fresh,
@@ -210,6 +250,11 @@ export const ArmSteps = ({
             <>
                 <div className={classes.armCard} data-tone='warn' data-testid='arm-card'>
                     <div className={classes.armHead}>Can’t compare positions</div>
+                    {error && (
+                        <span className={classes.sub} role='alert'>
+                            {error}
+                        </span>
+                    )}
                     <span className={classes.dim}>{armJoints.map(jointName).join(' · ')}</span>
                     <div className={classes.armFoot}>
                         <Button variant='secondary' isQuiet onPress={() => onTakeOverNow(null)}>
@@ -228,6 +273,11 @@ export const ArmSteps = ({
             <>
                 <div className={classes.armCard} data-tone='warn' data-testid='arm-card'>
                     <div className={classes.armHead}>Match the leader to the arm</div>
+                    {error && (
+                        <span className={classes.sub} role='alert'>
+                            {error}
+                        </span>
+                    )}
                     <BigNumber value={max} label='leader to arm' />
                     <Joints joints={leaderJoints} />
                     <div className={classes.armFoot}>

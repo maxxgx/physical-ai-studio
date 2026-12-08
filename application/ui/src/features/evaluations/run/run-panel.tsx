@@ -178,6 +178,33 @@ const Step = ({
     </div>
 );
 
+/** Start was refused for want of a fresh robot reading: Reconnect, then Start may try again. */
+const StaleStep = ({ run }: { run: RunController }) => {
+    const { send } = useRuntimeSession();
+    return (
+        <Step
+            state='bad'
+            testId='follower-stale'
+            actions={
+                <Button
+                    variant='secondary'
+                    onPress={() => {
+                        void send({ command: 'reload_environment' });
+                        run.clearFollowerStale();
+                    }}
+                >
+                    <Icon>
+                        <Refresh />
+                    </Icon>
+                    <Text>Reconnect</Text>
+                </Button>
+            }
+        >
+            No fresh robot reading
+        </Step>
+    );
+};
+
 /** The model step: loading the exact model, why it could not load, or the Ready line. */
 const ModelStep = ({ run }: { run: RunController }) => {
     const { state } = useRuntimeSession();
@@ -333,7 +360,11 @@ const SceneStep = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: Run
 
 /** Start may go: the exact model is loaded, the scene is ready, and (a real arm) its readings let it. */
 export const isReadyToStart = (run: RunController, armReady: boolean) =>
-    run.phase.kind === 'between' && run.modelLoad.status === 'ready' && run.sceneReady && armReady;
+    run.phase.kind === 'between' &&
+    run.modelLoad.status === 'ready' &&
+    run.sceneReady &&
+    armReady &&
+    !run.followerStale;
 
 export interface PanelProps {
     evaluation: SchemaEvaluation;
@@ -535,6 +566,7 @@ export const RunPanel = (panel: PanelProps) => {
                     {/* While the session ends, nothing loads or resets: no step (a failed load included) shows. */}
                     {panel.restPill !== 'ending' && (
                         <div className={classes.steps}>
+                            {run.followerStale && <StaleStep run={run} />}
                             <ModelStep run={run} />
                             {panel.armSteps}
                             <SceneStep evaluation={evaluation} run={run} />

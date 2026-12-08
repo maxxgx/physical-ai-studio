@@ -44,7 +44,9 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     const phase: RunPhase = derivePhase(evaluation, inFlight);
     const trial = 'trial' in phase ? phase.trial : null;
     const model = trialModel(evaluation, trial);
-    const modelReady = isModelLoaded(state, model);
+    /** Start said the robot changed since Prepare (``environment_mismatch``): prepare again, model loaded or not. */
+    const [mustPrepare, setMustPrepare] = useState(false);
+    const modelReady = isModelLoaded(state, model) && !mustPrepare;
 
     // Readiness of the trial in hand, by attempt.
     const readyKey = trial && phase.kind === 'between' ? `${trial.index}:${trial.attempt ?? 0}` : null;
@@ -105,7 +107,10 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         setLoad({ key: prepareKey, load: { status: 'loading', since: Date.now() } });
         prepareRef
             .current({ params: path(trial.index), body: { session_id } })
-            .then(() => setLoad({ key: prepareKey, load: { status: 'ready' } }))
+            .then(() => {
+                setMustPrepare(false);
+                setLoad({ key: prepareKey, load: { status: 'ready' } });
+            })
             .catch((error: unknown) => {
                 if (errorCode(error) === 'trial_not_pending') {
                     void queryClient.invalidateQueries({ queryKey: ['get', EVALUATION] });
@@ -129,6 +134,8 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     // The session still saves the last episode (``409 session_busy``): Start waits, quietly, until the server's live
     // trial has cleared and a moment has passed for the save to finish.
     const [isWaitingForSave, setIsWaitingForSave] = useState(false);
+    /** Start was refused for want of a fresh follower reading (``follower_stale``): blocked until Reconnect. */
+    const [followerStale, setFollowerStale] = useState(false);
     const liveCleared = evaluation.live == null;
     useEffect(() => {
         if (!isWaitingForSave || !liveCleared) {
@@ -161,9 +168,19 @@ export const useRun = (evaluation: SchemaEvaluation) => {
                 return started;
             })
             .catch((error: unknown) => {
-                if (errorCode(error) === 'session_busy') {
+                const code = errorCode(error);
+                if (code === 'session_busy') {
                     setIsWaitingForSave(true);
-                } else if (stopping.current === null) {
+                } else if (code === 'follower_stale') {
+                    // No fresh robot reading: Start waits for Reconnect.
+                    setFollowerStale(true);
+                } else if (code === 'environment_mismatch') {
+                    // The robot was reloaded or swapped since Prepare: say so, and prepare again.
+                    setStartError('The robot changed since this trial was prepared');
+                    setMustPrepare(true);
+                    setRetries((value) => value + 1);
+                } else if (code !== 'start_expired' && code !== 'start_cancelled' && stopping.current === null) {
+                    // An expired or cancelled Start (a stop won) is back to Ready, unscored, with nothing to say.
                     setStartError(errorMessage(error, 'The trial did not start'));
                 }
                 return null;
@@ -224,19 +241,10 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         }
         const index = trial.index;
         const live = evaluation.live?.index === index ? evaluation.live : null;
-        const pendingStart = startRequest.current?.index === index ? startRequest.current.request : null;
-        const send = async () => {
-            const attempt = pendingStart !== null ? (await pendingStart)?.attempt : (live?.attempt ?? trial.attempt);
-            if (pendingStart !== null && attempt === undefined) {
-                return;
-            }
-            stopAttempt.current = attempt ?? 0;
-            if (!attempt) {
-                throw new Error('No acknowledged attempt to stop');
-            }
-            await abort.mutateAsync({ params: path(index), body: { attempt } });
-        };
-        return stop(send, index, live?.attempt ?? trial.attempt ?? 0);
+        // During Starting… the server takes the attempt this page knows (the one before this Start, 0 at first, or
+        // the new one) and cancels the Start: the stop wins, and the trial stays pending.
+        const attempt = live?.attempt ?? trial.attempt ?? 0;
+        return stop(() => abort.mutateAsync({ params: path(index), body: { attempt } }), index, attempt);
     };
 
     const toggleLabel = (label_id: string, on: boolean) => {
@@ -278,6 +286,9 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         startError,
         /** Start was refused while the last episode still saves: it waits, pending, until the save is done. */
         isWaitingForSave,
+        followerStale,
+        /** Reconnect asked for after ``follower_stale``: Start may try again. */
+        clearFollowerStale: () => setFollowerStale(false),
         startedAt: phase.kind === 'running' || phase.kind === 'stopping' ? startedAt : null,
         startTrial,
         scoreTrial,

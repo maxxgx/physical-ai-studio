@@ -32,7 +32,7 @@ import { TrialEditorDialog } from '../trial-editor';
 import { newEvaluationUrl } from '../urls';
 import { isNotFound, useEvaluationId } from '../use-evaluation-id';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
-import { ArmSteps, jointName, poseOffsets, useArmReadings, WITHIN_DEG } from './arm-card';
+import { ArmSteps, jointName, poseOffsets, TAKEOVER_MAX_DEG, useArmReadings, WITHIN_DEG } from './arm-card';
 import { latestScored, RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
 import { ArmPillKind, isReadyToStart, RunPanel, useIsSimulatedRobot } from './run-panel';
 import { LeaveController, useLeave } from './use-leave';
@@ -330,6 +330,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const fresh = readings.freshFor(isLeaderInControl);
     // A real arm starts only on a fresh robot reading: a missing reference pose warns, a missing reading blocks.
     const armReady = state?.environment != null && (!isRealArm || fresh);
+    const [takeoverError, setTakeoverError] = useState<string | null>(null);
     const [takeOver, setTakeOver] = useState<{ jump: { degrees: number; joint: string } | null } | null>(null);
     const between = run.phase.kind === 'between';
     // Armed once per trial in hand: the server hands the arm to the leader within 3° on fresh readings, by itself.
@@ -345,7 +346,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
             : null;
     useEffect(() => {
         if (armKey !== null) {
-            void send({ command: 'take_over_when_aligned', within_deg: WITHIN_DEG });
+            void send({ command: 'take_over_when_aligned', within_deg: Math.min(WITHIN_DEG, TAKEOVER_MAX_DEG) });
         }
     }, [armKey, send]);
     const poseOffset =
@@ -460,6 +461,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                                 observation={readings.observation}
                                 fresh={fresh}
                                 armJoints={armJoints}
+                                error={takeoverError}
                             />
                         ) : undefined
                     }
@@ -503,7 +505,10 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                         primaryActionLabel='Take over'
                         cancelLabel='Cancel'
                         onPrimaryAction={() =>
-                            void send({ command: 'set_control', control: { type: 'teleop' } as never })
+                            void send({ command: 'set_control', control: { type: 'teleop' } as never }).then((ack) =>
+                                // The arm could not be released to the leader (``release_failed``): said on the step.
+                                setTakeoverError(ack.ok ? null : (ack.error?.message ?? 'The arm was not released'))
+                            )
                         }
                     >
                         {jumpText(takeOver.jump)}
