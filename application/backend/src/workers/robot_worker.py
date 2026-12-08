@@ -50,6 +50,11 @@ DEFAULT_ROBOT_HZ = 100.0
 HOLD_CONFIRM_SAMPLES = 3
 """Fresh, settled measurements near the target in a row before a hold counts as applied."""
 
+HOLD_CONFIRM_S = 0.6
+"""...and spanning at least this long. A driver may repeat cached states for a short while when its bus drops
+replies (OpenArm's SocketCAN transport, for up to 0.5 s, stamped at read time); a streak longer than that cannot be
+made of cached states only."""
+
 
 def hold_key(component: str) -> str:
     """Where a session's robot worker for ``component`` (``environment/follower``) answers a hold."""
@@ -72,6 +77,7 @@ class _Hold:
         self.streak = 0
         self.previous: np.ndarray | None = None
         self.previous_stamp: float | None = None
+        self.streak_from: float | None = None
         self.confirmed: HeldReply | None = None
         self.waiting: list[asyncio.Future[HeldReply]] = []
 
@@ -92,8 +98,11 @@ class _Hold:
         )
         if fresh:
             self.streak = self.streak + 1 if near and settled else 0
+            if self.streak == 1:
+                self.streak_from = stamp
             self.previous, self.previous_stamp = positions.copy(), stamp
-        if self.streak >= HOLD_CONFIRM_SAMPLES:
+        lasted = self.streak_from is not None and stamp - self.streak_from >= HOLD_CONFIRM_S
+        if self.streak >= HOLD_CONFIRM_SAMPLES and lasted:
             self.confirmed = HeldReply(held_at=datetime.datetime.now(tz=datetime.UTC))
             for request in self.waiting:
                 if not request.done():

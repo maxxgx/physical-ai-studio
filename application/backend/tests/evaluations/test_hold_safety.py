@@ -93,3 +93,16 @@ async def test_a_lost_recorder_never_stops_the_arm_from_holding(session, runner,
     if stop == "success":
         stored = (await _read(db_factory, seeded, evaluation)).trials[0]
         assert stored.episode_index is None and "not saved" in stored.error  # no recording, but held
+
+
+async def test_a_hold_is_confirmed_only_after_a_streak_longer_than_a_drivers_cache(session) -> None:
+    """A driver may repeat cached states, freshly stamped, for up to 0.5 s when its bus drops replies (OpenArm's
+    SocketCAN transport): only a settled streak longer than that confirms the hold."""
+    from workers.robot_worker import HOLD_CONFIRM_S
+
+    assert HOLD_CONFIRM_S > 0.5
+    await session.load_environment(make_environment(leader=False))
+    await _until(lambda: session.store.read(STATE) is not None)
+    started = time.monotonic()
+    await asyncio.wait_for(session.hold(), 10)
+    assert time.monotonic() - started >= HOLD_CONFIRM_S
