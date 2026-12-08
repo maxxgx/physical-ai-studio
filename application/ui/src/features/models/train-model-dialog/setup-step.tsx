@@ -6,7 +6,7 @@ import { InlineAlert } from '../../robots/setup-wizard/shared/inline-alert';
 import { formatBytes } from './policies';
 import { PolicyAccessAlert, PolicyAccessBackend } from './policy-access-alert';
 import { PolicySelection } from './policy-selection';
-import { TrainingTargetOption } from './train-model-dialog';
+import { TrainingTargetOption } from './training-target';
 
 export const DEFAULT_MODAL_GPU = 'deployment-default';
 

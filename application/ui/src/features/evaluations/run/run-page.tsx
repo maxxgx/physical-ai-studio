@@ -1,20 +1,399 @@
-import { useEffect } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
 
-import { Loading } from '@geti-ui/ui';
+import {
+    ActionButton,
+    AlertDialog,
+    Button,
+    DialogContainer,
+    Item,
+    Loading,
+    Menu,
+    MenuTrigger,
+    Text,
+} from '@geti-ui/ui';
+import { Checkmark, Close, Image, List, MoreMenu } from '@geti-ui/ui/icons';
+import { clsx } from 'clsx';
+import { useNavigate } from 'react-router';
 
+import { $api } from '../../../api/client';
+import { SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionCamera } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
 import { useProjectId } from '../../projects/use-project';
-import { useEvaluation } from '../api';
-import { evaluationWhen, formatWhen } from '../format';
+import { CameraCell } from '../../runtime-session/cells/camera-cell';
+import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
+import { scenePhotoUrl, useEvaluation } from '../api';
+import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { EvaluationNotFound } from '../list/evaluations-layout';
+import { ScoreDots } from '../score-dots';
+import { SetupLocationState } from '../setup/setup-page';
+import { slotClass, SlotSwatch } from '../slot-swatch';
+import { TrialEditorDialog } from '../trial-editor';
+import { newEvaluationUrl } from '../urls';
 import { isNotFound, useEvaluationId } from '../use-evaluation-id';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
+import { RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
+import { ArmPillKind, RunPanel } from './run-panel';
+import { RunController, useRun } from './use-run';
+
+import classes from './run-page.module.css';
+
+const RUN_AGAIN = '/api/projects/{project_id}/evaluations/{evaluation_id}/run-again';
+
+/** While the model drives or a start, stop or save is unresolved, the page is guarded: no Results, no ⋮ exits. */
+export const isGuarded = (phase: RunPhase) => phase.kind !== 'between' && phase.kind !== 'finished';
+
+const pickCamera = (cameras: SchemaSessionCamera[], pattern: RegExp, not?: SchemaSessionCamera) =>
+    cameras.find((camera) => camera !== not && pattern.test(`${camera.name} ${camera.key}`)) ??
+    cameras.find((camera) => camera !== not);
+
+/** Overview at 4:3, the gripper and the scene photo stacked beside it; the photo never covers the live view. */
+const Stage = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => {
+    const { project_id } = useProjectId();
+    const { state } = useRuntimeSession();
+    const cameras = state?.environment?.cameras ?? [];
+    const overview = pickCamera(cameras, /overview|top|front|scene/i);
+    const gripper = pickCamera(cameras, /grip|wrist|hand/i, overview);
+    const trial = run.trial ?? (evaluation.trials ?? []).at(-1) ?? null;
+    const scene = trialScene(evaluation, trial);
+    const number = trial ? sceneNumber(evaluation, trial.scene_id) : 0;
+    const isRecording = state?.dataset?.is_recording === true;
+
+    const camera = (item: SchemaSessionCamera | undefined, name: string) => (
+        <div className={classes.camera}>
+            {item ? <CameraCell camera_id={item.camera_id} /> : <span className={classes.noFeed}>{name}</span>}
+            <span className={classes.camName}>
+                <span className={classes.camDot} aria-hidden />
+                {item?.name ?? name}
+            </span>
+        </div>
+    );
+
+    return (
+        <div className={classes.stage}>
+            <div className={clsx(classes.camera, classes.main)}>
+                {overview ? (
+                    <CameraCell camera_id={overview.camera_id} />
+                ) : (
+                    <span className={classes.noFeed}>overview</span>
+                )}
+                {isRecording && (
+                    <span className={classes.rec} data-testid='recording'>
+                        <b aria-hidden />
+                        Recording
+                    </span>
+                )}
+                <span className={classes.camName}>
+                    <span className={classes.camDot} aria-hidden />
+                    {overview?.name ?? 'overview'}
+                </span>
+            </div>
+            <div className={classes.side}>
+                {camera(gripper, 'gripper')}
+                <div className={classes.camera}>
+                    {scene?.photo ? (
+                        <img src={scenePhotoUrl(project_id, scene.photo)} alt={`Scene ${number}`} />
+                    ) : (
+                        <span className={classes.noFeed}>
+                            <Image />
+                        </span>
+                    )}
+                    <span className={classes.camName}>Scene {number} photo</span>
+                </div>
+            </div>
+        </div>
+    );
+};
+
+const QueueTile = ({
+    evaluation,
+    trial,
+    isCurrent,
+    phase,
+}: {
+    evaluation: SchemaEvaluation;
+    trial: SchemaEvaluationTrial;
+    isCurrent: boolean;
+    phase: RunPhase;
+}) => {
+    const model = trialModel(evaluation, trial);
+    const timeout = evaluation.labels.find((label) => label.builtin === 'timeout');
+    const seconds = trialSeconds(trial);
+    const right =
+        trial.status === 'scored'
+            ? timeout && (trial.label_ids ?? []).includes(timeout.id)
+                ? 'Timeout'
+                : seconds !== null
+                  ? formatDuration(seconds)
+                  : ''
+            : trial.status === 'skipped'
+              ? 'Skipped'
+              : isCurrent && phase.kind === 'running'
+                ? 'Now'
+                : isCurrent && phase.kind === 'starting'
+                  ? 'Starting'
+                  : isCurrent && phase.kind === 'stopping'
+                    ? 'Stopping'
+                    : '';
+    return (
+        <div
+            className={clsx(classes.tile, slotClass(slotOf(evaluation, trial.model_id)))}
+            data-current={isCurrent}
+            data-status={trial.status}
+            title={`${model?.name ?? ''} · Scene ${sceneNumber(evaluation, trial.scene_id)}`}
+            data-testid={`queue-${trialNumber(trial.index)}`}
+        >
+            <span className={classes.tileTop}>
+                <b>{trialNumber(trial.index)}</b>
+                <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />
+                <span className={classes.tileModel}>{model?.name}</span>
+            </span>
+            <span className={classes.tileBottom}>
+                <span>Scene {sceneNumber(evaluation, trial.scene_id)}</span>
+                <span>{right}</span>
+                {trial.status === 'scored' && (
+                    <span className={clsx(classes.mark, trial.result === 'success' ? classes.ok : classes.fail)}>
+                        {trial.result === 'success' ? <Checkmark /> : <Close />}
+                    </span>
+                )}
+            </span>
+        </div>
+    );
+};
+
+/** The trial queue: number, model, scene and result of every trial, docked under the cameras. */
+const Queue = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => (
+    <div className={classes.queue} aria-label='Trials'>
+        {(evaluation.trials ?? []).map((trial) => (
+            <QueueTile
+                key={trial.index}
+                evaluation={evaluation}
+                trial={trial}
+                phase={run.phase}
+                isCurrent={run.trial?.index === trial.index && run.phase.kind !== 'finished'}
+            />
+        ))}
+    </div>
+);
+
+/** Results so far, over the cameras: each model's trials by scene, and its score. */
+const ResultsSoFar = ({ evaluation, onClose }: { evaluation: SchemaEvaluation; onClose: () => void }) => {
+    const trials = evaluation.trials ?? [];
+    return (
+        <section className={classes.results} aria-label='Results so far'>
+            <div className={classes.resultsHead}>
+                <h2>Results so far</h2>
+                <span className={classes.dim}>
+                    {trials.filter((trial) => trial.status === 'scored').length} of {trials.length} scored
+                </span>
+                <span className={classes.spacer} />
+                <Button variant='secondary' onPress={onClose}>
+                    Cameras
+                </Button>
+            </div>
+            <table className={classes.resultsGrid}>
+                <thead>
+                    <tr>
+                        <th />
+                        {evaluation.scenes.map((scene, index) => (
+                            <th key={scene.id}>Scene {index + 1}</th>
+                        ))}
+                        <th />
+                    </tr>
+                </thead>
+                <tbody>
+                    {evaluation.models.map((model) => {
+                        const own = trials.filter((trial) => trial.model_id === model.model_id);
+                        const done = own.filter((trial) => trial.status === 'scored');
+                        return (
+                            <tr key={model.model_id}>
+                                <th>
+                                    <SlotSwatch slot={slotOf(evaluation, model.model_id)} /> {model.name}
+                                </th>
+                                {evaluation.scenes.map((scene) => (
+                                    <td key={scene.id}>
+                                        {own
+                                            .filter((trial) => trial.scene_id === scene.id)
+                                            .map((trial) => (
+                                                <span
+                                                    key={trial.index}
+                                                    className={clsx(
+                                                        classes.mark,
+                                                        trial.status !== 'scored'
+                                                            ? classes.todo
+                                                            : trial.result === 'success'
+                                                              ? classes.ok
+                                                              : classes.fail
+                                                    )}
+                                                >
+                                                    {trial.status === 'scored' &&
+                                                        (trial.result === 'success' ? <Checkmark /> : <Close />)}
+                                                </span>
+                                            ))}
+                                    </td>
+                                ))}
+                                <td>
+                                    <ScoreDots
+                                        successes={done.filter((trial) => trial.result === 'success').length}
+                                        n={done.length}
+                                        planned={own.length}
+                                        isFinished={done.length === own.length}
+                                    />
+                                </td>
+                            </tr>
+                        );
+                    })}
+                </tbody>
+            </table>
+        </section>
+    );
+};
+
+export interface RunExits {
+    /** Back, browser back and Leave, resume later: once the arm is held. */
+    leave: () => void;
+    finishEarly: () => void;
+    /** What the panel shows while stopping (still stopping, ending the session, leaving once held). */
+    stoppingBanner?: ReactNode;
+    /** The arm's state between trials. */
+    restPill: ArmPillKind;
+}
+
+/** The run page's exits; U7 makes them wait for the arm's hold. */
+const useRunExits = (evaluation: SchemaEvaluation, _run: RunController, onFinish: () => void): RunExits => {
+    const { project_id } = useProjectId();
+    const navigate = useNavigate();
+    const { state } = useRuntimeSession();
+    const results = paths.project.evaluations.show({ project_id, evaluation_id: evaluation.id ?? '' });
+    return {
+        leave: () => navigate(results),
+        finishEarly: onFinish,
+        restPill: state?.environment == null ? 'off' : state.control?.type === 'teleop' ? 'leader' : 'held',
+    };
+};
+
+const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
+    const { project_id } = useProjectId();
+    const navigate = useNavigate();
+    const { state } = useRuntimeSession();
+    const run = useRun(evaluation);
+    const [isResultsOpen, setResultsOpen] = useState(false);
+    const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
+    const [isFinishing, setIsFinishing] = useState(false);
+    const exits = useRunExits(evaluation, run, () => setIsFinishing(true));
+    const runAgain = $api.useMutation('post', RUN_AGAIN);
+    const guarded = isGuarded(run.phase);
+    const trials = evaluation.trials ?? [];
+    const notRun = trials.filter((trial) => trial.status === 'pending').length;
+    const shown = run.trial ? run.trial.index + 1 : trials.length;
+
+    useEffect(() => {
+        if (guarded) {
+            setResultsOpen(false);
+        }
+    }, [guarded]);
+
+    const onRunAgain = async () => {
+        const draft = await runAgain.mutateAsync({
+            params: { path: { project_id, evaluation_id: evaluation.id ?? '' } },
+        });
+        const handover: SetupLocationState = { sceneSetChange: draft.scene_set };
+        navigate(newEvaluationUrl(project_id, { draftId: draft.id }), { state: handover });
+    };
+
+    return (
+        <>
+            <WorkspaceHeader
+                onBack={exits.leave}
+                title={evaluation.scene_set_name || evaluation.name}
+                subtitle={formatWhen(evaluationWhen(evaluation))}
+                robot={
+                    <span className={classes.robot}>
+                        <span className={classes.robotDot} data-state={state?.environment ? 'on' : 'off'} aria-hidden />
+                        {state?.environment?.name ?? 'Robot'}
+                    </span>
+                }
+            >
+                <span className={classes.progress} data-testid='trial-progress'>
+                    {run.phase.kind === 'finished' ? (
+                        `${trials.filter((trial) => trial.status === 'scored').length} of ${trials.length} scored`
+                    ) : (
+                        <>
+                            Trial <b>{trialNumber(shown - 1)}</b> / {String(trials.length).padStart(2, '0')}
+                        </>
+                    )}
+                </span>
+                <Button
+                    variant='secondary'
+                    style='outline'
+                    isDisabled={guarded}
+                    aria-pressed={isResultsOpen}
+                    onPress={() => setResultsOpen(!isResultsOpen)}
+                >
+                    <List />
+                    <Text>Results</Text>
+                </Button>
+                <MenuTrigger>
+                    <ActionButton isQuiet aria-label='More'>
+                        <MoreMenu />
+                    </ActionButton>
+                    <Menu
+                        disabledKeys={guarded ? ['leave', 'finish'] : run.phase.kind === 'finished' ? ['finish'] : []}
+                        onAction={(key) => (key === 'leave' ? exits.leave() : exits.finishEarly())}
+                    >
+                        <Item key='leave'>Leave, resume later</Item>
+                        <Item key='finish'>Finish early…</Item>
+                    </Menu>
+                </MenuTrigger>
+            </WorkspaceHeader>
+            <main className={classes.body}>
+                <div className={classes.left}>
+                    {isResultsOpen ? (
+                        <ResultsSoFar evaluation={evaluation} onClose={() => setResultsOpen(false)} />
+                    ) : (
+                        <Stage evaluation={evaluation} run={run} />
+                    )}
+                    <Queue evaluation={evaluation} run={run} />
+                </div>
+                <RunPanel
+                    evaluation={evaluation}
+                    run={run}
+                    restPill={exits.restPill}
+                    armReady={state?.environment != null}
+                    isCovered={isResultsOpen}
+                    onUncover={() => setResultsOpen(false)}
+                    onEdit={setEditing}
+                    onNote={setEditing}
+                    stoppingBanner={exits.stoppingBanner}
+                    onRunAgain={() => void onRunAgain()}
+                />
+            </main>
+            <DialogContainer onDismiss={() => setEditing(null)}>
+                {editing !== null && (
+                    <TrialEditorDialog evaluation={evaluation} trial={editing} close={() => setEditing(null)} />
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={() => setIsFinishing(false)}>
+                {isFinishing && (
+                    <AlertDialog
+                        title='Finish now?'
+                        variant='confirmation'
+                        primaryActionLabel='Finish'
+                        cancelLabel='Cancel'
+                        onPrimaryAction={() => void run.finishEarly()}
+                    >
+                        {notRun === 1 ? '1 trial won’t be run' : `${notRun} trials won’t be run`}
+                    </AlertDialog>
+                )}
+            </DialogContainer>
+        </>
+    );
+};
 
 /** ``/evaluations/:evaluation_id/run``: the evaluation's trials, one at a time, on its robot. */
 export const RunPage = () => {
     const { project_id } = useProjectId();
     const evaluation_id = useEvaluationId();
-    const { data: evaluation, error, isPending } = useEvaluation(project_id, evaluation_id);
+    const { data: evaluation, error, isPending } = useEvaluation(project_id, evaluation_id, { poll: true });
     const { setEnvironmentId } = useWorkspaceRobot();
     const environmentId = evaluation?.environment_id ?? null;
 
@@ -25,7 +404,6 @@ export const RunPage = () => {
         }
     }, [environmentId, setEnvironmentId]);
 
-    const back = paths.project.evaluations.show({ project_id, evaluation_id });
     if (isPending) {
         return <Loading mode='inline' />;
     }
@@ -37,14 +415,5 @@ export const RunPage = () => {
             </>
         );
     }
-    return (
-        <>
-            <WorkspaceHeader
-                backHref={back}
-                title={evaluation.name}
-                subtitle={formatWhen(evaluationWhen(evaluation))}
-            />
-            <div />
-        </>
-    );
+    return <RunView evaluation={evaluation} />;
 };

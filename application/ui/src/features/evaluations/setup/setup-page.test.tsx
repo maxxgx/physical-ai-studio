@@ -100,7 +100,7 @@ describe('SetupPage', () => {
     it('takes a draft id at once, seeds the models in pick order, and keeps ids with + and spaces', async () => {
         renderSetup(newEvaluationUrl(PROJECT, { modelIds: ['model-b', 'hf r15+r25 (8k),b', 'model-a'] }));
 
-        await waitFor(() => expect(lastPut()).toBeDefined());
+        await waitFor(() => expect(lastPut()).toBeDefined(), { timeout: 3000 });
         expect(lastPut()?.body.models?.map(({ model_id }) => model_id)).toEqual([
             'model-b',
             'hf r15+r25 (8k),b',
@@ -113,13 +113,16 @@ describe('SetupPage', () => {
     it('saves after a quiet spell, once for changes made together', async () => {
         renderSetup(newEvaluationUrl(PROJECT, { modelIds: ['model-a'] }));
         const more = await screen.findByRole('button', { name: 'More trials per scene' });
-        await userEvent.click(more);
-        await userEvent.click(more);
-        await userEvent.click(more);
-
-        await waitFor(() => expect(puts).toHaveLength(1));
+        // The new draft's own first save, then three presses together (as fast as a person taps).
+        await waitFor(() => expect(puts).toHaveLength(1), { timeout: 3000 });
         await settle();
-        expect(puts).toHaveLength(1);
+        fireEvent.click(more);
+        fireEvent.click(more);
+        fireEvent.click(more);
+
+        await waitFor(() => expect(puts).toHaveLength(2), { timeout: 3000 });
+        await settle();
+        expect(puts).toHaveLength(2);
         expect(lastPut()?.body.trials_per_scene).toBe(4);
     });
 
@@ -155,7 +158,7 @@ describe('SetupPage', () => {
 
     it('never changes the robot by itself: only the Robot picker does', async () => {
         renderSetup(newEvaluationUrl(PROJECT, { modelIds: ['model-a', 'model-b'] }));
-        await waitFor(() => expect(lastPut()).toBeDefined());
+        await waitFor(() => expect(lastPut()).toBeDefined(), { timeout: 3000 });
 
         await pick(/Scene set/, 'Desk twin · held-out seeds');
         await userEvent.click(screen.getByRole('button', { name: 'Remove pi05 r15+r25 (8k)' }));

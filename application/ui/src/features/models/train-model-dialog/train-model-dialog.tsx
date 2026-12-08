@@ -26,6 +26,7 @@ import { TrainingDeviceInfo } from './training-device-info';
 import { MIN_EPOCHS_FOR_SNAPFLOW, TrainingParameters } from './training-parameters';
 import { getEstimatedTrainingSteps, TRAINING_VAL_SPLIT } from './training-steps';
 import { TrainingSummaryNote } from './training-summary-note';
+import type { TrainingTargetOption } from './training-target';
 import { useExportBackends } from './use-export-backends';
 import { useFeatureMapping } from './use-feature-mapping';
 import { pickBestDevice, useTrainingDevices } from './use-training-devices';
@@ -41,18 +42,7 @@ interface TrainModelDialogProps {
     defaultMaxEpochs?: number;
 }
 
-export type TrainingTargetKind = 'local' | 'trainer';
-
-export type TrainingTargetStatusVariant = 'positive' | 'notice' | 'negative' | 'neutral' | 'yellow';
-
-export type TrainingTargetOption = {
-    id: string;
-    label: string;
-    /** `local` or `trainer:<remote_trainer_id>`. */
-    kind: TrainingTargetKind;
-    statusVariant: TrainingTargetStatusVariant;
-    statusLabel: string;
-};
+export type { TrainingTargetKind, TrainingTargetOption, TrainingTargetStatusVariant } from './training-target';
 
 const LOCAL_TARGET_ID = 'local';
 
