@@ -241,7 +241,10 @@ def test_scoring_needs_a_trial_that_ran_and_the_evaluations_own_labels(client: T
     assert client.patch(f"{trials}/0", json={"attempt": 1, "label_ids": []}).status_code == 400
     assert _evaluation(client, seeded, _scene_set(client, seeded), outcomes=[{"name": "x"}]).status_code == 400
     assert client.post(f"{trials}/0/stop").json()["error_code"] == "trial_not_running"
-    started = client.post(f"{trials}/0/start", json={"session_id": "gone", "attempt": 0})
+    started = client.post(
+        f"{trials}/0/start",
+        json={"session_id": "gone", "attempt": 0, "request_id": "start-0001", "prepare_token": "x"},
+    )
     assert started.status_code == 404
 
 

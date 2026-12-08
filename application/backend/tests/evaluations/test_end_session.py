@@ -9,7 +9,7 @@ import pytest
 from api import runtime_sessions
 from api.runtime_sessions import end_runtime_session
 from exceptions import BaseException as StudioError
-from exceptions import ResourceNotFoundError
+from exceptions import ResourceNotFoundError, RuntimeSessionCommandError
 from schemas.evaluation import TrialScore
 from tests.runtime_session.fixtures import make_environment
 
@@ -166,3 +166,30 @@ async def test_a_closing_session_clears_the_trial_only_once_its_teardown_is_conf
     await closing
     assert (trial.status, trial.aborts) == ("pending", 1)
     assert runner.live(evaluation.id) is None
+
+
+async def test_end_session_waits_for_an_environment_still_connecting(session, registry, monkeypatch) -> None:
+    """Review r2 #3: End during an acquisition must not succeed before the acquired worker is released."""
+    from runtime_session.environment import Environment
+
+    connected = asyncio.Event()
+    environment_enter = Environment.__aenter__
+
+    async def slow_enter(self):
+        await connected.wait()  # the follower waits for its device
+        return await environment_enter(self)
+
+    monkeypatch.setattr(Environment, "__aenter__", slow_enter)
+    monkeypatch.setattr(runtime_sessions, "END_WITHIN_S", 0.5)
+    loading = asyncio.create_task(session.load_environment(make_environment()))
+    await asyncio.sleep(0.3)
+    with pytest.raises(StudioError) as refused:
+        await end_runtime_session(session.id, registry)
+    assert refused.value.http_status == 504  # not before the connecting worker is released
+    connected.set()
+    with pytest.raises(RuntimeSessionCommandError) as closed:
+        await loading
+    assert closed.value.error_code == "session_closed"
+    await asyncio.wait_for(session._until_finished(None), 30)
+    assert session._environment.value is None  # never installed after close
+    assert registry.get(session.id) is None

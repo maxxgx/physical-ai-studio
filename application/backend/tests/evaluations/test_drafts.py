@@ -75,8 +75,12 @@ def _put(client: TestClient, seeded: Seeded, body: dict, draft_id: UUID | None =
     return client.put(f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft_id or uuid4()}", json=body)
 
 
-def _start(client: TestClient, seeded: Seeded, draft_id: str) -> Any:
-    return client.post(f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft_id}/start")
+def _start(client: TestClient, seeded: Seeded, draft_id: str, body_hash: str | None = None) -> Any:
+    """Start the draft as the client saw it last (its body hash), as the setup page does."""
+    base = f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft_id}"
+    if body_hash is None:
+        body_hash = client.get(base).json()["body_hash"]
+    return client.post(f"{base}/start", json={"body_hash": body_hash})
 
 
 async def _count(db, table, *where) -> int:
@@ -304,3 +308,19 @@ async def test_a_started_draft_is_consumed_even_after_its_evaluation_is_deleted(
     assert await _count(db, DatasetDB, DatasetDB.kind == "evaluation") == 1  # only the kept recording
     edited = _put(client, seeded, _body(seeded, _set(client, seeded)), UUID(draft["id"]))
     assert (edited.status_code, edited.json()["error_code"]) == (409, "draft_submitted")
+
+
+def test_start_refuses_a_body_the_client_never_saw(client, db, seeded) -> None:
+    """Review r2 #12: tab A acknowledged one robot; tab B saved another under the same draft id."""
+    draft_id = uuid4()
+    seen = _put(client, seeded, _body(seeded, _set(client, seeded)), draft_id).json()
+    assert seen["body_hash"]
+    changed = _put(client, seeded, _body(seeded, _set(client, seeded), trials_per_scene=3), draft_id).json()
+    assert changed["body_hash"] != seen["body_hash"]
+    refused = _start(client, seeded, str(draft_id), seen["body_hash"])
+    assert (refused.status_code, refused.json()["error_code"]) == (409, "draft_changed")
+    assert refused.json()["body_hash"] == changed["body_hash"]
+    assert client.get(f"/api/projects/{seeded.project_id}/evaluations").json() == []
+    started = _start(client, seeded, str(draft_id), changed["body_hash"])
+    assert (started.status_code, started.json()["trials_per_scene"]) == (201, 3)
+    assert client.post(f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft_id}/start").status_code == 400

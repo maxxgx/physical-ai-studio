@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 
@@ -18,6 +19,21 @@ from .test_runner import _dataset, _evaluation, _go, _log, _read, _until
 if TYPE_CHECKING:
     from runtime_session.session import RuntimeSession
     from services.evaluation_runner import EvaluationRunner
+
+
+async def _start(runner, seeded, evaluation, index, session, attempt, *, request_id=None, token=None):
+    """Prepare (for a fresh token, unless given one), then Start, as the run page does."""
+    if token is None:
+        token = (await runner.prepare_trial(seeded.project_id, evaluation.id, index, session.id)).prepare_token
+    return await runner.start_trial(
+        seeded.project_id,
+        evaluation.id,
+        index,
+        session.id,
+        attempt,
+        request_id=request_id or uuid4().hex[:12],
+        prepare_token=token,
+    )
 
 
 def _order(session: RuntimeSession, runner: EvaluationRunner, evaluation_id) -> list[str]:
@@ -67,17 +83,17 @@ async def test_start_without_prepare_is_refused(session, runner, db_factory, see
     await session.load_environment(make_environment())
     evaluation = await _evaluation(db_factory, seeded)
     with pytest.raises(EvaluationError) as refused:
-        await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id, 0)
+        await _start(runner, seeded, evaluation, 0, session, 0, token="never-prepared")
     assert refused.value.error_code == "model_not_ready"
-    # Another model than the trial's is not ready either.
-    await runner.prepare_trial(seeded.project_id, evaluation.id, 0, session.id)
+    # A token is for its own trial: another trial (another model) is not ready with it.
+    token = (await runner.prepare_trial(seeded.project_id, evaluation.id, 0, session.id)).prepare_token
     trial = (await _read(db_factory, seeded, evaluation)).trials[0]
     other = next(t for t in evaluation.trials if t.model_id != trial.model_id)
     with pytest.raises(EvaluationError) as refused:
-        await runner.start_trial(seeded.project_id, evaluation.id, other.index, session.id, 0)
+        await _start(runner, seeded, evaluation, other.index, session, 0, token=token)
     assert refused.value.error_code == "model_not_ready"
     with pytest.raises(EvaluationError) as refused:
-        await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id, 3)
+        await _start(runner, seeded, evaluation, 0, session, 3, token=token)
     assert refused.value.error_code == "stale_attempt"
 
 
@@ -98,7 +114,7 @@ async def test_the_clock_starts_on_the_acknowledgement(session, runner, db_facto
     session.start_model_episode = recording
     session._open_model_episode = opening
     await runner.prepare_trial(seeded.project_id, evaluation.id, 0, session.id)
-    started = await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id, 0)
+    started = await _start(runner, seeded, evaluation, 0, session, 0)
     assert phases == ["starting"]
     assert started.started_at == replies[0].control_acked_at
     assert (started.status, started.attempt) == ("running", 1)
@@ -125,7 +141,7 @@ async def test_a_failed_start_leaves_the_trial_pending_on_the_same_attempt(
 
     session.start_model_episode = failing
     with pytest.raises(EvaluationError) as refused:
-        await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id, 0)
+        await _start(runner, seeded, evaluation, 0, session, 0)
     assert (refused.value.error_code, refused.value.details["half"], refused.value.http_status) == (
         "start_failed",
         half,
@@ -177,7 +193,7 @@ async def test_result_and_abort_answer_on_the_hold_before_the_save_is_done(sessi
     assert refreshed.live.phase == "saving"
     # The next trial waits for the save.
     with pytest.raises(EvaluationError) as refused:
-        await runner.start_trial(seeded.project_id, evaluation.id, 1, session.id, 0)
+        await _start(runner, seeded, evaluation, 1, session, 0)
     assert refused.value.error_code == "session_busy"
     await _until(lambda: runner.running_trial(evaluation.id) is None, within=10)
     assert (await _read(db_factory, seeded, evaluation)).trials[0].episode_index == 0
@@ -240,3 +256,34 @@ async def test_finishing_with_trials_left_is_finished_early(db_factory, seeded) 
             seeded.project_id, evaluation.id, EvaluationUpdate(status="finished")
         )
     assert (finished.status, finished.finished_early) == ("finished", True)
+
+
+async def test_a_cancelled_time_limit_never_lets_go_of_another_stop(session, runner, db_factory, seeded) -> None:
+    """Review r2 #6: the time limit, waiting for the lock, is cancelled by a manual stop whose hold is outstanding;
+    it must not clear the trial."""
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded, time_limit_s=0.4)
+    await _go(runner, seeded.project_id, evaluation.id, 0, session.id)
+    read, hold = runner._read, session.hold
+    receipt = asyncio.Event()
+
+    async def slow_read(*args, **kwargs):
+        await asyncio.sleep(0.6)  # the time limit fires meanwhile and waits for the lock
+        return await read(*args, **kwargs)
+
+    async def slow_hold(*args, **kwargs):
+        await receipt.wait()
+        return await hold(*args, **kwargs)
+
+    runner._read = slow_read
+    session.hold = slow_hold
+    stopping = asyncio.create_task(
+        runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
+    )
+    await asyncio.sleep(1.2)
+    live = runner.live(evaluation.id)
+    assert live is not None and (live.phase, live.held_at) == ("stopping", None)  # still owned by the manual stop
+    runner._read = read
+    receipt.set()
+    scored = await asyncio.wait_for(stopping, 15)
+    assert (scored.result, scored.held_at is not None) == ("success", True)

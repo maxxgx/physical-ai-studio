@@ -16,7 +16,9 @@ See the "Controls" section of docs/feature_plans/runtime-inhousing-plan.md.
 from __future__ import annotations
 
 import threading
+import time
 from abc import abstractmethod
+from collections.abc import Callable
 from contextlib import ExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -27,7 +29,7 @@ from workers.base import ThreadWorker
 from workers.rate import Rate
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable
 
     from pydantic import BaseModel
 
@@ -44,31 +46,62 @@ CHANGED = "evt/control"
 
 
 class RevocableStore:
-    """The store as one control sees it: once revoked, its writes are dropped.
+    """The store as one control sees it: its writes land only while it is granted and not revoked.
 
     A control's thread may outlive its stop (a model's inference can take longer than the join waits); a write it
     makes after that must never move the arm. ``revoke`` waits for a write in progress, so after it returns no
-    write from this control lands.
+    write from this control lands. A control can also start shut (``shut``) and be granted later (``grant``), so
+    nothing it does while it starts up reaches the arm. ``guard`` checks the first write once granted: refused,
+    the gate is revoked and ``refused`` is set.
     """
 
     def __init__(self, store: Store) -> None:
         self._store = store
         self._lock = threading.Lock()
         self._revoked = False
+        self._granted = True
+        self.guard: Callable[[Any], bool] | None = None
+        self._checked = False
+        self.refused = threading.Event()
+        self.held_back: tuple[Any, float] | None = None
+        """The last write dropped while shut, and when (monotonic): what the control would command if granted."""
 
     def revoke(self) -> None:
         with self._lock:
             self._revoked = True
 
+    def shut(self) -> None:
+        with self._lock:
+            self._granted = False
+
+    def grant(self) -> None:
+        with self._lock:
+            self._granted = True
+
     @property
     def revoked(self) -> bool:
         return self._revoked
 
+    @property
+    def checked(self) -> bool:
+        """Whether the first write since the grant went through the guard."""
+        return self._checked
+
     def write(self, key: str, values: Any, *, timestamp: float) -> None:
         with self._lock:
-            if self._revoked:
-                logger.warning("A stopped control wrote {!r} late; dropped", key)
+            if self._revoked or not self._granted:
+                if self._revoked:
+                    logger.warning("A stopped control wrote {!r} late; dropped", key)
+                else:
+                    self.held_back = (values, time.monotonic())
                 return
+            if self.guard is not None and not self._checked:
+                self._checked = True
+                if not self.guard(values):
+                    self._revoked = True
+                    self.refused.set()
+                    logger.warning("A control's first {!r} was refused by its guard; the arm stays held", key)
+                    return
             self._store.write(key, values, timestamp=timestamp)
 
     def __getattr__(self, name: str) -> Any:

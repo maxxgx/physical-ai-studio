@@ -46,7 +46,14 @@ from schemas.evaluation import (
     TrialScore,
     TrialStart,
 )
-from schemas.evaluation_draft import EvaluationDraft, EvaluationDraftBody, RunAgainDraft, StartFailed, StartRefused
+from schemas.evaluation_draft import (
+    DraftStart,
+    EvaluationDraft,
+    EvaluationDraftBody,
+    RunAgainDraft,
+    StartFailed,
+    StartRefused,
+)
 from services.evaluation_drafts import EvaluationDraftService
 from services.evaluation_runner import EvaluationRunner
 from services.evaluation_service import MAX_PHOTO_BYTES, EvaluationService
@@ -321,7 +328,15 @@ async def start_trial(
 
     The response is that acknowledgement: the trial runs, and its ``started_at`` (the clock) is the ack time.
     """
-    return await runner.start_trial(project_id, evaluation_id, index, start.session_id, start.attempt)
+    return await runner.start_trial(
+        project_id,
+        evaluation_id,
+        index,
+        start.session_id,
+        start.attempt,
+        request_id=start.request_id,
+        prepare_token=start.prepare_token,
+    )
 
 
 @evaluations.post("/{evaluation_id}/trials/{index}/stop")
@@ -380,7 +395,9 @@ async def abort_trial(
     Returns once the follower holds. Esc and Stop and leave both abort. Refused (409) once that attempt is no longer
     running, e.g. the time limit scored it first.
     """
-    return await runner.abort_trial(project_id, evaluation_id, index, abort.attempt)
+    return await runner.abort_trial(
+        project_id, evaluation_id, index, abort.attempt, request_id=abort.request_id, session_id=abort.session_id
+    )
 
 
 @evaluations.post("/{evaluation_id}/trials/{index}/reset")
@@ -388,6 +405,8 @@ async def reset_trial(
     project_id: UUID, evaluation_id: UUID, index: int, reset: TrialAttempt, runner: EvaluationRunnerDep
 ) -> EvaluationTrial:
     """Run an unscored attempt again (Prepare retry); a running one's episode is discarded. Never a scored trial."""
+    if reset.attempt is None:
+        raise EvaluationError("Send the attempt to run again.", error_code="attempt_required", http_status=400)
     return await runner.reset_trial(project_id, evaluation_id, index, reset.attempt)
 
 
@@ -436,13 +455,19 @@ async def get_draft(project_id: UUID, draft_id: UUID, session: AsyncSessionDep) 
     },
 )
 async def start_draft(
-    project_id: UUID, draft_id: UUID, session: AsyncSessionDep, response: Response, runner: EvaluationRunnerDep
+    project_id: UUID,
+    draft_id: UUID,
+    start: DraftStart,
+    session: AsyncSessionDep,
+    response: Response,
+    runner: EvaluationRunnerDep,
 ) -> Evaluation:
     """Start the evaluation: its recording (``kind=evaluation``) and the evaluation are made in one transaction.
 
-    Keyed by the draft id: a repeat returns the evaluation already started (200).
+    Keyed by the draft id: a repeat returns the evaluation already started (200). ``body_hash`` must be the
+    draft's current one: else ``409 draft_changed``, nothing started.
     """
-    evaluation, created = await EvaluationDraftService(session).start(project_id, draft_id)
+    evaluation, created = await EvaluationDraftService(session).start(project_id, draft_id, start.body_hash)
     if not created:
         response.status_code = status.HTTP_200_OK
     return await runner.refresh(project_id, evaluation)

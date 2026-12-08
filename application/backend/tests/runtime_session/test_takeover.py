@@ -17,7 +17,7 @@ import pytest
 from api.runtime_ws import HEARTBEAT_S, _sample_store
 from exceptions import RuntimeSessionCommandError
 from schemas.runtime_session import TakeOverWhenAlignedCommand, TeleopControlConfig
-from tests.runtime_session.fixtures import LEADER_ID, make_environment
+from tests.runtime_session.fixtures import FOLLOWER_ID, LEADER_ID, make_environment
 from tests.workers.fake_robot import FakeRobot
 
 REBOT = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll", "gripper"]
@@ -200,5 +200,76 @@ async def test_takeover_revalidates_at_handoff_after_waiting_for_the_lock(new_se
     await asyncio.sleep(0.6)
     assert session.state().control is None  # never engaged on the old decision
     assert session.state().takeover is not None  # still armed: the dwell counts again
+    _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 1.0)
+    await _until(lambda: session.state().control == TeleopControlConfig())
+
+
+async def test_release_and_hold_takes_the_arm_from_teleop_with_a_receipt(new_session, fake_cameras) -> None:
+    """Coordinator r2 (Astra #7, backend): one operation that disarms, unloads teleop and returns a hold receipt,
+    never behind dataset work."""
+    from runtime_session.bus import command_key
+    from schemas.runtime_session import HeldReply, ReleaseAndHoldCommand
+
+    session = await _held(new_session)
+    await session.take_over_when_aligned(_command())
+    _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 1.0)
+    await _until(lambda: session.state().control == TeleopControlConfig())
+    taken, release = asyncio.Event(), asyncio.Event()
+
+    async def busy() -> None:  # a dataset copy-back owns the session lock
+        async with session._lock:
+            taken.set()
+            await release.wait()
+
+    hog = asyncio.create_task(busy())
+    await taken.wait()
+    asking = asyncio.create_task(
+        session.bus.request(
+            command_key("release_and_hold"), ReleaseAndHoldCommand(request_id="1"), HeldReply, timeout=30
+        )
+    )
+    await asyncio.sleep(0.5)
+    # Latched at once: moving the leader no longer moves the arm, though teleop is still being unloaded.
+    before = session.follower_reading()[0]
+    _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 20.0)
+    await asyncio.sleep(0.4)
+    assert session.follower_reading()[0] == pytest.approx(before, abs=0.01)
+    release.set()
+    await hog
+    held = await asyncio.wait_for(asking, 30)
+    assert held.held_at is not None
+    assert (session.state().control, session.state().takeover) == (None, None)
+
+
+async def test_release_and_hold_without_a_receipt_is_hold_unconfirmed(new_session, fake_cameras) -> None:
+    session = await _held(new_session)
+    Path(f"{session.leader.log.replace(str(LEADER_ID), str(FOLLOWER_ID))}.freeze").touch()  # feedback stalls
+    with pytest.raises(RuntimeSessionCommandError) as refused:
+        await session.release_and_hold(within=1.5)
+    assert refused.value.error_code == "hold_unconfirmed"
+
+
+async def test_a_leader_moved_during_the_handoff_work_never_takes_over(new_session, fake_cameras) -> None:
+    """Review r2 #5: the leader moves away while the switch waits on the recorder; teleop must not engage."""
+    session = await _held(new_session)
+    _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 1.0)
+    stop_recording = session._stop_recording
+    moved = asyncio.Event()
+
+    async def slow_recorder() -> None:
+        if not moved.is_set():
+            moved.set()
+            _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 22.0)  # during the recorder query
+            await asyncio.sleep(0.3)
+        await stop_recording()
+
+    session._stop_recording = slow_recorder
+    before = session.follower_reading()[0]
+    await session.take_over_when_aligned(_command())
+    await _until(lambda: moved.is_set())
+    await asyncio.sleep(1.0)
+    assert session.state().control is None  # refused at the grant
+    assert session.follower_reading()[0] == pytest.approx(before, abs=0.01)  # never moved toward 22 degrees
+    assert session.state().takeover is not None  # armed again; the dwell counts again
     _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 1.0)
     await _until(lambda: session.state().control == TeleopControlConfig())

@@ -84,8 +84,15 @@ def _log(seeded: Seeded) -> list[dict]:
 
 async def _go(runner: EvaluationRunner, project_id, evaluation_id, index: int, session_id: str):
     """Prepare, then Start, as the run page does."""
-    await runner.prepare_trial(project_id, evaluation_id, index, session_id)
-    return await runner.start_trial(project_id, evaluation_id, index, session_id)
+    prepared = await runner.prepare_trial(project_id, evaluation_id, index, session_id)
+    return await runner.start_trial(
+        project_id,
+        evaluation_id,
+        index,
+        session_id,
+        request_id=uuid4().hex[:12],
+        prepare_token=prepared.prepare_token,
+    )
 
 
 def _dataset(seeded: Seeded) -> Dataset:
