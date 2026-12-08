@@ -29,7 +29,7 @@ from api.dependencies import (
 )
 from api.robot_simulation import resolve_export_cameras
 from api.utils import safe_archive_name
-from exceptions import NotImplementedYetError, ResourceNotFoundError, ResourceType
+from exceptions import ResourceNotFoundError, ResourceType
 from internal_datasets.utils import get_internal_read_dataset
 from robots.robot_client_factory import RobotClientFactory
 from runtime_session.registry import RuntimeSessionRegistry
@@ -204,12 +204,12 @@ async def set_model_parent(model_id: UUID, payload: ModelParentUpdate, session: 
         409: {"description": "``has_parent``: the model has a recorded parent"},
     },
 )
-async def set_model_base(model_id: UUID, payload: ModelBaseUpdate, session: AsyncSessionDep) -> LineageNode:  # noqa: ARG001 - 501 until built
+async def set_model_base(model_id: UUID, payload: ModelBaseUpdate, session: AsyncSessionDep) -> LineageNode:
     """Confirm that a model with no recorded parent descends from its policy's pretrained base, or undo that.
 
     Records descent with a gap: never a parent (``parent_model_id`` stays null).
     """
-    raise NotImplementedYetError("Confirming a base")
+    return await ModelLineageService(session).set_base(model_id, payload.confirmed)
 
 
 @router.get("/{model_id}/tasks")
