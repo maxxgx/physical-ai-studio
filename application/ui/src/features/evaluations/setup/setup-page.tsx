@@ -153,6 +153,17 @@ const DraftEditor = ({
         );
     const start = $api.useMutation('post', `${DRAFTS}/start`);
     const starting = useRef(false);
+    // Back from the scene editor with the set just saved: that set, picked by the operator there.
+    const [search, setSearch] = useSearchParams();
+    const savedSet = search.get('set');
+    useEffect(() => {
+        if (savedSet !== null) {
+            update((current) => ({ ...current, scenes: { source: 'set', scene_set_id: savedSet } }));
+            const next = new URLSearchParams(search);
+            next.delete('set');
+            setSearch(next, { replace: true });
+        }
+    }, [savedSet, search, setSearch, update]);
     const [startError, setStartError] = useState<string | null>(null);
     const why = whyNotStartable(body, models, scenes.length) ?? startError;
     const newestFirst = useMemo(

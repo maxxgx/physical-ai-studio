@@ -110,7 +110,7 @@ const withStatus = (statuses: Statuses, status: SchemaStatusMessage): Statuses =
 type Listener<T> = (value: T) => void;
 
 /** Latest value plus listeners, so 20 Hz data reaches its subscribers without React state. */
-class Channel<T> {
+export class Channel<T> {
     value: T | undefined = undefined;
     private listeners = new Set<Listener<T>>();
 
@@ -136,7 +136,7 @@ export interface EnvironmentLoad {
 /** The parts a session loads: the environment, and what records from it or runs on it. */
 export type SessionPartName = 'environment' | 'dataset' | 'model';
 
-interface RuntimeSessionContextValue {
+export interface RuntimeSessionContextValue {
     /** What the page asked the session to load, which ``retry`` loads again. */
     draft: SchemaEnvironmentDraft | null;
     environmentLoad: EnvironmentLoad | null;
@@ -162,7 +162,8 @@ interface RuntimeSessionContextValue {
     retry: () => void;
 }
 
-const RuntimeSessionContext = createContext<RuntimeSessionContextValue | null>(null);
+/** Exported for tests, which provide a session of their own (``test-utils/fake-runtime-session``). */
+export const RuntimeSessionContext = createContext<RuntimeSessionContextValue | null>(null);
 
 const SESSION_HZ = 20;
 
