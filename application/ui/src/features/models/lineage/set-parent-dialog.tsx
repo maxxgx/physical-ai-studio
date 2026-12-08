@@ -36,11 +36,14 @@ export const SetParentDialog = ({
     model,
     models,
     close,
+    onSaved,
 }: {
     model: SchemaModel;
     /** Every model of the project. */
     models: SchemaModel[];
     close: () => void;
+    /** After the server took the change: the parent before and after, for Undo. */
+    onSaved?: (change: { before: string | null; after: string | null }) => void;
 }) => {
     const current = model.parent_model_id ?? null;
     const [parentId, setParentId] = useState<string | null>(current);
@@ -69,11 +72,18 @@ export const SetParentDialog = ({
                 ['get', LINEAGE, { params: { path: { project_id: model.project_id } } }],
             ],
         },
-        onSuccess: close,
     });
 
     const save = (parent: string | null) =>
-        mutation.mutate({ params: { path: { model_id: model.id! } }, body: { parent_model_id: parent } });
+        mutation.mutate(
+            { params: { path: { model_id: model.id! } }, body: { parent_model_id: parent } },
+            {
+                onSuccess: () => {
+                    onSaved?.({ before: current, after: parent });
+                    close();
+                },
+            }
+        );
 
     const onSubmit = (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();

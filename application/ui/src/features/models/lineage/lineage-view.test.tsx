@@ -12,7 +12,8 @@ import {
     LINEAGE_MODELS,
 } from '../../../test-utils/mocks/mock-lineage';
 import { render } from '../../../test-utils/render';
-import { layoutLineage, NODE_HEIGHT, NODE_WIDTH } from './lineage-layout';
+import { layoutLineage, NODE_HEIGHT } from './lineage-layout';
+import { nodeWidth } from './lineage-tree';
 import { LineageView } from './lineage-view';
 
 /** Where the tree draws at 100 % before it is measured (jsdom has no layout): the fit's padding. */
@@ -50,11 +51,14 @@ const renderView = (props: { selectedId?: string } = {}) =>
 /** A point in the middle of ``id``'s node, in the page's coordinates. */
 const centreOf = (id: string) => {
     const lineage = getMockedLineage();
-    const node = layoutLineage(lineage.nodes, lineage.bases).nodes.get(id);
+    const byId = new Map(lineage.nodes.map((item) => [item.model_id, item]));
+    const node = layoutLineage(lineage.nodes, lineage.bases, (nodeId) =>
+        byId.has(nodeId) ? nodeWidth(byId.get(nodeId) as never) : 190
+    ).nodes.get(id);
     if (node === undefined) {
         throw new Error(`no node ${id}`);
     }
-    return { clientX: ORIGIN.x + node.x + NODE_WIDTH / 2, clientY: ORIGIN.y + node.y + NODE_HEIGHT / 2 };
+    return { clientX: ORIGIN.x + node.x + node.width / 2, clientY: ORIGIN.y + node.y + NODE_HEIGHT / 2 };
 };
 
 const dragHandle = (from: string, to: string) => {
@@ -124,6 +128,60 @@ describe('LineageView', () => {
                 body: { parent_model_id: ID['real demos'] },
             })
         );
+    });
+
+    it('undoes a parent picked in the Parent picker, with Ctrl+Z', async () => {
+        const user = userEvent.setup();
+        const requests = mockApi();
+        renderView({ selectedId: ID['real v2'] });
+
+        const inspector = await screen.findByRole('complementary', { name: 'real v2 details' });
+        // The Parent field's picker (the inspector also lists the parent elsewhere).
+        await user.click(within(inspector).getAllByRole('button', { name: 'real demos' })[0]);
+        const dialog = await screen.findByRole('dialog');
+        await user.click(within(dialog).getByRole('option', { name: /sim r20/ }));
+        await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+        await waitFor(() =>
+            expect(requests).toEqual([{ path: `parent ${ID['real v2']}`, body: { parent_model_id: ID['sim r20'] } }])
+        );
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+        await user.keyboard('{Control>}z{/Control}');
+        await waitFor(() =>
+            expect(requests.at(-1)).toEqual({
+                path: `parent ${ID['real v2']}`,
+                body: { parent_model_id: ID['real demos'] },
+            })
+        );
+    });
+
+    it('sizes each node to its name: a long name shows in full and the nodes never overlap', async () => {
+        const lineage = getMockedLineage();
+        const long = lineage.nodes.map((node) =>
+            node.model_id === ID['r17 + dagger'] ? { ...node, name: 'pi05 r15+r25 (8k) dagger round 2' } : node
+        );
+        mockApi();
+        server.use(
+            http.get('/api/projects/{project_id}/models/lineage', () => HttpResponse.json({ ...lineage, nodes: long }))
+        );
+        renderView();
+
+        const node = await screen.findByTestId(`lineage-node-${ID['r17 + dagger']}`);
+        expect(within(node).getByTestId('node-name')).toHaveTextContent('pi05 r15+r25 (8k) dagger round 2');
+        expect(within(node).getByTestId('node-name').textContent).not.toContain('…');
+        const byId = new Map(long.map((item) => [item.model_id, item]));
+        const layout = layoutLineage(long, lineage.bases, (id) => nodeWidth(byId.get(id) as never));
+        expect(layout.nodes.get(ID['r17 + dagger'])?.width).toBeGreaterThan(190);
+        const rows = new Map<number, { x: number; width: number }[]>();
+        for (const item of layout.nodes.values()) {
+            rows.set(item.y, [...(rows.get(item.y) ?? []), item]);
+        }
+        for (const row of rows.values()) {
+            const sorted = row.toSorted((a, b) => a.x - b.x);
+            sorted
+                .slice(1)
+                .forEach((item, index) => expect(item.x).toBeGreaterThanOrEqual(sorted[index].x + sorted[index].width));
+        }
     });
 
     it('refuses a drop on a descendant ("Would loop") or on another policy, and sends nothing', async () => {

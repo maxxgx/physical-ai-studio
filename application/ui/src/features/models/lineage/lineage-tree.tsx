@@ -4,7 +4,7 @@ import { ActionButton, Text } from '@geti-ui/ui';
 import { clsx } from 'clsx';
 
 import { SchemaLineageBase, SchemaLineageNode } from '../../../api/openapi-spec';
-import { fitText } from './fit-text';
+import { estimateWidth, fitText } from './fit-text';
 import {
     BASE_HEIGHT,
     descendantsOf,
@@ -12,6 +12,7 @@ import {
     formatSteps,
     layoutLineage,
     LineageLayout,
+    MAX_NODE_WIDTH,
     NODE_HEIGHT,
     NODE_WIDTH,
     PILL_HEIGHT,
@@ -103,7 +104,7 @@ const frameOn = (
         return null;
     }
     const left = Math.min(...positions.map((node) => node.x));
-    const right = Math.max(...positions.map((node) => node.x + NODE_WIDTH));
+    const right = Math.max(...positions.map((node) => node.x + node.width));
     const top = Math.min(...positions.map((node) => node.y));
     const bottom = Math.max(...positions.map((node) => node.y + NODE_HEIGHT));
     const room = Math.max(120, box.width - insetRight - 2 * FIT_PADDING);
@@ -179,6 +180,44 @@ interface LineageTreeProps {
     onReparent: (modelId: string, target: DropTarget) => void;
 }
 
+/** Room for the name besides its padding. */
+const NAME_PADDING = 28;
+
+/** Room a node's score chip takes, right of its name. */
+const chipRoom = (node: SchemaLineageNode) =>
+    node.score ? 16 + (scoreLabel(node)?.length ?? 0) * 8 + NODE_DOTS * 9 : 0;
+
+/** A node as wide as its full name at 17 px plus its score, within ``NODE_WIDTH``..``MAX_NODE_WIDTH``. */
+export const nodeWidth = (node: SchemaLineageNode) =>
+    Math.min(
+        MAX_NODE_WIDTH,
+        Math.max(NODE_WIDTH, Math.ceil(estimateWidth(node.name, 17) + NAME_PADDING + chipRoom(node)))
+    );
+
+/** A name on one line at 17 or 15 px; too long for the widest node, on two lines at 14 px, split between words. */
+export const nameLines = (name: string, room: number): { lines: string[]; fontSize: number; isCut: boolean } => {
+    const one = fitText(name, room, [17, 15]);
+    if (!one.isCut) {
+        return { lines: [one.text], fontSize: one.fontSize, isCut: false };
+    }
+    const words = name.split(' ');
+    let best: string[] = [name];
+    let bestWidth = Number.POSITIVE_INFINITY;
+    for (let at = 1; at < words.length; at++) {
+        const lines = [words.slice(0, at).join(' '), words.slice(at).join(' ')];
+        const widest = Math.max(...lines.map((line) => estimateWidth(line, 14)));
+        if (widest < bestWidth) {
+            best = lines;
+            bestWidth = widest;
+        }
+    }
+    const fitted = best.map((line) => fitText(line, room, [14]));
+    return { lines: fitted.map(({ text }) => text), fontSize: 14, isCut: fitted.some(({ isCut }) => isCut) };
+};
+
+const dragPath = (from: { x: number; y: number; width: number } | undefined, to: { x: number; y: number }) =>
+    `M${(from?.x ?? 0) + (from?.width ?? NODE_WIDTH) / 2},${from?.y ?? 0} L${to.x},${to.y}`;
+
 export const LineageTree = ({
     nodes,
     bases = [],
@@ -189,7 +228,13 @@ export const LineageTree = ({
     onConfirmBase,
     onReparent,
 }: LineageTreeProps) => {
-    const layout = useMemo(() => layoutLineage(nodes, bases), [nodes, bases]);
+    const layout = useMemo(() => {
+        const byName = new Map(nodes.map((node) => [node.model_id, node]));
+        return layoutLineage(nodes, bases, (id) => {
+            const node = byName.get(id);
+            return node ? nodeWidth(node) : NODE_WIDTH;
+        });
+    }, [nodes, bases]);
     const byId = useMemo(() => new Map(nodes.map((node) => [node.model_id, node])), [nodes]);
     const wrapRef = useRef<HTMLDivElement>(null);
     const [transform, setTransform] = useState<Transform>({ k: 1, x: FIT_PADDING, y: FIT_TOP });
@@ -276,7 +321,7 @@ export const LineageTree = ({
         for (const position of layout.nodes.values()) {
             if (
                 point.x >= position.x &&
-                point.x <= position.x + NODE_WIDTH &&
+                point.x <= position.x + position.width &&
                 point.y >= position.y &&
                 point.y <= position.y + NODE_HEIGHT
             ) {
@@ -485,7 +530,7 @@ export const LineageTree = ({
                     ))}
                     {layout.pills.map((pill) => {
                         const node = layout.nodes.get(pill.id)!;
-                        const centreX = pill.x + NODE_WIDTH / 2;
+                        const centreX = node.x + node.width / 2;
                         return (
                             <g key={`pill-${pill.id}`} className={classes.pill}>
                                 <title>{ROOT_REASON[pill.reason]}</title>
@@ -532,9 +577,8 @@ export const LineageTree = ({
                     })}
                     {[...layout.nodes.values()].map((position) => {
                         const node = byId.get(position.id)!;
-                        const { x, y } = position;
-                        const chipRoom = node.score ? 16 + (scoreLabel(node)?.length ?? 0) * 8 + NODE_DOTS * 9 : 0;
-                        const name = fitText(node.name, NODE_WIDTH - 28 - chipRoom, [17, 14]);
+                        const { x, y, width } = position;
+                        const name = nameLines(node.name, width - NAME_PADDING - chipRoom(node));
                         const isSelected = selectedId === position.id;
                         return (
                             <g
@@ -562,23 +606,27 @@ export const LineageTree = ({
                                     className={classes.nodeBox}
                                     x={x}
                                     y={y}
-                                    width={NODE_WIDTH}
+                                    width={width}
                                     height={NODE_HEIGHT}
                                     rx={10}
                                 />
                                 <text
                                     className={classes.name}
                                     x={x + 16}
-                                    y={y + 34}
+                                    y={name.lines.length > 1 ? y + 24 : y + 34}
                                     style={{ fontSize: `${name.fontSize}px` }}
                                     data-testid='node-name'
                                 >
-                                    {name.text}
+                                    {name.lines.map((line, index) => (
+                                        <tspan key={index} x={x + 16} dy={index === 0 ? 0 : name.fontSize + 2}>
+                                            {index < name.lines.length - 1 ? `${line} ` : line}
+                                        </tspan>
+                                    ))}
                                 </text>
-                                <ScoreChip node={node} x={x + NODE_WIDTH - 10} y={y + 16} />
+                                <ScoreChip node={node} x={x + width - 10} y={y + 16} />
                                 <circle
                                     className={classes.handle}
-                                    cx={x + NODE_WIDTH / 2}
+                                    cx={x + width / 2}
                                     cy={y}
                                     r={HANDLE_RADIUS}
                                     data-handle={position.id}
@@ -586,17 +634,13 @@ export const LineageTree = ({
                                     aria-label={`Drag to change the parent of ${node.name}`}
                                     data-testid={`handle-${position.id}`}
                                 />
-                                <circle className={classes.handleDot} cx={x + NODE_WIDTH / 2} cy={y} r={4} />
+                                <circle className={classes.handleDot} cx={x + width / 2} cy={y} r={4} />
                             </g>
                         );
                     })}
                     {reparent && (
                         <g className={classes.dragLine} pointerEvents='none'>
-                            <path
-                                d={`M${(layout.nodes.get(reparent.id)?.x ?? 0) + NODE_WIDTH / 2},${
-                                    layout.nodes.get(reparent.id)?.y ?? 0
-                                } L${reparent.x},${reparent.y}`}
-                            />
+                            <path d={dragPath(layout.nodes.get(reparent.id), reparent)} />
                         </g>
                     )}
                 </g>

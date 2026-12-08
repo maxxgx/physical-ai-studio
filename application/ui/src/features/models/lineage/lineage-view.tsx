@@ -141,6 +141,21 @@ export const LineageView = ({ set = null, query = '', selectedId = null, onSelec
         );
     };
 
+    /** A parent picked in the Parent picker (the dialog saved it): Undo puts the one before back. */
+    const pickedParent = (modelId: string, before: string | null, after: string | null) => {
+        const node = byId.get(modelId);
+        const name = node?.name ?? 'Model';
+        changes.current.push({
+            kind: 'parent',
+            modelId,
+            name,
+            parent: before,
+            confirmed: node?.ancestry?.kind === 'base' && node.ancestry.confirmed === true,
+        });
+        const parentName = after ? (byId.get(after)?.name ?? 'model') : 'none';
+        setStatus({ text: `${name}: parent ${parentName}`, canUndo: true });
+    };
+
     const undo = async () => {
         const change = changes.current.pop();
         if (!change) {
@@ -242,7 +257,12 @@ export const LineageView = ({ set = null, query = '', selectedId = null, onSelec
             )}
             <DialogContainer onDismiss={() => setParentFor(null)}>
                 {parentModel && modelsQuery.data && (
-                    <SetParentDialog model={parentModel} models={modelsQuery.data} close={() => setParentFor(null)} />
+                    <SetParentDialog
+                        model={parentModel}
+                        models={modelsQuery.data}
+                        close={() => setParentFor(null)}
+                        onSaved={({ before, after }) => pickedParent(parentModel.id ?? '', before, after)}
+                    />
                 )}
             </DialogContainer>
         </div>

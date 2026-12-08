@@ -40,8 +40,9 @@
 }
 
 .tools {
+    /* Bottom left: the inspector takes the right side. */
     position: absolute;
-    right: var(--spectrum-global-dimension-size-150);
+    left: var(--spectrum-global-dimension-size-150);
     bottom: var(--spectrum-global-dimension-size-150);
     z-index: 1;
     display: flex;
@@ -211,11 +212,11 @@ rect.dropTarget {
 }
 
 .dotSuccess {
-    fill: var(--spectrum-global-color-static-green-400);
+    fill: #4cc79c;
 }
 
 .dotFail {
-    fill: var(--spectrum-global-color-static-orange-300);
+    fill: #f5a54a;
 }
 
 .dotNotRun {

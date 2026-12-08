@@ -7,7 +7,9 @@
  * right, oldest first; a parent is centred over its children.
  */
 
+/** The narrowest a model node gets; a longer name widens it up to ``MAX_NODE_WIDTH``. */
 export const NODE_WIDTH = 190;
+export const MAX_NODE_WIDTH = 340;
 export const NODE_HEIGHT = 56;
 export const COLUMN_GAP = 36;
 export const ROW_GAP = 64;
@@ -39,6 +41,8 @@ export interface PositionedNode {
     depth: number;
     x: number;
     y: number;
+    /** Sized to its name and score. */
+    width: number;
     /** The parent drawn in the tree; null for a root. */
     parentId: string | null;
 }
@@ -102,12 +106,20 @@ const oldestFirst = (a: LineageInput, b: LineageInput) =>
 /** A base node's width: its name at 15 px bold plus a dot and padding. */
 export const baseWidth = (name: string) => Math.max(110, Math.round(name.length * 9.6 + 48));
 
-export const columnX = (column: number) => column * (NODE_WIDTH + COLUMN_GAP);
+export const columnX = (column: number, pitch = NODE_WIDTH + COLUMN_GAP) => column * pitch;
 
+/**
+ * ``widthOf`` sizes each model's node to its content; the columns are as wide as the widest node, and each node sits
+ * centred in its column, so no two overlap however long a name is.
+ */
 export const layoutLineage = (
     input: readonly LineageInput[],
-    baseInput: readonly LineageBaseInput[] = []
+    baseInput: readonly LineageBaseInput[] = [],
+    widthOf: (id: string) => number = () => NODE_WIDTH
 ): LineageLayout => {
+    const widths = new Map(input.map((node) => [node.model_id, Math.max(NODE_WIDTH, widthOf(node.model_id))]));
+    const columnWidth = Math.max(NODE_WIDTH, ...widths.values());
+    const pitch = columnWidth + COLUMN_GAP;
     const byId = new Map(input.map((node) => [node.model_id, node]));
     const sorted = input.toSorted(oldestFirst);
     const children = new Map<string, string[]>();
@@ -179,7 +191,15 @@ export const layoutLineage = (
 
     const nodes = new Map<string, PositionedNode>();
     for (const [id, { column, depth }] of columns) {
-        nodes.set(id, { id, depth, x: columnX(column), y: rowY(depth), parentId: parentOf.get(id) ?? null });
+        const width = widths.get(id) ?? NODE_WIDTH;
+        nodes.set(id, {
+            id,
+            depth,
+            x: columnX(column, pitch) + (columnWidth - width) / 2,
+            y: rowY(depth),
+            width,
+            parentId: parentOf.get(id) ?? null,
+        });
     }
 
     const pills = roots
@@ -192,7 +212,7 @@ export const layoutLineage = (
     const bases: PositionedBase[] = usedBases.map((base) => {
         const own = roots.filter((id) => baseOf.get(id) === base.id);
         const left = Math.min(...own.map((id) => nodes.get(id)!.x));
-        const right = Math.max(...own.map((id) => nodes.get(id)!.x + NODE_WIDTH));
+        const right = Math.max(...own.map((id) => nodes.get(id)!.x + nodes.get(id)!.width));
         const width = baseWidth(base.name);
         return { id: base.id, name: base.name, x: (left + right) / 2 - width / 2, y: 0, width, roots: own };
     });
@@ -206,7 +226,7 @@ export const layoutLineage = (
                 confirmed: ancestry?.confirmed === true,
                 x1: base.x + base.width / 2,
                 y1: base.y + BASE_HEIGHT,
-                x2: node.x + NODE_WIDTH / 2,
+                x2: node.x + node.width / 2,
                 y2: node.y,
             };
         })
@@ -221,14 +241,14 @@ export const layoutLineage = (
         edges.push({
             parentId: parent.id,
             childId: node.id,
-            x1: parent.x + NODE_WIDTH / 2,
+            x1: parent.x + parent.width / 2,
             y1: parent.y + NODE_HEIGHT,
-            x2: node.x + NODE_WIDTH / 2,
+            x2: node.x + node.width / 2,
             y2: node.y,
         });
     }
 
-    const width = Math.max(0, columnX(nextColumn - TREE_GAP) - COLUMN_GAP);
+    const width = Math.max(0, columnX(nextColumn - TREE_GAP, pitch) - COLUMN_GAP);
     const height = nodes.size === 0 ? 0 : rowY(maxDepth) + NODE_HEIGHT;
     return { nodes, pills, edges, bases, baseLinks, children: drawn, roots, width, height };
 };
