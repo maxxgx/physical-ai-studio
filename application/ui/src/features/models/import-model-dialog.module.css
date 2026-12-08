@@ -1,0 +1,15 @@
+.command {
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+    padding: var(--spectrum-global-dimension-size-100) var(--spectrum-global-dimension-size-150);
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    background: var(--spectrum-global-color-gray-50);
+}
+
+.command code {
+    flex: 1;
+    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    word-break: break-all;
+}

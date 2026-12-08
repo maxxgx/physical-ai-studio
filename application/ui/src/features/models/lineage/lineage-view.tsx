@@ -1,35 +1,38 @@
 import { useState } from 'react';
 
-import { Button, DialogContainer, Flex, Item, Loading, Picker } from '@geti-ui/ui';
+import { Button, DialogContainer, Flex, Loading } from '@geti-ui/ui';
 
 import { $api } from '../../../api/client';
 import { getApiErrorMessage } from '../../../api/errors';
 import { useProjectId } from '../../projects/use-project';
 import { InlineAlert } from '../../robots/setup-wizard/shared/inline-alert';
+import { useLineage } from '../use-lineage';
 import { LineageTree, MIX_PARTS } from './lineage-tree';
 import { SetParentDialog } from './set-parent-dialog';
 
 import classes from './lineage.module.css';
 
-const LINEAGE = '/api/projects/{project_id}/models/lineage';
-
 interface LineageViewProps {
+    /** The scene set scores come from (the server's choice when ``null``), picked above the view. */
+    set?: string | null;
+    /** The search above the view. */
+    query?: string;
     selectedId?: string | null;
+    onSelect?: (modelId: string | null) => void;
     /** Open the model in the Models list. */
     onOpen: (modelId: string) => void;
 }
 
 /** The project's model lineage with each model's latest score on one scene set. */
-export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
+export const LineageView = ({
+    set = null,
+    query: _query,
+    onSelect: _onSelect,
+    selectedId,
+    onOpen,
+}: LineageViewProps) => {
     const { project_id } = useProjectId();
-    const [picked, setPicked] = useState<string | null>(null);
-    const lineageQuery = $api.useQuery(
-        'get',
-        LINEAGE,
-        { params: { path: { project_id }, query: picked ? { scene_set: picked } : {} } },
-        // Scores change as trials are scored, models come and go: read it again whenever the view shows.
-        { staleTime: 0 }
-    );
+    const lineageQuery = useLineage(project_id, set);
     const modelsQuery = $api.useQuery('get', '/api/projects/{project_id}/models', {
         params: { path: { project_id } },
     });
@@ -40,18 +43,6 @@ export const LineageView = ({ selectedId, onOpen }: LineageViewProps) => {
 
     return (
         <div className={classes.view}>
-            <div className={classes.toolbar}>
-                <Picker
-                    label='Scores from'
-                    width='size-6000'
-                    isDisabled={lineage === null || lineage.scene_sets.length === 0}
-                    selectedKey={lineage?.selected_scene_set ?? null}
-                    onSelectionChange={(key) => key !== null && setPicked(String(key))}
-                    items={lineage?.scene_sets ?? []}
-                >
-                    {(item) => <Item key={item.key}>{item.name}</Item>}
-                </Picker>
-            </div>
             {lineageQuery.isError ? (
                 <Flex direction='column' alignItems='start' gap='size-150' data-testid='lineage-error'>
                     <InlineAlert variant='error'>

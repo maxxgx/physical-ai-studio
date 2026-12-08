@@ -12,3 +12,39 @@
     align-items: center;
     gap: var(--spectrum-global-dimension-size-100);
 }
+
+.modelCell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.name {
+    font-weight: 600;
+    color: var(--spectrum-global-color-gray-900);
+}
+
+.from {
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.fromLink {
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.policy {
+    justify-self: start;
+    padding: 2px var(--spectrum-global-dimension-size-75);
+    border-radius: 3px;
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    font-weight: 700;
+    background: var(--spectrum-global-color-gray-300);
+}

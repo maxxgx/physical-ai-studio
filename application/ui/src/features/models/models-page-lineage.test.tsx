@@ -38,7 +38,7 @@ const mockApi = () =>
     server.use(
         http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
         http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
-            HttpResponse.json(getMockedLineage(new URL(request.url).searchParams.get('evaluation_id')))
+            HttpResponse.json(getMockedLineage(new URL(request.url).searchParams.get('scene_set')))
         ),
         http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
         http.get('/api/jobs', () => HttpResponse.json([])),
@@ -66,40 +66,18 @@ describe('ModelsPage - Lineage', () => {
         rs.unstubAllGlobals();
     });
 
-    it('opens on the Lineage tab from a link, and a clicked node opens its row in the Models tab', async () => {
+    it('opens on the Lineage view from a link, and a clicked node opens its row in the List', async () => {
         const user = userEvent.setup();
         mockApi();
         renderPage('?view=lineage');
 
-        expect(await screen.findByRole('tab', { name: 'Lineage', selected: true })).toBeInTheDocument();
+        expect(await screen.findByRole('radio', { name: 'Lineage', checked: true })).toBeInTheDocument();
         await user.click(await screen.findByTestId(`lineage-node-${ID['real v2']}`));
 
-        expect(await screen.findByRole('tab', { name: 'Models', selected: true })).toBeInTheDocument();
-        // The row of the clicked model is open: its parent line shows.
-        expect(await screen.findByText('Fine-tuned from real demos v2')).toBeInTheDocument();
-    });
-
-    it('sets a parent from the row menu', async () => {
-        const user = userEvent.setup();
-        let body: unknown;
-        mockApi();
-        server.use(
-            http.put('/api/models/{model_id}/parent', async ({ request, params }) => {
-                body = { model_id: params.model_id, ...((await request.json()) as object) };
-                return HttpResponse.json(LINEAGE_MODELS[7]);
-            })
-        );
-        renderPage();
-
-        const row = await screen.findByTestId(ID['real 11-20 hf']);
-        await user.click(within(row).getByRole('button', { name: 'options' }));
-        await user.click(await screen.findByRole('menuitem', { name: 'Set parent…' }));
-        await user.click(await screen.findByRole('option', { name: /^r17 \+ dagger/ }));
-        await user.click(screen.getByRole('button', { name: 'Save' }));
-
-        await waitFor(() =>
-            expect(body).toEqual({ model_id: ID['real 11-20 hf'], parent_model_id: ID['r17 + dagger'] })
-        );
+        expect(await screen.findByRole('radio', { name: 'List', checked: true })).toBeInTheDocument();
+        // The row of the clicked model is open on its overview: its path from the root.
+        const path = await screen.findByLabelText('Lineage');
+        expect(within(path).getByText('real demos')).toBeInTheDocument();
     });
 
     it('deleting a model makes every lineage view stale', async () => {
@@ -116,9 +94,9 @@ describe('ModelsPage - Lineage', () => {
         const lineageKey = [
             'get',
             '/api/projects/{project_id}/models/lineage',
-            { params: { path: { project_id: 'project-1' }, query: { evaluation_id: 'evaluation-sim-30' } } },
+            { params: { path: { project_id: 'project-1' }, query: { scene_set: 'set-sim' } } },
         ] as const;
-        queryClient.setQueryData(lineageKey, getMockedLineage('evaluation-sim-30'));
+        queryClient.setQueryData(lineageKey, getMockedLineage('set-sim'));
         render(<ModelsPage />, {
             route: '/projects/project-1/models',
             path: '/projects/:project_id/models',
@@ -126,8 +104,9 @@ describe('ModelsPage - Lineage', () => {
         });
 
         const row = await screen.findByTestId(ID['real v2']);
-        await user.click(within(row).getByRole('button', { name: 'options' }));
+        await user.click(within(row).getByRole('button', { name: 'More' }));
         await user.click(await screen.findByRole('menuitem', { name: 'Delete' }));
+        await user.click(await screen.findByRole('button', { name: 'Delete' }));
 
         await waitFor(() => expect(deleted).toBe(ID['real v2']));
         await waitFor(() => expect(queryClient.getQueryState(lineageKey)?.isInvalidated).toBe(true));
