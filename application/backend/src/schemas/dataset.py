@@ -1,11 +1,15 @@
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from settings import get_settings
 
-from .base import BaseIDModel
+from .base import BaseIDModel, UTCDatetime
+
+DatasetKind = Literal["training", "evaluation", "model_link"]
+"""``training``: recorded or imported to train on; ``evaluation``: an evaluation's recordings (read-only, never a
+tab); ``model_link``: an empty dataset an imported model points at, kept because deleting it deletes the model."""
 
 
 class EpisodeVideo(BaseModel):
@@ -42,11 +46,31 @@ class LeRobotDatasetInfo(BaseModel):
     robot_type: str
 
 
+class DatasetOrigin(BaseModel):
+    """The evaluation an evaluation recording belongs, or belonged, to."""
+
+    evaluation_id: UUID
+    evaluation_started_at: UTCDatetime | None = None
+    scene_set_id: str | None = None
+    """The scene set's origin id, kept when the set is deleted."""
+    scene_set_name: str | None = None
+    evaluation_deleted: bool = False
+    """The evaluation was deleted and its recordings kept."""
+
+
 class Dataset(BaseIDModel):
     name: str = "Default Name"
     default_task: str
     project_id: Annotated[UUID, Field(description="Unique identifier")]
     environment_id: Annotated[UUID, Field(description="Unique identifier")]
+    kind: DatasetKind = Field("training", description="Only ``training`` can be created with ``POST /api/dataset``")
+    origin: DatasetOrigin | None = Field(None, description="Set for an evaluation recording that has an evaluation")
+    read_only: bool = Field(False, description="Whether episodes and name are locked: every kind but ``training``")
+
+    @model_validator(mode="after")
+    def _read_only_follows_kind(self) -> "Dataset":
+        self.read_only = self.kind != "training"
+        return self
 
     @property
     def path(self) -> str:
@@ -78,3 +102,18 @@ class Snapshot(BaseIDModel):
             }
         }
     }
+
+
+EvaluationRecordingStatus = Literal["linked", "unlinked", "from_deleted"]
+"""``linked``: its evaluation exists; ``unlinked``: no evaluation ever owned it; ``from_deleted``: its evaluation was
+deleted and the recordings kept."""
+
+
+class EvaluationRecording(BaseModel):
+    """One evaluation recording, for the project's Evaluation recordings list."""
+
+    dataset: Dataset
+    episodes: int
+    size_bytes: int
+    status: EvaluationRecordingStatus
+    evaluation_id: UUID | None

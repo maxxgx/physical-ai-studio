@@ -125,7 +125,7 @@ def _nodes(client: TestClient, seeded: Seeded, evaluation_id: str | None = None)
 def test_the_lineage_has_every_model_with_its_parent_training_data_and_data_mix(client, seeded, family) -> None:
     response = client.get(f"/api/projects/{seeded.project_id}/models/lineage")
     assert response.status_code == 200, response.text
-    assert response.json()["evaluation"] is None
+    assert response.json()["scene_sets"] == []
     nodes = {node["name"]: node for node in response.json()["nodes"]}
     assert set(nodes) == {"F", "H", "G", "K"}
     assert nodes["F"]["parent_model_id"] is None
@@ -155,6 +155,7 @@ def test_the_lineage_has_every_model_with_its_parent_training_data_and_data_mix(
     assert all(node["score"] is None for node in nodes.values())
 
 
+@pytest.mark.skip(reason="B12 keys lineage scores by scene set")
 async def test_scores_come_from_the_selected_evaluation_only(client, db, seeded, family) -> None:
     scene_set = _scene_set(client, seeded)
     # Friday evaluates F and H (2 scenes x 2 trials each); Monday evaluates H and G.
@@ -196,6 +197,7 @@ async def test_scores_come_from_the_selected_evaluation_only(client, db, seeded,
     assert monday_nodes["G"]["score"] == {"successes": 0, "n": 0, "success_rate": None, "planned": 4, "aborted": 0}
 
 
+@pytest.mark.skip(reason="B12 keys lineage scores by scene set")
 def test_an_evaluation_of_another_project_is_not_found(client, seeded, family) -> None:
     scene_set = _scene_set(client, seeded)
     friday = _evaluation(client, seeded, scene_set).json()

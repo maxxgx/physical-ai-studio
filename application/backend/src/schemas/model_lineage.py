@@ -1,6 +1,7 @@
-"""The project's model lineage: every model with its parent, training data, data mix and one evaluation's score."""
+"""The project's model lineage: every model with its ancestry, training data, data mix and its latest score on one
+scene set."""
 
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -31,14 +32,47 @@ class DataMix(BaseModel):
 
 
 class LineageScore(BaseModel):
-    """The model's success in the selected evaluation, over its scored trials."""
+    """The model's success in the latest evaluation on the selected scene set that scored it (≥1 scored trial)."""
 
+    evaluation_id: UUID
+    evaluation_at: UTCDatetime | None
+    """When that evaluation started (else was created)."""
+    finished: bool
+    finished_early: bool
     successes: int
     n: int
     """Scored trials; aborted attempts never count."""
-    success_rate: float | None
     planned: int
-    aborted: int
+    trained_on_set: bool
+    """The model was trained on recordings of this scene set."""
+
+
+class ParentAncestry(BaseModel):
+    """A recorded parent: ``parent_model_id``."""
+
+    kind: Literal["parent"] = "parent"
+    parent_model_id: UUID
+
+
+class BaseAncestry(BaseModel):
+    """No recorded parent, but the policy only fine-tunes from a pretrained base, so the model descends from it.
+
+    Always a gap: the direct parent is unknown. ``confirmed`` is the operator saying so (set by hand), never a parent.
+    """
+
+    kind: Literal["base"] = "base"
+    base_id: str
+    confirmed: bool = False
+    confirmed_at: UTCDatetime | None = None
+
+
+class UnknownAncestry(BaseModel):
+    """No recorded parent, and the policy can train from scratch (ACT): where it came from is unknown."""
+
+    kind: Literal["unknown"] = "unknown"
+
+
+Ancestry = Annotated[ParentAncestry | BaseAncestry | UnknownAncestry, Field(discriminator="kind")]
 
 
 class LineageNode(BaseModel):
@@ -64,25 +98,54 @@ class LineageNode(BaseModel):
             "with nothing recorded counts 0 episodes"
         ),
     )
-    score: LineageScore | None = Field(None, description="None when the model is not in the selected evaluation")
+    ancestry: Ancestry = Field(default_factory=UnknownAncestry)
+    score: LineageScore | None = Field(
+        None, description="None when no evaluation on the selected scene set scored the model"
+    )
 
 
-class LineageEvaluation(BaseModel):
-    id: UUID
+class LineageSceneSet(BaseModel):
+    """A scene set the project's evaluations ran, keyed by its origin id (kept when the set is deleted)."""
+
+    key: str
     name: str
-    status: str
-    created_at: UTCDatetime | None = None
-    model_ids: list[UUID]
+    """Its name in the latest evaluation on it."""
+    evaluations: int
+    latest_at: UTCDatetime | None
+
+
+class LineageBase(BaseModel):
+    """A pretrained checkpoint models of its policy fine-tune from."""
+
+    id: str
+    """The checkpoint's Hub id, ``lerobot/pi05_base``."""
+    name: str
+    policy: str
 
 
 class ModelLineage(BaseModel):
-    """Every model of the project, scored from at most one evaluation, so numbers from two runs never mix."""
+    """Every model of the project, each scored from its latest evaluation on one scene set."""
 
-    evaluation: LineageEvaluation | None
+    scene_sets: list[LineageSceneSet]
+    selected_scene_set: str | None
+    bases: list[LineageBase]
+    """Only bases that some node descends from."""
     nodes: list[LineageNode]
 
 
 class ModelParentUpdate(BaseModel):
-    """Set or clear the model's parent. Only lineage changes: never the weights or past scores."""
+    """Set or clear the model's parent. Only lineage changes: never the weights or past scores.
+
+    Setting a parent clears a confirmed base.
+    """
 
     parent_model_id: UUID | None
+
+
+class ModelBaseUpdate(BaseModel):
+    """Confirm (or, as Undo, unconfirm) that a model with no recorded parent descends from its policy's base.
+
+    Never records a parent: refused (``has_parent``) for a model that has one.
+    """
+
+    confirmed: bool

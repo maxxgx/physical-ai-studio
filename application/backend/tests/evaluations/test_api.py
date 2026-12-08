@@ -206,6 +206,10 @@ def test_an_evaluation_needs_valid_models_dataset_and_scenes(client: TestClient,
         [{"name": "Slip", "key": "d"}, {"name": "Regrasp", "key": "D"}],  # so are keys
         [{"name": "Slip", "key": "s"}],  # S and F score the trial
         [{"name": "Slip", "key": "F"}],
+        [{"name": "Slip", "key": "e"}],  # E, N, R and C are the run screen's too
+        [{"name": "Slip", "key": "N"}],
+        [{"name": "Slip", "key": "r"}],
+        [{"name": "Slip", "key": "c"}],
         [{"name": "Slip", "key": "Space"}],
         [{"name": "  "}],  # a name is required
     ):
@@ -236,7 +240,7 @@ def test_scoring_needs_a_trial_that_ran_and_the_evaluations_own_labels(client: T
     assert client.patch(f"{trials}/0", json={"attempt": 1, "label_ids": []}).status_code == 400
     assert _evaluation(client, seeded, _scene_set(client, seeded), outcomes=[{"name": "x"}]).status_code == 400
     assert client.post(f"{trials}/0/stop").json()["error_code"] == "trial_not_running"
-    started = client.post(f"{trials}/0/start", json={"session_id": "gone"})
+    started = client.post(f"{trials}/0/start", json={"session_id": "gone", "attempt": 0})
     assert started.status_code == 404
 
 
@@ -355,7 +359,7 @@ def test_labels_belong_to_each_evaluation_and_are_suggested_from_earlier_ones(
     assert client.get(f"/api/projects/{seeded.other_project_id}/evaluations/label-suggestions").json() == []
 
     # Labels added later, and what an evaluation refuses.
-    added = client.post(f"{base}/{first['id']}/labels", json={"name": "Collision", "key": "c"})
+    added = client.post(f"{base}/{first['id']}/labels", json={"name": "Collision", "key": "x"})
     assert added.status_code == 201, added.text
     assert added.json()["builtin"] is None
     assert client.post(f"{base}/{first['id']}/labels", json={"name": "slip"}).json()["error_code"] == "label_exists"

@@ -10,9 +10,9 @@ from fastapi.responses import Response
 from fastapi.websockets import WebSocketDisconnect
 
 from api.dependencies import RuntimeSessionRegistryDep
-from exceptions import ResourceNotFoundError, ResourceType
+from exceptions import NotImplementedYetError, ResourceNotFoundError, ResourceType
 from runtime_session.registry import RuntimeSessionRegistry
-from schemas.runtime_session import RuntimeSessionsMessage
+from schemas.runtime_session import RuntimeSessionsMessage, SessionEnded
 
 router = APIRouter(prefix="/api/runtime/sessions", tags=["Runtime Sessions"])
 
@@ -61,3 +61,16 @@ async def stop_runtime_session(session_id: str, registry: RuntimeSessionRegistry
     if session is None:
         raise ResourceNotFoundError(ResourceType.RUNTIME_SESSION, session_id)
     await session.stop()
+
+
+@router.post(
+    "/{session_id}/end",
+    responses={
+        404: {"description": "The session is already gone"},
+        504: {"description": "``teardown_unconfirmed``: the session did not confirm its teardown in time; retry"},
+    },
+)
+async def end_runtime_session(session_id: str, registry: RuntimeSessionRegistryDep) -> SessionEnded:  # noqa: ARG001 - 501 until built
+    """End a session even when a stop is stuck: cancel its control and end its robot worker without waiting for the
+    session's lock. Returns once the teardown is confirmed."""
+    raise NotImplementedYetError("Ending a session")
