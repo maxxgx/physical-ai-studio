@@ -35,12 +35,14 @@ from schemas.evaluation import (
     LabelSuggestion,
     LabelUpdate,
     LabelWrite,
+    PoseOffset,
     Scene,
     SceneSet,
     SceneSetWrite,
     SceneStart,
     TrialAnnotation,
     TrialEndedBy,
+    TrialRuntime,
     TrialScore,
     normal_label_name,
 )
@@ -315,7 +317,11 @@ class EvaluationService:
         if update.status == "finished" and evaluation.status != "finished":
             if any(trial.status == "running" for trial in evaluation.trials):
                 raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
-            fields.update(status="finished", finished_at=now())
+            fields.update(
+                status="finished",
+                finished_at=now(),
+                finished_early=any(trial.status == "pending" for trial in evaluation.trials),
+            )
         if fields:
             await self._evaluations(project_id).set_fields(evaluation_id, **fields)
         return await self.get_evaluation(project_id, evaluation_id)
@@ -346,15 +352,28 @@ class EvaluationService:
             raise ResourceNotFoundError(ResourceType.EVALUATION_TRIAL, f"{evaluation_id}/{index}")
         return evaluation, evaluation.trials[index]
 
-    async def trial_started(self, project_id: UUID, evaluation: Evaluation, trial: EvaluationTrial) -> EvaluationTrial:
+    async def trial_started(
+        self,
+        project_id: UUID,
+        evaluation: Evaluation,
+        trial: EvaluationTrial,
+        *,
+        started_at: datetime | None = None,
+        runtime: TrialRuntime | None = None,
+        start_pose_offset: PoseOffset | None = None,
+    ) -> EvaluationTrial:
+        """The trial runs from ``started_at``: the session's acknowledgement of episode and control (the clock)."""
         started = trial.model_copy(
             update={
                 "status": "running",
-                "started_at": now(),
+                "started_at": started_at or now(),
                 "ended_at": None,
                 "ended_by": None,
                 "error": None,
                 "episode_index": None,
+                "held_at": None,
+                "runtime": runtime,
+                "start_pose_offset": start_pose_offset,
                 "attempt": trial.attempt + 1,
             }
         )
@@ -373,14 +392,16 @@ class EvaluationService:
         ended_by: TrialEndedBy,
         episode_index: int | None,
         error: str | None,
+        held_at: datetime | None = None,
     ) -> EvaluationTrial:
         stopped = trial.model_copy(
             update={
                 "status": "stopped",
-                "ended_at": now(),
+                "ended_at": held_at or now(),
                 "ended_by": ended_by,
                 "episode_index": episode_index,
                 "error": error,
+                "held_at": held_at or trial.held_at,
             }
         )
         stopped.revision = await self._evaluations(project_id).save_trial(evaluation_id, stopped)
@@ -604,6 +625,60 @@ class EvaluationService:
             seen.setdefault(name, set()).add(evaluation_id)
             suggestions[name].evaluations = len(seen[name])
         return list(suggestions.values())
+
+    async def trial_held(
+        self, project_id: UUID, evaluation_id: UUID, trial: EvaluationTrial, held_at: datetime
+    ) -> bool:
+        """Note when the follower held, on the running attempt; it stays running until its episode is saved."""
+        return await self._evaluations(project_id).write_trial(
+            evaluation_id,
+            trial.index,
+            TrialWrite(statuses=frozenset({"running"}), attempt=trial.attempt, values={"held_at": held_at}),
+        )
+
+    async def trial_episode(
+        self,
+        project_id: UUID,
+        evaluation_id: UUID,
+        index: int,
+        attempt: int,
+        episode_index: int | None,
+        error: str | None,
+    ) -> bool:
+        """The episode of an attempt that stopped (scored or not) was saved as ``episode_index``, or not (``error``)."""
+        return await self._evaluations(project_id).write_trial(
+            evaluation_id,
+            index,
+            TrialWrite(
+                statuses=frozenset({"stopped", "scored"}),
+                attempt=attempt,
+                values={"episode_index": episode_index, "error": error},
+            ),
+        )
+
+    async def skip_model(self, project_id: UUID, evaluation_id: UUID, model_id: UUID) -> Evaluation:
+        """The model's pending trials become ``skipped``: they never run; the evaluation finishes without them.
+
+        Raises:
+            ResourceNotFoundError: The evaluation has no such model.
+        """
+        evaluation = await self.get_evaluation(project_id, evaluation_id)
+        if all(model.model_id != model_id for model in evaluation.models):
+            raise ResourceNotFoundError(ResourceType.MODEL, model_id)
+        repo = self._evaluations(project_id)
+        pending = [trial for trial in evaluation.trials if trial.model_id == model_id and trial.status == "pending"]
+        for trial in pending:
+            await repo.write_trial(
+                evaluation_id,
+                trial.index,
+                TrialWrite(
+                    statuses=frozenset({"pending"}),
+                    attempt=trial.attempt,
+                    values={"status": "skipped"},
+                    finish_when_scored=trial is pending[-1],
+                ),
+            )
+        return await self.get_evaluation(project_id, evaluation_id)
 
     async def trial_reset(self, project_id: UUID, evaluation_id: UUID, trial: EvaluationTrial) -> EvaluationTrial:
         """Back to pending, to run again; an episode it recorded stays in the dataset, no longer linked.

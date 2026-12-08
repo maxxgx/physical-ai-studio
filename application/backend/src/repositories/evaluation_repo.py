@@ -201,7 +201,8 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
                 )
             if write.finish_when_scored:
                 unscored = select(EvaluationTrialDB.position).where(
-                    EvaluationTrialDB.evaluation_id == str(evaluation_id), EvaluationTrialDB.status != "scored"
+                    EvaluationTrialDB.evaluation_id == str(evaluation_id),
+                    EvaluationTrialDB.status.not_in(["scored", "skipped"]),
                 )
                 await self.db.execute(
                     update(EvaluationDB)

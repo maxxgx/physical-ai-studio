@@ -19,7 +19,7 @@ from api.dependencies import (
     RobotSimulationServiceDep,
     get_evaluation_service,
 )
-from exceptions import EvaluationError, NotImplementedYetError, SimulationNotServingError, SimulationNotSupportedError
+from exceptions import EvaluationError, SimulationNotServingError, SimulationNotSupportedError
 from schemas.evaluation import (
     CapturedPhoto,
     CapturePhoto,
@@ -228,10 +228,16 @@ async def get_evaluation(
 
 @evaluations.patch("/{evaluation_id}")
 async def update_evaluation(
-    project_id: UUID, evaluation_id: UUID, update: EvaluationUpdate, service: EvaluationServiceDep
+    project_id: UUID,
+    evaluation_id: UUID,
+    update: EvaluationUpdate,
+    service: EvaluationServiceDep,
+    runner: EvaluationRunnerDep,
 ) -> Evaluation:
-    """Rename, change the operator or notes, or finish the evaluation early."""
-    return await service.update_evaluation(project_id, evaluation_id, update)
+    """Rename, change the operator or notes, or finish the evaluation (``finished_early`` while trials are pending)."""
+    if update.status == "finished" and runner.running_trial(evaluation_id) is not None:
+        raise EvaluationError("A trial is in progress; stop it first.", error_code="trial_running")
+    return await runner.refresh(project_id, await service.update_evaluation(project_id, evaluation_id, update))
 
 
 @evaluations.delete(
@@ -272,9 +278,9 @@ async def run_again(project_id: UUID, evaluation_id: UUID, session: AsyncSession
 
 
 @evaluations.post("/{evaluation_id}/models/{model_id}/skip", responses={404: _ERROR, 409: _ERROR})
-async def skip_model(project_id: UUID, evaluation_id: UUID, model_id: UUID) -> Evaluation:  # noqa: ARG001 - 501 until built
+async def skip_model(project_id: UUID, evaluation_id: UUID, model_id: UUID, runner: EvaluationRunnerDep) -> Evaluation:
     """Skip a model's pending trials (its export would not load): they become ``skipped`` and never run."""
-    raise NotImplementedYetError("Skipping a model")
+    return await runner.skip_model(project_id, evaluation_id, model_id)
 
 
 @evaluations.get("/{evaluation_id}/results")
@@ -290,14 +296,10 @@ async def get_evaluation_results(
     responses={409: {"description": "``trial_not_pending``; ``model_load_failed`` (with its message)"}},
 )
 async def prepare_trial(
-    project_id: UUID,  # noqa: ARG001 - 501 until built
-    evaluation_id: UUID,  # noqa: ARG001 - 501 until built
-    index: int,  # noqa: ARG001 - 501 until built
-    prepare: TrialPrepare,  # noqa: ARG001 - 501 until built
-    runner: EvaluationRunnerDep,  # noqa: ARG001 - 501 until built
+    project_id: UUID, evaluation_id: UUID, index: int, prepare: TrialPrepare, runner: EvaluationRunnerDep
 ) -> PreparedTrial:
     """Load the trial's dataset and model into the session (idempotent), so Start only has to start."""
-    raise NotImplementedYetError("Prepare")
+    return await runner.prepare_trial(project_id, evaluation_id, index, prepare.session_id)
 
 
 @evaluations.post(
@@ -319,12 +321,12 @@ async def start_trial(
 
     The response is that acknowledgement: the trial runs, and its ``started_at`` (the clock) is the ack time.
     """
-    return await runner.start_trial(project_id, evaluation_id, index, start.session_id)
+    return await runner.start_trial(project_id, evaluation_id, index, start.session_id, start.attempt)
 
 
 @evaluations.post("/{evaluation_id}/trials/{index}/stop")
 async def stop_trial(project_id: UUID, evaluation_id: UUID, index: int, runner: EvaluationRunnerDep) -> EvaluationTrial:
-    """Save the running trial's episode and hand the follower back (teleoperation or hold); score it next."""
+    """Hold the follower, then save the running trial's episode in the background; score it next."""
     return await runner.stop_trial(project_id, evaluation_id, index)
 
 
