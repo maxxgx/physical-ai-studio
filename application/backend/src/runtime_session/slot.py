@@ -8,6 +8,7 @@ unload, so every part is acquired and released the same way.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,8 @@ class Slot[T]:
         self.name = name
         self.value: T | None = None
         self._stack: AsyncExitStack | None = None
+        self._closing: asyncio.Future[None] | None = None
+        """An unload in progress: a second unload waits for it rather than returning at once."""
 
     async def load(self, manager: AbstractAsyncContextManager[T]) -> T:
         """Enter ``manager`` and hold what it yields. If entering fails, the slot stays empty.
@@ -54,11 +57,25 @@ class Slot[T]:
         self._stack, self.value = stack, value
 
     async def unload(self) -> None:
-        """Exit what is loaded. A no-op when empty."""
+        """Exit what is loaded, and return once it has exited. A no-op when empty.
+
+        An unload already in progress is waited for, never skipped: whoever asks gets the same exit (a worker that
+        is still stopping is still there).
+        """
+        if self._closing is not None:
+            await asyncio.shield(self._closing)
+            return
         # Cleared before the teardown awaits, so no reader sees a value being released.
         stack, self._stack, self.value = self._stack, None, None
-        if stack is not None:
-            await stack.aclose()
+        if stack is None:
+            return
+        closing = asyncio.ensure_future(stack.aclose())
+        self._closing = closing
+        try:
+            await asyncio.shield(closing)
+        finally:
+            if closing.done() and self._closing is closing:
+                self._closing = None
 
     def require(self, message: str) -> T:
         """The loaded value.

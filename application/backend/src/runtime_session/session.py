@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import math
 import time
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
@@ -46,7 +47,7 @@ from internal_datasets.mutations.recording_mutation import (
     UnconfirmedCleanupError,
     UnusedCacheCleanupError,
 )
-from runtime_session.alignment import TakeoverGate, compare
+from runtime_session.alignment import FRESH_S, TakeoverGate, compare
 from runtime_session.autopilot_recording import AutopilotRecording
 from runtime_session.bus import (
     DEADLINE,
@@ -82,6 +83,7 @@ from schemas.runtime_session import (
     HeldReply,
     HoldAndDiscardCommand,
     HoldAndSaveCommand,
+    HoldRequest,
     LoadDatasetCommand,
     LoadEnvironmentCommand,
     LoadModelCommand,
@@ -112,7 +114,7 @@ from settings import get_settings
 from workers import dataset_worker as dataset_rpc
 from workers.base import WorkerStartupError
 from workers.dataset_worker import RecordingStatus
-from workers.robot_worker import RobotWorker, hold_key
+from workers.robot_worker import RobotWorker, hold_key, release_key
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -144,7 +146,28 @@ _RELEASE_S = 10.0
 _PARK_S = RobotWorker.stop_timeout_s + 5.0
 """How long a load waits for a closing session that holds one of its robots, which may park first."""
 
+_START_ENDED = frozenset({"start_cancelled", "start_expired"})
+"""Refusals of a Start that the runner treats as "never handed over"."""
+
+_HANDOFF_WAIT_S = 0.1
+"""A takeover that waited longer than this for the session's lock counts its dwell again."""
+
 _HOLD_ASK_S = 2.0
+
+_RELEASE_ASK_S = 5.0
+"""How long the follower may take to accept a new control after a hold; it stays held otherwise."""
+
+_UNCHECKED = 1e12
+"""A tolerance no measurement exceeds: the joint is not checked (JSON has no infinity)."""
+
+_HOLD_TOLERANCE: dict[str, tuple[float, float]] = {
+    "deg": (3.0, 0.1),
+    "rad": (0.05, 0.002),
+    "m": (0.003, 0.0001),
+    "normalized": (3.0, 0.1),
+    "unknown": (3.0, 0.1),
+}
+"""Per unit: how near the held target a measurement must be, and how little it may move from the last one."""
 """How long one ask for the follower's hold waits before asking again."""
 
 _COMMAND_WAIT_S = 600.0
@@ -281,14 +304,14 @@ class RuntimeSession:
         self._bus: Bus | None = None
         """Hosted for the session's lifetime; its parts join it."""
         self._observer: RerunObserver | None = None
-        self._leader_monitor = LeaderMonitor()
-        """Reads the leader while the follower holds (or a model drives it): never while teleop borrows it."""
+        self._leader_monitor = LeaderMonitor()  # reads the leader while held or model-driven, never under teleop
         self._leader_supervisor: asyncio.Task[None] | None = None
         self._takeover: TakeoverState | None = None
         self._takeover_task: asyncio.Task[None] | None = None
-        self._forced: asyncio.Task[None] | None = None
+        self._teardown_task: asyncio.Task[None] | None = None
+        self._force = asyncio.Event()  # End session: the teardown stops waiting for the lock
         self._model_loading = asyncio.Lock()  # model loads queue here, holding the session's lock only briefly
-        """``end``'s teardown, which does not wait for the lock."""
+        self._cancelled_starts: set[str] = set()  # Starts stopped before they handed over, by episode id
 
     async def __aenter__(self) -> Self:
         self._bus = Bus.host(self.id)
@@ -306,48 +329,23 @@ class RuntimeSession:
         await self._teardown("stopped", notify=True)
 
     async def end(self, *, within: float = 20.0) -> datetime.datetime:
-        """End the session even when a stop is stuck: tear it down without waiting for the session's lock.
+        """End the session even when a stop is stuck: the shared teardown, no longer waiting for the session's lock.
 
-        The control and the model go first, then the dataset and the environment (which ends the robot worker).
-        Returns once the teardown is confirmed (``finished``).
+        Returns once every worker has exited (``finished``), never before.
 
         Raises:
             TimeoutError: The teardown was not confirmed within ``within`` seconds (a worker that will not exit).
         """
-        if not self.finished.is_set() and self._forced is None:
+        task = self._teardown_task
+        if task is not None and task.get_loop() is not asyncio.get_running_loop():
+            task.get_loop().call_soon_threadsafe(self._force.set)  # its waiter lives on that loop
+        else:
+            self._force.set()
+        if self._teardown_task is None:
             self.closed.set()
-            self._forced = asyncio.create_task(self._force_teardown(), name=f"end-{self.id}")
-        await asyncio.wait_for(asyncio.shield(self.finished.wait()), within)
+            self._teardown_task = asyncio.create_task(self._run_teardown("ended", notify=True), name=f"end-{self.id}")
+        await self._until_finished(within)
         return datetime.datetime.now(tz=datetime.UTC)
-
-    async def _force_teardown(self) -> None:
-        with anyio.CancelScope(shield=True):
-            try:
-                self._disarm_takeover("The session was ended.")
-                if self._leader_supervisor is not None:
-                    self._leader_supervisor.cancel()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(self._leader_monitor.stop(), 2.0)
-                for slot in (self._control, self._model, self._dataset, self._environment):
-                    try:
-                        await slot.unload()
-                    except Exception:
-                        logger.exception("Session {}: ending, the {} did not unload cleanly", self.id, slot.name)
-                self._drop_store()
-            finally:
-                self._registry.remove(self)
-                self._emit(
-                    ErrorMessage(
-                        component="session",
-                        message="The runtime session was ended.",
-                        error_code="session_closed",
-                        session_alive=False,
-                    )
-                )
-                if self._bus is not None:
-                    self._bus.close()
-                logger.warning("Session {} ended by force", self.id)
-                self.finished.set()
 
     @asynccontextmanager
     async def _locked_unless_closed(self) -> AsyncIterator[None]:
@@ -377,26 +375,53 @@ class RuntimeSession:
             self._lock.release()
 
     async def _teardown(self, reason: str, *, notify: bool) -> None:
-        """Unload everything and unregister. Runs once, whichever of the socket and a stop gets here first."""
-        if self.closed.is_set():
+        """Unload everything and unregister, once: every caller (the socket, a stop, End session) waits for the
+        same teardown, which ends only when every worker has exited."""
+        if self._teardown_task is None:
+            self.closed.set()
+            self._teardown_task = asyncio.create_task(self._run_teardown(reason, notify=notify), name=f"end-{self.id}")
+        await self._until_finished(None)
+
+    async def _until_finished(self, within: float | None) -> None:
+        """Wait for the shared teardown, from whichever event loop asks (a test client runs several).
+
+        Raises:
+            TimeoutError: Not finished within ``within`` seconds.
+        """
+        task = self._teardown_task
+        if task is not None and task.get_loop() is asyncio.get_running_loop():
+            await asyncio.wait_for(asyncio.shield(task), within)
             return
-        self.closed.set()
+        deadline = None if within is None else time.monotonic() + within
+        while not self.finished.is_set():
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError
+            await asyncio.sleep(0.05)
+
+    async def _run_teardown(self, reason: str, *, notify: bool) -> None:
+        """The follower is secured before anything slow: control, model, then the environment (the robot worker
+        parks and exits), and only then the dataset's copy-back. Waits for the session's lock unless End session
+        forces it on."""
         with anyio.CancelScope(shield=True):
             try:
                 self._disarm_takeover("The session closed.")
                 if self._leader_supervisor is not None:
                     self._leader_supervisor.cancel()
-                await self._leader_monitor.stop()
-                async with self._lock:
-                    await self._stop_autopilot("The session closed.")
-                    await self._control.unload()
-                    await self._model.unload()
-                    await self._dataset.unload()
-                    await self._environment.unload()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._leader_monitor.stop(), 2.0)
+                async with self._locked_unless_forced() as locked:
+                    if locked:
+                        with contextlib.suppress(Exception):
+                            await self._stop_autopilot("The session closed.")
+                    for slot in (self._control, self._model, self._environment, self._dataset):
+                        try:
+                            await slot.unload()
+                        except Exception:
+                            logger.exception("Session {}: closing, the {} did not unload cleanly", self.id, slot.name)
                     self._drop_store()
             finally:
                 self._registry.remove(self)
-                if notify:
+                if notify or self._force.is_set():
                     self._emit(
                         ErrorMessage(
                             component="session",
@@ -407,8 +432,31 @@ class RuntimeSession:
                     )
                 if self._bus is not None:
                     self._bus.close()
-                logger.info("Session {} closed ({})", self.id, reason)
+                logger.info("Session {} closed ({})", self.id, "ended" if self._force.is_set() else reason)
                 self.finished.set()
+
+    @asynccontextmanager
+    async def _locked_unless_forced(self) -> AsyncIterator[bool]:
+        """The session's lock, or, once End session forces the teardown, none: whether it was taken."""
+        if self._force.is_set():
+            yield False
+            return
+        acquire = asyncio.ensure_future(self._lock.acquire())
+        forced = asyncio.ensure_future(self._force.wait())
+        try:
+            await asyncio.wait({acquire, forced}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            forced.cancel()
+        locked = acquire.done() and not acquire.cancelled()
+        if not locked:
+            acquire.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                locked = bool(await acquire)  # it may have won the race just now
+        try:
+            yield locked
+        finally:
+            if locked:
+                self._lock.release()
 
     def _serve_commands(self, bus: Bus) -> None:
         """Serve the commands that change what the session holds; workers serve their own."""
@@ -747,6 +795,7 @@ class RuntimeSession:
                 "use Record automatically on the recording page"
             )
         try:
+            await self.release_follower()  # a latched hold ignores every action until a new control is granted
             if isinstance(config, ModelControlConfig):
                 await self._start_observer(environment.store, hz=config.hz)
             control = build_control(
@@ -776,6 +825,7 @@ class RuntimeSession:
 
     @asynccontextmanager
     async def _autopilot_control(self, control: AutopilotControl) -> AsyncIterator[Control]:
+        await self.release_follower()
         async with self._reported(_CONTROL, control):
             yield control
 
@@ -1319,9 +1369,16 @@ class RuntimeSession:
                 ``environment_failed``, ``autopilot_running``; ``episode_start_failed`` or ``control_start_failed``
                 (the half that failed; nothing is left open and nothing drives).
         """
-        async with self._lock:
+        async with self._locked_until(command.deadline, command.episode_id):
             loaded = self._environment.require("Load an environment first.")
             environment = loaded.environment
+            if (command.follower_id is not None and loaded.state.robot_id != command.follower_id) or (
+                command.environment_generation is not None and command.environment_generation != self._generation
+            ):
+                raise RuntimeSessionCommandError(
+                    "Another robot or environment is loaded than the one this run checked; prepare it again.",
+                    error_code="environment_mismatch",
+                )
             if environment.failure is not None:
                 raise RuntimeSessionCommandError(
                     f"The environment failed ({environment.failure}). Reload it first.",
@@ -1329,6 +1386,7 @@ class RuntimeSession:
                 )
             if self._autopilot is not None:
                 raise RuntimeSessionCommandError("Autopilot recording runs.", error_code="autopilot_running")
+            self._check_follower_reading()
             self._disarm_takeover(None)
             model = self._model.value
             expect = command.expect
@@ -1354,12 +1412,18 @@ class RuntimeSession:
                     _hold(environment.store)
                     token = await self._open_model_episode(command)
                     try:
+                        # The last moment to give up: nothing drives yet. An expired or cancelled Start never
+                        # hands over (the episode it opened is discarded, the arm stays held).
+                        self._check_start_alive(command)
                         await self._control.load(self._watched_control(command.control, environment))
+                        self._check_start_alive(command)
                     except Exception as error:
                         await self._control.unload()
                         _hold(environment.store)
                         start = StartEpisodeCommand(request_id="", task=command.task, dataset_id=command.dataset_id)
                         await self._discard_started_episode(start, token)
+                        if isinstance(error, RuntimeSessionCommandError) and error.error_code in _START_ENDED:
+                            raise
                         raise RuntimeSessionCommandError(
                             f"The model could not take over: {error}", error_code="control_start_failed"
                         ) from error
@@ -1368,6 +1432,68 @@ class RuntimeSession:
             acked = datetime.datetime.now(tz=datetime.UTC)
             logger.info("Session {} started model episode {}: {}", self.id, command.episode_id, command.task)
             return ModelEpisodeStarted(start_token=token, control_acked_at=acked, model=model.state())
+
+    def cancel_start(self, token: str) -> None:
+        """Stop during Start: the Start with this token (its episode id) never hands the follower to the model."""
+        self._cancelled_starts.add(token)
+
+    def _check_start_alive(self, command: StartModelEpisodeCommand) -> None:
+        """Raises: RuntimeSessionCommandError: ``start_cancelled`` or ``start_expired``."""
+        if command.episode_id in self._cancelled_starts:
+            raise RuntimeSessionCommandError("The Start was stopped.", error_code="start_cancelled")
+        if command.deadline is not None and time.monotonic() > command.deadline:
+            raise RuntimeSessionCommandError("The Start expired.", error_code="start_expired")
+
+    def _check_follower_reading(self) -> None:
+        """A model takes over only from a present, finite, fresh follower reading.
+
+        Raises:
+            RuntimeSessionCommandError: ``follower_stale``.
+        """
+        reading, age = self.follower_reading()
+        if (
+            reading is None
+            or age is None
+            or age > FRESH_S
+            or not all(math.isfinite(value) for value in reading.values())
+        ):
+            raise RuntimeSessionCommandError(
+                "No fresh reading of the arm: reconnect it before starting.", error_code="follower_stale"
+            )
+
+    @property
+    def environment_generation(self) -> int:
+        """Which environment load this is: a Start names the one it checked."""
+        return self._generation
+
+    @asynccontextmanager
+    async def _locked_until(self, deadline: float | None, token: str) -> AsyncIterator[None]:
+        """The session's lock, waited for no longer than ``deadline`` and only while the Start is not cancelled.
+
+        Raises:
+            RuntimeSessionCommandError: ``start_expired``, ``start_cancelled`` or ``session_closed``.
+        """
+        if deadline is None:
+            async with self._locked_unless_closed():
+                yield
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeSessionCommandError("The Start expired.", error_code="start_expired")
+        try:
+            await asyncio.wait_for(self._lock.acquire(), remaining)
+        except TimeoutError as error:
+            raise RuntimeSessionCommandError(
+                "The Start expired while the session was busy.", error_code="start_expired"
+            ) from error
+        try:
+            if token in self._cancelled_starts:
+                raise RuntimeSessionCommandError("The Start was stopped.", error_code="start_cancelled")
+            if self.closed.is_set():
+                raise RuntimeSessionCommandError("The session closed.", error_code="session_closed")
+            yield
+        finally:
+            self._lock.release()
 
     async def _open_model_episode(self, command: StartModelEpisodeCommand) -> str:
         """Hold the lock. Open the episode as a model run; its start token.
@@ -1387,26 +1513,27 @@ class RuntimeSession:
             episode_id=command.episode_id,
             kind=kind,
         )
+        budget = _COMMAND_WAIT_S if command.deadline is None else command.deadline - time.monotonic()
+        if budget <= 0:
+            raise RuntimeSessionCommandError("The Start expired before the episode opened.", error_code="start_expired")
         try:
-            status = await self.bus.request(dataset_rpc.START, tagged, RecordingStatus, timeout=_COMMAND_WAIT_S)
+            status = await self.bus.request(dataset_rpc.START, tagged, RecordingStatus, timeout=budget)
         except (BusRequestError, NoResponderError, TimeoutError) as error:
             raise RuntimeSessionCommandError(
                 f"The episode did not open: {error}", error_code="episode_start_failed"
             ) from error
         return status.start_token or ""
 
-    async def hold(self, dataset_id: UUID, episode_id: str) -> HeldReply:
+    async def hold(self, episode_id: str = "") -> HeldReply:
         """Take the follower from whatever drives it and hold it, leaving the open episode open.
 
         Raises:
-            RuntimeSessionCommandError: No environment, ``dataset_mismatch``, or ``session_closed`` (it closed while
-                the hold waited).
+            RuntimeSessionCommandError: No environment, or ``session_closed`` (it closed while the hold waited).
         """
         async with self._locked_unless_closed():
+            # Whatever the recorder's state: holding never waits for, or depends on, the episode. Which episode to
+            # save or discard is decided only afterwards (``_end_held_episode``).
             loaded = self._environment.require("Load an environment first.")
-            recording = self._dataset.value
-            if recording is None or recording.dataset.id != dataset_id:
-                raise RuntimeSessionCommandError("Another dataset is loaded.", error_code="dataset_mismatch")
             try:
                 with self._control_fence.changing():
                     await self._control.unload()
@@ -1426,10 +1553,11 @@ class RuntimeSession:
             RuntimeSessionCommandError: ``session_closed``; or what the worker refused.
         """
         key = hold_key(f"{ENVIRONMENT}/follower")
+        request = self._hold_request()
         warned = False
         while not self.closed.is_set():
             try:
-                return await self.bus.request(key, CommandDone(), HeldReply, timeout=_HOLD_ASK_S)
+                return await self.bus.request(key, request, HeldReply, timeout=_HOLD_ASK_S)
             except (TimeoutError, NoResponderError) as error:
                 if not warned:
                     logger.warning("Session {}: the follower has not confirmed its hold yet ({})", self.id, error)
@@ -1440,6 +1568,38 @@ class RuntimeSession:
                 raise RuntimeSessionCommandError(error.message, error_code=error.error_code) from error
         raise RuntimeSessionCommandError("The session closed.", error_code="session_closed")
 
+    def _hold_request(self) -> HoldRequest:
+        """How the follower proves a hold is applied, per joint, from each joint's unit; the gripper unchecked."""
+        loaded = self._environment.value
+        joints = loaded.environment.description.joints if loaded is not None else ()
+        names = loaded.environment.description.spec.joint_names if loaded is not None else ()
+        by_name = {joint.name: joint for joint in joints}
+        near, settle = [], []
+        for name in names:
+            joint = by_name.get(name)
+            if joint is not None and joint.role == "gripper":
+                tolerance = (_UNCHECKED, _UNCHECKED)
+            else:
+                tolerance = _HOLD_TOLERANCE.get(joint.unit if joint is not None else "unknown", _HOLD_TOLERANCE["deg"])
+            near.append(tolerance[0])
+            settle.append(tolerance[1])
+        return HoldRequest(near=near, settle=settle)
+
+    async def release_follower(self) -> None:
+        """Let the follower's robot worker follow ``action`` again after a hold: a new control (or a move) drives.
+
+        Raises:
+            RuntimeSessionCommandError: ``release_failed``: the worker did not take it, so it stays held.
+        """
+        try:
+            await self.bus.request(
+                release_key(f"{ENVIRONMENT}/follower"), CommandDone(), CommandDone, timeout=_RELEASE_ASK_S
+            )
+        except (TimeoutError, NoResponderError, BusRequestError) as error:
+            raise RuntimeSessionCommandError(
+                f"The arm did not take the new control and stays held: {error}", error_code="release_failed"
+            ) from error
+
     async def hold_and_end(
         self, dataset_id: UUID, episode_id: str, *, save: bool
     ) -> tuple[HeldReply, asyncio.Task[EpisodeEnded]]:
@@ -1447,7 +1607,7 @@ class RuntimeSession:
 
         The ending is also published on ``evt/episode_ended``. Teleoperation is never engaged.
         """
-        held = await self.hold(dataset_id, episode_id)
+        held = await self.hold(episode_id)
         task = asyncio.create_task(self._end_held_episode(dataset_id, episode_id, save=save))
         return held, task
 
@@ -1591,20 +1751,58 @@ class RuntimeSession:
             self._emit(StateMessage(data=self.state()))
 
     async def _watch_takeover(self, gate: TakeoverGate) -> None:
+        generation = self._generation
         while self._takeover is not None:
             decision = gate.step(self.alignment(gate.within_deg))
             if decision.startswith("disarm"):
                 self._disarm_takeover(decision.partition(":")[2])
                 return
-            if decision == "engage":
-                logger.info("Session {}: the leader matches the arm; teleop takes over", self.id)
-                try:
-                    await self.set_control(TeleopControlConfig())  # disarms it
-                except Exception:
-                    logger.exception("Session {}: the takeover could not start teleop", self.id)
-                    self._disarm_takeover("teleop failed")
+            if decision == "engage" and await self._engage_takeover(gate, generation):
                 return
             await asyncio.sleep(0.05)
+
+    def _handoff_refusal(self, generation: int, alignment: Alignment | None) -> str | None:
+        """Why the leader may not take over now (the takeover is disarmed), or ``None``. Hold the lock."""
+        if self._generation != generation:
+            return "the environment changed"
+        if self._control.value is not None or self._autopilot is not None:
+            return "something else drives the arm"
+        if alignment is None or not alignment.fresh:
+            return "readings_stale"
+        if not alignment.comparable:
+            return "not_comparable"
+        return None
+
+    async def _engage_takeover(self, gate: TakeoverGate, generation: int) -> bool:
+        """Hand the follower to the leader only if, once the lock is ours, it is still the same environment, still
+        held, and the readings are still fresh and within the threshold. Whether the watch is over.
+
+        A dwell interrupted by waiting for the lock starts again: continuity was not observed meanwhile.
+        """
+        asked = time.monotonic()
+        async with self._lock:
+            if self._takeover is None:
+                return True
+            if time.monotonic() - asked > _HANDOFF_WAIT_S:
+                gate.restart()
+                return False
+            loaded = self._environment.value
+            alignment = self.alignment(gate.within_deg)
+            if loaded is None or (reason := self._handoff_refusal(generation, alignment)) is not None:
+                self._disarm_takeover(reason if loaded is not None else "the environment changed")
+                return True
+            if gate.step(alignment) != "engage":
+                gate.restart()
+                return False
+            logger.info("Session {}: the leader matches the arm; teleop takes over", self.id)
+            try:
+                await self._switch_control(loaded.environment, TeleopControlConfig())  # disarms it
+            except Exception:
+                logger.exception("Session {}: the takeover could not start teleop", self.id)
+                self._disarm_takeover("teleop failed")
+            finally:
+                self._emit(StateMessage(data=self.state()))
+            return True
 
     async def _discard_started_episode(self, command: StartEpisodeCommand, token: str | None) -> None:
         """Discard the episode the start with ``token`` opened, only if it is still the open one."""

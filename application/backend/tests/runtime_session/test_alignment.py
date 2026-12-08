@@ -89,3 +89,62 @@ def test_stale_or_incomparable_readings_disarm() -> None:
     assert gate.step(_at(1.0, fresh=False), now=0.2) == "disarm:readings_stale"
     assert TakeoverGate(3.0).step(_at(1.0, comparable=False), now=0.0) == "disarm:not_comparable"
     assert TakeoverGate(3.0).step(None, now=0.0) == "disarm:readings_stale"
+
+
+def test_a_non_finite_reading_never_passes_the_gate() -> None:
+    """Review #12: one arm joint NaN and another 20 degrees off must never engage."""
+    leader = {**FOLLOWER, "shoulder_pan": float("nan"), "elbow_flex": FOLLOWER["elbow_flex"] + 20.0}
+    alignment = compare(_joints(), FOLLOWER, 0.05, leader, 0.05)
+    assert alignment is not None
+    assert not alignment.comparable
+    assert "shoulder_pan" not in {row.name for row in alignment.joints}  # never shown as a number
+    gate = TakeoverGate(within_deg=3.0)
+    assert gate.step(alignment, now=0.0) == "disarm:not_comparable"
+    infinite = {**FOLLOWER, "wrist_roll": float("inf")}
+    assert not compare(_joints(), infinite, 0.05, FOLLOWER, 0.05).comparable
+
+
+def test_every_arm_joint_is_checked_unrounded_and_the_threshold_is_capped() -> None:
+    gate = TakeoverGate(within_deg=10.0)
+    assert gate.within_deg == 3.0  # the server caps an automatic takeover at 3 degrees
+    just_over = _at(3.0004)  # shown as 3.0 once rounded, still outside
+    assert just_over.max_arm > 3.0
+    assert gate.step(just_over, now=0.0) == "wait"
+    assert gate.step(just_over, now=1.0) == "wait"
+    # Only the gripper is excluded: it may be far off and the arm still engages.
+    leader = {**FOLLOWER, "gripper": FOLLOWER["gripper"] + 90.0}
+    near = compare(_joints(), FOLLOWER, 0.05, leader, 0.05)
+    assert gate.step(near, now=2.0) == "wait"
+    assert gate.step(near, now=2.0 + ENGAGE_AFTER_S + 0.01) == "engage"
+
+
+def test_the_command_refuses_a_threshold_over_three_degrees() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from schemas.runtime_session import TakeOverWhenAlignedCommand
+
+    with pytest.raises(ValidationError):
+        TakeOverWhenAlignedCommand(request_id="", within_deg=30)
+    assert TakeOverWhenAlignedCommand(request_id="", within_deg=3).within_deg == 3
+
+
+OPENARM = ["shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_yaw", "wrist_pitch", "wrist_roll"]
+
+
+def test_openarm_reports_seven_arm_joints_and_a_gripper_in_degrees() -> None:
+    """Review #13: OpenArm's driver reports degrees (verified in its source); its gripper never gates."""
+    names = [f"{name}.pos" for name in [*OPENARM, "gripper"]]
+    for robot_type in ("OpenArm_Follower", "OpenArm_Leader"):
+        joints = joint_units(robot_type, names)
+        assert [(joint.unit, joint.role) for joint in joints] == [("deg", "arm")] * 7 + [("deg", "gripper")]
+    bimanual = [f"{side}_{name}.pos" for side in ("left", "right") for name in [*OPENARM, "gripper"]]
+    joints = joint_units("BimanualOpenArm_Follower", bimanual)
+    assert [joint.name for joint in joints if joint.role == "gripper"] == ["left_gripper.pos", "right_gripper.pos"]
+    assert {joint.unit for joint in joints} == {"deg"}
+    assert len([joint for joint in joints if joint.role == "arm"]) == 14
+    # Leader and follower of one OpenArm compare: the takeover card works.
+    follower = dict.fromkeys(names, 10.0)
+    assert compare(joint_units("OpenArm_Follower", names), follower, 0.05, follower, 0.05).comparable
+    # An unverified type stays unknown: never guessed.
+    assert {joint.unit for joint in joint_units("SomeArm_Follower", names)} == {"unknown"}

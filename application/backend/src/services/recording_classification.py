@@ -9,6 +9,9 @@ recorded into it. The rules, first match wins:
 3. empty and referenced only by ``models.dataset_id`` -> ``model_link`` (kept: deleting it deletes the models);
 4. anything else stays ``training``.
 
+Only ``training`` rows are classified: a dataset that is already an evaluation recording or a model link keeps its
+kind and its origin (a deleted evaluation's tombstone included), whatever the rules would say now.
+
 ``plan`` changes nothing. ``apply`` writes only ids it is given, each of which must be in the plan with a change (or
 already have it: a rerun is a no-op), in one transaction; otherwise it refuses and writes nothing. Nothing is deleted:
 no row, no file.
@@ -135,7 +138,11 @@ async def plan(session: AsyncSession, project_id: UUID) -> list[Classification]:
             snapshots=snapshot_count,
             studio_named=bool(STUDIO_START_NAME.match(dataset.name)),
         )
-        if len(owners) == 1:
+        if dataset.kind != "training":
+            # Classified already (by this CLI or by Start): never reclassified, its origin (a deleted owner's
+            # tombstone included) kept as it is.
+            found.note = f"already {dataset.kind}"
+        elif len(owners) == 1:
             found.rule, found.target, found.origin = 1, "evaluation", _origin(owners[0])
         elif len(owners) > 1:
             found.note = "recorded into by several evaluations: left as it is"
@@ -163,11 +170,12 @@ async def apply(session: AsyncSession, project_id: UUID, ids: list[str]) -> list
         found = by_id.get(dataset_id)
         if found is None:
             refused.append(f"{dataset_id}: not a dataset of this project")
-        elif found.rule == 4:
+        elif found.rule == 4 and found.kind == "training":
             refused.append(f"{dataset_id}: rule 4, stays {found.kind}" + (f" ({found.note})" if found.note else ""))
     if refused:
         raise ClassificationRefusedError("Refused, nothing written:\n  " + "\n  ".join(refused))
-    chosen = [by_id[dataset_id] for dataset_id in dict.fromkeys(ids)]
+    # Ids classified already are accepted and left untouched: a rerun writes nothing.
+    chosen = [by_id[dataset_id] for dataset_id in dict.fromkeys(ids) if by_id[dataset_id].kind == "training"]
     try:
         for found in chosen:
             row = await session.get(DatasetDB, found.dataset_id)

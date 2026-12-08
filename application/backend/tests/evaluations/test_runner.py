@@ -379,6 +379,7 @@ async def test_a_trial_never_writes_the_start_pose_and_reset_scene_moves_the_arm
     await _until(lambda: follower_joints(session.store)[first] > start[first] + 3)
     await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="fail", attempt=1))
     assert session.state().control is None
+    await _until(lambda: runner.running_trial(evaluation.id) is None)  # its episode saved: nothing records
 
     calls: list[tuple[str, str, object]] = []
 

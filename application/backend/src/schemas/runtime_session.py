@@ -242,7 +242,7 @@ class TakeOverWhenAlignedCommand(BaseModel):
 
     command: Literal["take_over_when_aligned"] = "take_over_when_aligned"
     request_id: str
-    within_deg: float = Field(3, gt=0, le=30)
+    within_deg: float = Field(3, gt=0, le=3, description="At most 3 degrees: the server never engages wider")
 
 
 class CancelTakeoverCommand(BaseModel):
@@ -562,6 +562,12 @@ class StartModelEpisodeCommand(BaseModel):
     task: str
     control: ModelControlConfig
     expect: ExpectedModel
+    follower_id: UUID | None = None
+    """The robot this run drives: refused under the lock unless it is the loaded follower."""
+    environment_generation: int | None = None
+    """The environment load the runner checked: refused if another was loaded since."""
+    deadline: float | None = None
+    """``time.monotonic()`` after which nothing may start: the lock wait and both halves count against it."""
 
 
 class ModelEpisodeStarted(BaseModel):
@@ -591,6 +597,17 @@ class HoldAndDiscardCommand(BaseModel):
     request_id: str = ""
     dataset_id: UUID
     episode_id: str = Field(max_length=64)
+
+
+class HoldRequest(BaseModel):
+    """Internal: hold the follower, and answer once that is applied.
+
+    Per joint, in ``joint_names`` order: how close to the held target a measurement must be (``near``) and how
+    little it may move from the one before (``settle``). Infinite for a joint that is not checked (the gripper).
+    """
+
+    near: list[float]
+    settle: list[float]
 
 
 class HeldReply(BaseModel):

@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from db.schema import EvaluationDB, EvaluationDraftDB, ProjectEnvironmentDB
@@ -59,6 +59,18 @@ class _Scenes:
         self.set_id = set_id
         self.origin_id = origin_id
         self.name = name
+
+
+class _DraftTakenError(Exception):
+    """Another Start consumed the draft while this one wrote."""
+
+
+def _consumed(evaluation_id: str) -> EvaluationError:
+    return EvaluationError(
+        "This setup was started already and its evaluation was deleted; duplicate it for a new run.",
+        error_code="draft_consumed",
+        details={"submitted_evaluation_id": evaluation_id},
+    )
 
 
 def _problem(field: str, code: str, message: str) -> DraftProblem:
@@ -273,6 +285,8 @@ class EvaluationDraftService:
             raise ResourceNotFoundError(ResourceType.EVALUATION_DRAFT, draft_id)
         if (started := await self._started(project_id, draft_id)) is not None:
             return started, False
+        if row.submitted_evaluation_id:
+            raise _consumed(row.submitted_evaluation_id)
         body = EvaluationDraftBody.model_validate(row.body)
         problems = await self.problems(project_id, body)
         if problems:
@@ -345,14 +359,24 @@ class EvaluationDraftService:
             await self.session.flush()
             self.session.add(EvaluationMapper.to_schema(evaluation))
             await self.session.flush()
-            row.submitted_evaluation_id = str(evaluation_id)
-            row.updated_at = stamp
+            # Consumed once and for good: only a draft no Start has consumed takes this evaluation.
+            consumed = await self.session.execute(
+                update(EvaluationDraftDB)
+                .where(EvaluationDraftDB.id == str(draft_id), EvaluationDraftDB.submitted_evaluation_id.is_(None))
+                .values(submitted_evaluation_id=str(evaluation_id), updated_at=stamp)
+                .execution_options(synchronize_session=False)
+            )
+            if consumed.rowcount != 1:  # type: ignore[attr-defined]
+                raise _DraftTakenError
             await self.session.commit()
-        except IntegrityError:
+        except (IntegrityError, _DraftTakenError):
             # Another Start of this draft got there first.
             await self.session.rollback()
             if (started := await self._started(project_id, draft_id)) is not None:
                 return started, False
+            fresh = await self._row(project_id, draft_id)
+            if fresh is not None and fresh.submitted_evaluation_id:
+                raise _consumed(fresh.submitted_evaluation_id) from None
             raise
         except Exception:
             await self.session.rollback()

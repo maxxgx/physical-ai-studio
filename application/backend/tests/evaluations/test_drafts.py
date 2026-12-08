@@ -289,3 +289,18 @@ async def test_replace_with_current_pose_takes_no_photo(client, db, seeded) -> N
         )
     assert updated.scenes[0].photo == photo["scenes"][0]["photo"]  # the photo stays
     assert updated.scenes[0].start == start
+
+
+async def test_a_started_draft_is_consumed_even_after_its_evaluation_is_deleted(client, db, seeded) -> None:
+    """Review #15: Start after Delete → Keep never makes a second evaluation and recording."""
+    draft = _put(client, seeded, _body(seeded, _set(client, seeded))).json()
+    evaluation = _start(client, seeded, draft["id"]).json()
+    url = f"/api/projects/{seeded.project_id}/evaluations/{evaluation['id']}"
+    assert client.delete(url, params={"recordings": "keep"}).status_code == 204
+    again = _start(client, seeded, draft["id"])
+    assert (again.status_code, again.json()["error_code"]) == (409, "draft_consumed")
+    assert again.json()["submitted_evaluation_id"] == evaluation["id"]
+    assert await _count(db, EvaluationDB) == 0
+    assert await _count(db, DatasetDB, DatasetDB.kind == "evaluation") == 1  # only the kept recording
+    edited = _put(client, seeded, _body(seeded, _set(client, seeded)), UUID(draft["id"]))
+    assert (edited.status_code, edited.json()["error_code"]) == (409, "draft_submitted")

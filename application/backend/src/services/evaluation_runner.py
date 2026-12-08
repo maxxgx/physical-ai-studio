@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,13 +45,7 @@ from schemas.evaluation import (
     TrialRuntime,
     TrialScore,
 )
-from schemas.runtime_session import (
-    ExpectedModel,
-    LoadDatasetCommand,
-    LoadModelCommand,
-    ModelEpisodeStarted,
-    StartModelEpisodeCommand,
-)
+from schemas.runtime_session import ExpectedModel, LoadDatasetCommand, LoadModelCommand, StartModelEpisodeCommand
 from services.dataset_service import DatasetService
 from services.evaluation_service import EvaluationService, check_label_ids, check_timeout_not_added
 from services.scene_reset import capture_start, move_follower, reset_simulation_objects
@@ -83,6 +78,15 @@ _COMMAND_S = 600.0
 """How long one command may take: loading a model or a big dataset takes a while; the socket waits as long."""
 
 _STOP_COMMAND_S = 60.0
+
+_TEARDOWN_WAIT_S = 25.0
+"""How long a stop waits for a closing session's teardown to be confirmed before it answers 409."""
+
+START_BUDGET_S = 30.0
+"""How long a Start may take, lock wait and both halves included; past it nothing hands over."""
+
+_START_GRACE_S = 5.0
+"""How much longer the runner waits for the session's answer before it calls the Start lost."""
 """How long holding the follower another way may take, when the session's own hold failed."""
 
 type DbFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
@@ -113,6 +117,8 @@ class _Running:
     watcher: asyncio.Task[None] | None = None
     ending: asyncio.Task[EpisodeEnded] | None = None
     """The save or discard after the hold."""
+    stop_requested: bool = False
+    """A stop arrived while it was starting."""
     finishing: asyncio.Task[None] | None = None
     """Writes the episode's index to the trial once ``ending`` is done, then lets the trial go."""
 
@@ -200,8 +206,9 @@ class EvaluationRunner:
         return False
 
     def _closed(self, session_id: str) -> bool:
+        """Whether the session is gone for good: its teardown confirmed, not merely begun."""
         session = self._registry.get(session_id)
-        return session is None or session.closed.is_set()
+        return session is None or session.finished.is_set()
 
     async def _read(self, project_id: UUID, evaluation_id: UUID, index: int) -> tuple[Evaluation, EvaluationTrial]:
         async with self._db() as db:
@@ -434,6 +441,7 @@ class EvaluationRunner:
         loaded: SessionModel,
         offset: PoseOffset | None,
     ) -> EvaluationTrial:
+        state = session.state()
         command = StartModelEpisodeCommand(
             dataset_id=running.dataset_id,
             episode_id=running.episode_id,
@@ -442,11 +450,27 @@ class EvaluationRunner:
             expect=ExpectedModel(
                 model_id=loaded.model_id, backend=loaded.backend, variant=loaded.variant, device=loaded.device
             ),
+            follower_id=state.environment.robot_id if state.environment is not None else None,
+            environment_generation=session.environment_generation,
+            deadline=time.monotonic() + START_BUDGET_S,
         )
         try:
-            reply: ModelEpisodeStarted = await _command(
-                session, "start_model_episode", command, ModelEpisodeStarted, timeout=_COMMAND_S
-            )
+            reply = await asyncio.wait_for(session.start_model_episode(command), START_BUDGET_S + _START_GRACE_S)
+        except TimeoutError as error:
+            # No answer in time: whatever the session does later, it must not hand over. Cancel it, and keep
+            # the trial (Stopping…) until the arm confirms it holds.
+            session.cancel_start(running.episode_id)
+            running.enter("stopping")
+            with contextlib.suppress(Exception):
+                held, _ending = await _unless_closed(
+                    session, session.hold_and_end(running.dataset_id, running.episode_id, save=False)
+                )
+                running.held_at = held.held_at
+            raise EvaluationError(
+                "The trial did not start in time; the arm holds. Start again.",
+                error_code="start_failed",
+                details={"half": "control"},
+            ) from error
         except RuntimeSessionCommandError as error:
             if error.error_code in _START_FAILED:
                 raise EvaluationError(
@@ -454,6 +478,8 @@ class EvaluationRunner:
                     error_code="start_failed",
                     details={"half": _START_FAILED[error.error_code]},
                 ) from error
+            if error.error_code in {"start_cancelled", "start_expired", "follower_stale", "environment_mismatch"}:
+                raise EvaluationError(error.message, error_code=error.error_code) from error
             if error.error_code in _NOT_READY:
                 raise EvaluationError(
                     f"Prepare the trial again: {error.message}", error_code="model_not_ready"
@@ -512,6 +538,8 @@ class EvaluationRunner:
         running.enter("stopping")
         session = self._registry.get(running.session_id)
         if session is None or session.closed.is_set():
+            if session is not None:
+                await self._until_torn_down(session, running)
             running.held_at = None
             return
         try:
@@ -520,7 +548,9 @@ class EvaluationRunner:
             )
             running.held_at = held.held_at
         except _SessionClosedError:
-            # Ended (End session) or lost while the hold waited: nothing to save; the caller writes it off.
+            # Ended (End session) or lost while the hold waited: nothing to save; the caller writes it off, but
+            # only once the teardown is confirmed (the follower's worker has exited).
+            await self._until_torn_down(session, running)
             running.held_at = None
             running.ending = None
             running.enter("saving")
@@ -536,6 +566,21 @@ class EvaluationRunner:
                 error_code="hold_unconfirmed",
             ) from error
         running.enter("saving")
+
+    async def _until_torn_down(self, session: RuntimeSession, running: _Running) -> None:
+        """Wait for a closing session's teardown to be confirmed; until then the trial stays Stopping….
+
+        Raises:
+            EvaluationError: ``teardown_unconfirmed`` (409): not within ``_TEARDOWN_WAIT_S``; nothing is written.
+        """
+        deadline = time.monotonic() + _TEARDOWN_WAIT_S
+        while not session.finished.is_set():
+            if time.monotonic() > deadline:
+                raise EvaluationError(
+                    "The session is still shutting down the arm; end it again.", error_code="teardown_unconfirmed"
+                )
+            await asyncio.sleep(0.05)
+        running.enter("stopping")
 
     async def _ended(self, running: _Running) -> tuple[int | None, str | None]:
         """Wait for the save after the hold: the episode's index in the recording, or why it has none."""
@@ -689,7 +734,8 @@ class EvaluationRunner:
 
     async def _watch_session(self, running: _Running, session: RuntimeSession) -> None:
         """Stop the trial as soon as its session closes (its page lost the connection), not at its time limit."""
-        await session.closed.wait()
+        while not session.finished.is_set():  # noqa: ASYNC110 - written off once its teardown is confirmed
+            await asyncio.sleep(0.2)
         try:
             async with self._locks[running.evaluation_id]:
                 if self._running.get(running.evaluation_id) is not running or running.phase != "running":
@@ -752,9 +798,27 @@ class EvaluationRunner:
         Raises:
             EvaluationError: The attempt is not running (scored, stopped, stopping, or another attempt started) (409).
         """
+        # Stop during Start wins: the client may only know the attempt before this Start (or this one). The
+        # session is told at once, without waiting for the Start (it holds the evaluation's lock): it then never
+        # hands over, or, if it already did, the abort below holds what it started.
+        early = self._running.get(evaluation_id)
+        during_start = (
+            early is not None
+            and early.index == index
+            and early.phase == "starting"
+            and attempt in {early.attempt, early.attempt - 1}
+        )
+        if during_start and early is not None:
+            early.stop_requested = True
+            if (starting := self._registry.get(early.session_id)) is not None:
+                starting.cancel_start(early.episode_id)
         async with self._locks[evaluation_id]:
             _evaluation, trial = await self._read(project_id, evaluation_id, index)
             running = self._running.get(evaluation_id)
+            if during_start:
+                if running is None or running.index != index:
+                    return trial  # the Start gave up before handing over: nothing ran, the trial waits
+                attempt = trial.attempt  # it handed over first: abort the attempt it started
             if (
                 trial.attempt == attempt
                 and running is not None
@@ -897,6 +961,10 @@ class EvaluationRunner:
                 store = session.store
                 if store is None:
                     raise EvaluationError("The session has no follower.", error_code="no_environment")
+                try:
+                    await session.release_follower()  # a latched hold ignores the move otherwise
+                except RuntimeSessionCommandError as error:
+                    raise EvaluationError(error.message, error_code=error.error_code) from error
                 moved_s = await move_follower(store, start.joints)
                 arm = "moved"
             objects: ObjectsReset = "skipped"

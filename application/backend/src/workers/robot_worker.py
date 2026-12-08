@@ -8,9 +8,12 @@ the last command ``1/hz / time left`` of the way to the action, so it arrives at
 the stamp. Anything stamped within a tick is sent as is. The worker interpolates
 because drivers may ignore ``goal_time`` (SO-101 does).
 
-Asked to hold (``hold_key``), the worker stops following ``action`` at its next tick: it sends the measured
-position, writes it as the new ``action``, and only then answers. That answer is the session's proof that the arm
-holds; a worker that is frozen or dead never gives it.
+Asked to hold (``hold_key``), the worker latches: from its next tick it sends the measured position as the
+target and ignores ``action`` (a late write from a revoked control never moves the arm) until the session releases
+it (``release_key``) for a new control. It answers the hold only once the hold is applied, not merely queued:
+``HOLD_CONFIRM_SAMPLES`` fresh measurements, each stamped after the hold was sent, within ``near`` of the target and
+moving less than ``settle`` from the one before (per joint, from the session). A worker that is frozen or dead, or a
+driver whose feedback stops, never answers.
 
 Any exception ends the worker. Nothing retries silently.
 """
@@ -24,13 +27,14 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 from loguru import logger
 
 from exceptions import RobotDeviceAlreadyOwnedError
 from robots.features import feature_names
 from runtime_session.bus import Bus, publish_status
 from runtime_session.store import ACTION, STATE, FeatureSpec, Store
-from schemas.runtime_session import CommandDone, HeldReply
+from schemas.runtime_session import CommandDone, HeldReply, HoldRequest
 from workers.base import ProcessWorker
 from workers.rate import Rate
 
@@ -43,9 +47,67 @@ if TYPE_CHECKING:
 DEFAULT_ROBOT_HZ = 100.0
 
 
+HOLD_CONFIRM_SAMPLES = 3
+"""Fresh, settled measurements near the target in a row before a hold counts as applied."""
+
+HOLD_CONFIRM_S = 0.6
+"""...and spanning at least this long. A driver may repeat cached states for a short while when its bus drops
+replies (OpenArm's SocketCAN transport, for up to 0.5 s, stamped at read time); a streak longer than that cannot be
+made of cached states only."""
+
+
 def hold_key(component: str) -> str:
     """Where a session's robot worker for ``component`` (``environment/follower``) answers a hold."""
     return f"rpc/{component}/hold"
+
+
+def release_key(component: str) -> str:
+    """Where it takes the release of a latched hold, before a new control drives."""
+    return f"rpc/{component}/release"
+
+
+class _Hold:
+    """A latched hold, in the child: its target and how far it is confirmed."""
+
+    def __init__(self, request: HoldRequest) -> None:
+        self.near = np.asarray(request.near, dtype=np.float64)
+        self.settle = np.asarray(request.settle, dtype=np.float64)
+        self.target: np.ndarray | None = None
+        self.sent_at = 0.0
+        self.streak = 0
+        self.previous: np.ndarray | None = None
+        self.previous_stamp: float | None = None
+        self.streak_from: float | None = None
+        self.confirmed: HeldReply | None = None
+        self.waiting: list[asyncio.Future[HeldReply]] = []
+
+    def observe(self, positions: np.ndarray, stamp: float) -> None:
+        """Count a measurement towards the confirmation; a stale or moving one starts it again."""
+        if self.confirmed is not None or self.target is None:
+            return
+        fresh = stamp > self.sent_at and (self.previous_stamp is None or stamp > self.previous_stamp)
+        finite = bool(np.all(np.isfinite(positions)))
+        near = (
+            finite and len(self.near) == len(positions) and bool(np.all(np.abs(positions - self.target) <= self.near))
+        )
+        settled = (
+            finite
+            and self.previous is not None
+            and len(self.settle) == len(positions)
+            and bool(np.all(np.abs(positions - self.previous) <= self.settle))
+        )
+        if fresh:
+            self.streak = self.streak + 1 if near and settled else 0
+            if self.streak == 1:
+                self.streak_from = stamp
+            self.previous, self.previous_stamp = positions.copy(), stamp
+        lasted = self.streak_from is not None and stamp - self.streak_from >= HOLD_CONFIRM_S
+        if self.streak >= HOLD_CONFIRM_SAMPLES and lasted:
+            self.confirmed = HeldReply(held_at=datetime.datetime.now(tz=datetime.UTC))
+            for request in self.waiting:
+                if not request.done():
+                    request.set_result(self.confirmed)
+            self.waiting = []
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,8 +204,8 @@ class RobotWorker(ProcessWorker["Robot"]):
         self.session_id = session_id
         self.component = component
         self._bus: Bus | None = None
-        self._holds: list[asyncio.Future[HeldReply]] = []
-        """Hold requests waiting for the next tick (in the child)."""
+        self._hold: _Hold | None = None
+        """The latched hold, in the child; ``None`` while ``action`` is followed."""
 
     @asynccontextmanager
     async def lifecycle(self) -> AsyncIterator[Robot]:
@@ -160,8 +222,9 @@ class RobotWorker(ProcessWorker["Robot"]):
                         observation = driver.get_observation()
                         self._store.write(ACTION, observation.joint_positions, timestamp=observation.timestamp)
                         if self._bus is not None and self.component is not None:
-                            self._holds = []
-                            self._bus.serve(hold_key(self.component), CommandDone, self._on_hold)
+                            self._hold = None
+                            self._bus.serve(hold_key(self.component), HoldRequest, self._on_hold)
+                            self._bus.serve(release_key(self.component), CommandDone, self._on_release)
                     yield driver
                 finally:
                     driver.disconnect()
@@ -182,11 +245,27 @@ class RobotWorker(ProcessWorker["Robot"]):
                 publish_status(self._bus, self.component, "failed", str(error))
             raise
 
-    async def _on_hold(self, _request: CommandDone) -> HeldReply:
-        """Answer once the drive loop holds the measured position (its next tick)."""
+    async def _on_hold(self, request: HoldRequest) -> HeldReply:
+        """Latch (once), and answer once the hold is applied; asking again waits for the same hold."""
+        if self._hold is None:
+            self._hold = _Hold(request)
+        if self._hold.confirmed is not None:
+            return self._hold.confirmed
         waiting: asyncio.Future[HeldReply] = asyncio.get_running_loop().create_future()
-        self._holds.append(waiting)
+        self._hold.waiting.append(waiting)
         return await waiting
+
+    async def _on_release(self, _request: CommandDone) -> CommandDone:
+        """Follow ``action`` again: a new control was granted. Anything still waiting for the hold is refused."""
+        hold, self._hold = self._hold, None
+        if hold is not None and hold.target is not None:
+            # Whatever ``action`` holds now was written while latched (a late writer): start from the held target.
+            self._store.write(ACTION, hold.target, timestamp=time.monotonic())
+        if hold is not None:
+            for request in hold.waiting:
+                if not request.done():
+                    request.set_exception(RuntimeError("The hold was released before it was confirmed"))
+        return CommandDone()
 
     async def _drive(self, context: Robot) -> None:
         rate = Rate(self.hz, name=self.name)
@@ -195,16 +274,15 @@ class RobotWorker(ProcessWorker["Robot"]):
         while not self.should_stop():
             observation = context.get_observation()
             self._store.write(STATE, observation.joint_positions, timestamp=observation.timestamp)
-            if self._holds:
-                # Hold where the arm is now: the measured position becomes the command and the action.
-                command = observation.joint_positions
-                self._store.write(ACTION, command, timestamp=time.monotonic())
+            if (hold := self._hold) is not None:
+                # Latched: the measured position at the hold is the target; ``action`` is ignored.
+                if hold.target is None:
+                    hold.target = np.asarray(observation.joint_positions, dtype=np.float64).copy()
+                    hold.sent_at = time.monotonic()
+                    self._store.write(ACTION, hold.target, timestamp=hold.sent_at)
+                command = hold.target
                 context.send_action(command, goal_time=tick * 3)
-                held = HeldReply(held_at=datetime.datetime.now(tz=datetime.UTC))
-                waiting, self._holds = self._holds, []
-                for request in waiting:
-                    if not request.done():
-                        request.set_result(held)
+                hold.observe(np.asarray(observation.joint_positions, dtype=np.float64), float(observation.timestamp))
                 await rate.sleep()
                 continue
             action = None if self.observe_only else self._store.read(ACTION)
