@@ -133,6 +133,13 @@ class LoadDatasetCommand(BaseModel):
     command: Literal["load_dataset"] = "load_dataset"
     request_id: str
     dataset_id: UUID
+    evaluation_id: UUID | None = Field(
+        None,
+        description=(
+            "Required to load an evaluation's recording (``Dataset.kind`` ``evaluation``): only the evaluation that "
+            "owns it records into it"
+        ),
+    )
     fps: int | None = Field(
         None, ge=1, le=100, description="The rate to record a dataset with nothing recorded at; others keep their own"
     )
@@ -224,6 +231,27 @@ class SetControlCommand(BaseModel):
     control: ControlConfig | None
 
 
+class TakeOverWhenAlignedCommand(BaseModel):
+    """Hand the held follower to the leader arm once the leader matches it.
+
+    Armed by the ack; teleop engages only after every arm joint is within ``within_deg`` for 300 ms on fresh
+    readings, and the arming lapses when the readings go stale. Engaging shows as ``state.control.type == "teleop"``
+    with ``state.takeover`` back to null. Refused with ``no_leader``, ``not_comparable``, ``readings_stale`` or
+    ``not_held``.
+    """
+
+    command: Literal["take_over_when_aligned"] = "take_over_when_aligned"
+    request_id: str
+    within_deg: float = Field(3, gt=0, le=30)
+
+
+class CancelTakeoverCommand(BaseModel):
+    """Disarm ``take_over_when_aligned``; the follower stays held."""
+
+    command: Literal["cancel_takeover"] = "cancel_takeover"
+    request_id: str
+
+
 RuntimeSessionCommand = Annotated[
     LoadEnvironmentCommand
     | UnloadEnvironmentCommand
@@ -237,7 +265,9 @@ RuntimeSessionCommand = Annotated[
     | SaveEpisodeCommand
     | DiscardEpisodeCommand
     | StartAutopilotRecordingCommand
-    | StopAutopilotRecordingCommand,
+    | StopAutopilotRecordingCommand
+    | TakeOverWhenAlignedCommand
+    | CancelTakeoverCommand,
     Field(discriminator="command"),
 ]
 
@@ -272,6 +302,19 @@ class SessionCamera(BaseModel):
     width: int
 
 
+JointUnit = Literal["deg", "rad", "m", "normalized", "unknown"]
+"""The unit of a joint's readings, as the robot reports them."""
+
+
+class SessionJoint(BaseModel):
+    """One of the follower's joints, in ``joint_names`` order."""
+
+    name: str
+    unit: JointUnit = "unknown"
+    role: Literal["arm", "gripper"] = "arm"
+    """Only ``arm`` joints gate a takeover; the gripper is listed, never gated."""
+
+
 class SessionEnvironment(BaseModel):
     environment_id: UUID | None
     """The saved environment, or ``None`` for an unsaved one from the form."""
@@ -281,6 +324,8 @@ class SessionEnvironment(BaseModel):
     autopilot: bool = False
     """Whether the simulation's autopilot leads the follower: it leads only while autopilot recording runs."""
     joint_names: list[str]
+    joints: list[SessionJoint] = Field(default_factory=list)
+    """The follower's joints with their unit and role, in ``joint_names`` order."""
     cameras: list[SessionCamera]
 
 
@@ -303,6 +348,8 @@ class SessionModel(BaseModel):
     tasks: list[str] = []
     """The tasks the model takes, when it only knows a fixed set; empty if it takes any text."""
     variant: VariantId = "original"
+    resolved_device: str | None = None
+    """The device the model worker reports it runs on; never invented: ``None`` when it did not say."""
 
 
 AutopilotRecordingPhase = Literal[
@@ -349,6 +396,13 @@ class AutopilotRecordingState(BaseModel):
     last: AutopilotEpisodeSummary | None = None
 
 
+class TakeoverState(BaseModel):
+    """``take_over_when_aligned`` is armed."""
+
+    within_deg: float
+    since: UTCDatetime
+
+
 class SessionState(BaseModel):
     session_id: str
     rerun_url: str | None = None
@@ -360,6 +414,8 @@ class SessionState(BaseModel):
     model: SessionModel | None = None
     autopilot_recording: AutopilotRecordingState | None = None
     """The running or last autopilot recording of this session; ``None`` before the first."""
+    takeover: TakeoverState | None = None
+    """``take_over_when_aligned`` is armed; ``None`` otherwise (and once teleop engaged)."""
 
 
 class StateMessage(BaseModel):
@@ -411,14 +467,48 @@ class ObservationFrame(BaseModel):
     """Bytes of this JPEG in the message body."""
 
 
+class AlignmentJoint(BaseModel):
+    name: str
+    role: Literal["arm", "gripper"]
+    delta: float
+    """Follower minus leader, in the alignment's unit."""
+    move: Literal["+", "-"] | None
+    """Which way to move the LEADER to close the gap; ``None`` when within."""
+    within: bool
+
+
+class Alignment(BaseModel):
+    """How far the leader is from the held follower, joint by joint, largest gap first."""
+
+    fresh: bool
+    """Both readings are at most 0.5 s old."""
+    comparable: bool
+    """Leader and follower report the same joint names, and every arm joint is in degrees."""
+    unit: JointUnit
+    max_arm: float | None
+    """The largest ``|delta|`` over the arm joints only (the gripper is listed, not gated)."""
+    joints: list[AlignmentJoint]
+    """Sorted by ``|delta|``, largest first."""
+
+
 class ObservationMessage(BaseModel):
-    """The header of a binary observation message; ``frames`` lists only frames new since the last one."""
+    """The header of a binary observation message; ``frames`` lists only frames new since the last one.
+
+    Sent at least every 0.5 s even without new data (a heartbeat, with ``frames`` empty).
+    """
 
     type: Literal["observation"] = "observation"
     timestamp: float
     state: dict[str, float] | None
     action: dict[str, float] | None
     frames: list[ObservationFrame]
+    state_age_s: float | None = None
+    """How old the follower's reading is; ``None`` without one."""
+    leader: dict[str, float] | None = None
+    """The leader's joints, read while the follower is held (and while teleop runs)."""
+    leader_age_s: float | None = None
+    alignment: Alignment | None = None
+    """Leader against follower; ``None`` without a leader or a follower reading."""
 
 
 RuntimeSessionServerMessage = Annotated[
@@ -443,3 +533,73 @@ class RuntimeSessionsMessage(BaseModel):
     """Sent by ``/api/runtime/sessions/ws`` on connect and whenever the list changes."""
 
     sessions: list[RuntimeSessionInfo]
+
+
+# Internal bus commands: the evaluation runner sends them; the socket never forwards them.
+
+
+class ExpectedModel(BaseModel):
+    """The exact model a model episode must run with: refused unless the loaded model is this one."""
+
+    model_id: UUID
+    backend: str
+    variant: VariantId = "original"
+    device: str = "auto"
+
+
+class StartModelEpisodeCommand(BaseModel):
+    """Internal (the evaluation runner, never the socket): open a tagged episode and hand the follower to the loaded
+    model in one step, under the session lock, with one reply.
+
+    Refused before anything opens if the loaded model is not ``expect``. If either half fails, the episode is
+    discarded by its id, the follower held, and the reply is an error naming the half.
+    """
+
+    command: Literal["start_model_episode"] = "start_model_episode"
+    request_id: str = ""
+    dataset_id: UUID
+    episode_id: str = Field(max_length=64)
+    task: str
+    control: ModelControlConfig
+    expect: ExpectedModel
+
+
+class ModelEpisodeStarted(BaseModel):
+    """The reply to ``start_model_episode``: the episode records and the model drives, from ``control_acked_at``."""
+
+    start_token: str
+    control_acked_at: UTCDatetime
+    model: SessionModel
+
+
+class HoldAndSaveCommand(BaseModel):
+    """Internal: take the follower from the model without discarding the open episode, hold it, reply, then save.
+
+    The reply (``HeldReply``) comes once the follower holds; ``evt/episode_saved`` follows when the save is done.
+    """
+
+    command: Literal["hold_and_save"] = "hold_and_save"
+    request_id: str = ""
+    dataset_id: UUID
+    episode_id: str = Field(max_length=64)
+
+
+class HoldAndDiscardCommand(BaseModel):
+    """Internal: as ``hold_and_save``, but the episode is discarded once the follower holds."""
+
+    command: Literal["hold_and_discard"] = "hold_and_discard"
+    request_id: str = ""
+    dataset_id: UUID
+    episode_id: str = Field(max_length=64)
+
+
+class HeldReply(BaseModel):
+    """The follower holds: nothing drives it."""
+
+    held_at: UTCDatetime
+
+
+class SessionEnded(BaseModel):
+    """``POST /api/runtime/sessions/{id}/end``: the session's teardown is confirmed."""
+
+    ended_at: UTCDatetime

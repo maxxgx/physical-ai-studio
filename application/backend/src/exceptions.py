@@ -728,3 +728,14 @@ class InvalidModelParentError(BaseException):
 
     def __init__(self, message: str) -> None:
         super().__init__(message=message, error_code="invalid_model_parent", http_status=http.HTTPStatus.BAD_REQUEST)
+
+
+class NotImplementedYetError(BaseException):
+    """A route of the frozen evaluation v1 contract whose handler is not built yet."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(
+            message=f"{what} is not implemented yet.",
+            error_code="not_implemented",
+            http_status=http.HTTPStatus.NOT_IMPLEMENTED,
+        )

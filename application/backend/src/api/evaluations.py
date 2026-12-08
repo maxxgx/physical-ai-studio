@@ -18,7 +18,7 @@ from api.dependencies import (
     RobotSimulationServiceDep,
     get_evaluation_service,
 )
-from exceptions import EvaluationError, SimulationNotServingError, SimulationNotSupportedError
+from exceptions import EvaluationError, NotImplementedYetError, SimulationNotServingError, SimulationNotSupportedError
 from schemas.evaluation import (
     CapturedPhoto,
     CapturePhoto,
@@ -32,6 +32,8 @@ from schemas.evaluation import (
     LabelSuggestion,
     LabelUpdate,
     LabelWrite,
+    PreparedTrial,
+    RecordingsOnDelete,
     SceneReset,
     SceneResetDone,
     SceneSet,
@@ -39,9 +41,11 @@ from schemas.evaluation import (
     SceneStart,
     TrialAnnotation,
     TrialAttempt,
+    TrialPrepare,
     TrialScore,
     TrialStart,
 )
+from schemas.evaluation_draft import EvaluationDraft, EvaluationDraftBody, RunAgainDraft, StartFailed, StartRefused
 from services.evaluation_runner import EvaluationRunner
 from services.evaluation_service import MAX_PHOTO_BYTES, EvaluationService
 from services.robot_simulation_service import RobotSimulationService
@@ -53,6 +57,9 @@ EvaluationServiceDep = Annotated[EvaluationService, Depends(get_evaluation_servi
 scene_sets = APIRouter(prefix="/api/projects/{project_id}/scene-sets", tags=["Evaluations"])
 photos = APIRouter(prefix="/api/projects/{project_id}/scene-photos", tags=["Evaluations"])
 evaluations = APIRouter(prefix="/api/projects/{project_id}/evaluations", tags=["Evaluations"])
+drafts = APIRouter(prefix="/api/projects/{project_id}/evaluation-drafts", tags=["Evaluations"])
+
+_ERROR = {"description": "``{error_code, message, http_status}``"}
 
 
 @scene_sets.get("")
@@ -215,14 +222,47 @@ async def update_evaluation(
     return await service.update_evaluation(project_id, evaluation_id, update)
 
 
-@evaluations.delete("/{evaluation_id}", status_code=status.HTTP_204_NO_CONTENT)
+@evaluations.delete(
+    "/{evaluation_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={409: {"description": "``trial_running``; ``ownership_unknown`` for ``recordings=delete``"}},
+)
 async def delete_evaluation(
-    project_id: UUID, evaluation_id: UUID, service: EvaluationServiceDep, runner: EvaluationRunnerDep
+    project_id: UUID,
+    evaluation_id: UUID,
+    service: EvaluationServiceDep,
+    runner: EvaluationRunnerDep,
+    recordings: RecordingsOnDelete = "keep",
 ) -> None:
-    """Delete an evaluation and its trials; the episodes they recorded stay in the dataset."""
+    """Delete an evaluation and its trials. Its recordings are kept (``kind=evaluation``, listed as from a deleted
+    evaluation); ``recordings=delete`` is refused until an ownership check exists."""
+    if recordings == "delete":
+        raise EvaluationError(
+            "Whether anything else uses these recordings is not checked yet; keep them.",
+            error_code="ownership_unknown",
+        )
     if runner.running_trial(evaluation_id) is not None:
         raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
     await service.delete_evaluation(project_id, evaluation_id)
+
+
+@evaluations.post(
+    "/{evaluation_id}/run-again",
+    status_code=status.HTTP_201_CREATED,
+    responses={404: _ERROR},
+)
+async def run_again(project_id: UUID, evaluation_id: UUID) -> RunAgainDraft:  # noqa: ARG001 - 501 until built
+    """A new draft that runs this evaluation again: its scenes as run, models, format, device, control and labels.
+
+    ``scene_set`` says whether the scene set changed since (*As run then · 3 | As it is now · 2*).
+    """
+    raise NotImplementedYetError("Run again")
+
+
+@evaluations.post("/{evaluation_id}/models/{model_id}/skip", responses={404: _ERROR, 409: _ERROR})
+async def skip_model(project_id: UUID, evaluation_id: UUID, model_id: UUID) -> Evaluation:  # noqa: ARG001 - 501 until built
+    """Skip a model's pending trials (its export would not load): they become ``skipped`` and never run."""
+    raise NotImplementedYetError("Skipping a model")
 
 
 @evaluations.get("/{evaluation_id}/results")
@@ -233,13 +273,39 @@ async def get_evaluation_results(
     return await service.results(project_id, evaluation_id)
 
 
-@evaluations.post("/{evaluation_id}/trials/{index}/start")
+@evaluations.post(
+    "/{evaluation_id}/trials/{index}/prepare",
+    responses={409: {"description": "``trial_not_pending``; ``model_load_failed`` (with its message)"}},
+)
+async def prepare_trial(
+    project_id: UUID,  # noqa: ARG001 - 501 until built
+    evaluation_id: UUID,  # noqa: ARG001 - 501 until built
+    index: int,  # noqa: ARG001 - 501 until built
+    prepare: TrialPrepare,  # noqa: ARG001 - 501 until built
+    runner: EvaluationRunnerDep,  # noqa: ARG001 - 501 until built
+) -> PreparedTrial:
+    """Load the trial's dataset and model into the session (idempotent), so Start only has to start."""
+    raise NotImplementedYetError("Prepare")
+
+
+@evaluations.post(
+    "/{evaluation_id}/trials/{index}/start",
+    responses={
+        409: {
+            "model": StartFailed,
+            "description": (
+                "``start_failed`` (with ``half``: the follower holds, the trial stays pending, same attempt); "
+                "``model_not_ready``, ``session_busy``, ``environment_mismatch``, ``episode_open``, ``stale_attempt``"
+            ),
+        }
+    },
+)
 async def start_trial(
     project_id: UUID, evaluation_id: UUID, index: int, start: TrialStart, runner: EvaluationRunnerDep
 ) -> EvaluationTrial:
-    """Run the trial in a live session: load its model if needed, drive with it, and record an episode.
+    """Start the prepared trial: the episode opens and the model drives, acknowledged together.
 
-    Returns once the episode records; loading a model first can take a while.
+    The response is that acknowledgement: the trial runs, and its ``started_at`` (the clock) is the ack time.
     """
     return await runner.start_trial(project_id, evaluation_id, index, start.session_id)
 
@@ -254,9 +320,12 @@ async def stop_trial(project_id: UUID, evaluation_id: UUID, index: int, runner: 
 async def score_trial(
     project_id: UUID, evaluation_id: UUID, index: int, score: TrialScore, runner: EvaluationRunnerDep
 ) -> EvaluationTrial:
-    """Score the trial Success or Fail, with its labels and note if sent; a running one is stopped first.
+    """Score the trial Success or Fail, with its labels and note if sent.
 
-    Scoring again replaces the result, so a trial's result, labels and note can be corrected afterwards.
+    A running trial is stopped first: the response comes once the follower holds (``held_at``, ``live.phase``
+    ``saving``), before the episode is saved. A trial that ended can be re-scored only while it is ``editable`` (the
+    latest, until the next Start): else ``409 trial_locked``; Success with the Timeout label is ``400
+    timeout_success``.
     """
     return await runner.score_trial(project_id, evaluation_id, index, score)
 
@@ -265,7 +334,10 @@ async def score_trial(
 async def annotate_trial(
     project_id: UUID, evaluation_id: UUID, index: int, annotation: TrialAnnotation, service: EvaluationServiceDep
 ) -> EvaluationTrial:
-    """Set the labels or note of a trial that runs or ran. A running trial keeps running; a result stays."""
+    """Set the labels or note of a trial that runs, or of the ``editable`` one (else ``409 trial_locked``).
+
+    A running trial keeps running; a result stays.
+    """
     return await service.annotate_trial(project_id, evaluation_id, index, annotation)
 
 
@@ -289,9 +361,10 @@ async def update_label(
 async def abort_trial(
     project_id: UUID, evaluation_id: UUID, index: int, abort: TrialAttempt, runner: EvaluationRunnerDep
 ) -> EvaluationTrial:
-    """Abort the running attempt, not scored: its episode is discarded and the trial runs again.
+    """Abort the running attempt, not scored: the follower holds, then its episode is discarded; it runs again.
 
-    Refused (409) once that attempt is no longer running, e.g. the time limit scored it first.
+    Returns once the follower holds. Esc and Stop and leave both abort. Refused (409) once that attempt is no longer
+    running, e.g. the time limit scored it first.
     """
     return await runner.abort_trial(project_id, evaluation_id, index, abort.attempt)
 
@@ -323,3 +396,32 @@ async def reset_scene(
             "The follower is a real arm: reset the scene by hand or with the leader arm.", error_code="not_simulated"
         )
     return await runner.reset_scene(project_id, evaluation_id, index, request, sim_url=sim_url)
+
+
+@drafts.put("/{draft_id}", responses={409: {"description": "``draft_submitted``: a started draft is read-only"}})
+async def save_draft(project_id: UUID, draft_id: UUID, body: EvaluationDraftBody) -> EvaluationDraft:  # noqa: ARG001 - 501 until built
+    """Create or replace the setup draft with this id (the client picks it). Saved as typed; ``problems`` lists
+    what Start would refuse."""
+    raise NotImplementedYetError("Evaluation drafts")
+
+
+@drafts.get("/{draft_id}", responses={404: _ERROR})
+async def get_draft(project_id: UUID, draft_id: UUID) -> EvaluationDraft:  # noqa: ARG001 - 501 until built
+    """A setup draft; ``submitted_evaluation_id`` is set once it started."""
+    raise NotImplementedYetError("Evaluation drafts")
+
+
+@drafts.post(
+    "/{draft_id}/start",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        200: {"model": Evaluation, "description": "Already started: the same evaluation"},
+        400: {"model": StartRefused, "description": "Every problem, by field"},
+    },
+)
+async def start_draft(project_id: UUID, draft_id: UUID) -> Evaluation:  # noqa: ARG001 - 501 until built
+    """Start the evaluation: its recording (``kind=evaluation``) and the evaluation are made in one transaction.
+
+    Keyed by the draft id: a repeat returns the evaluation already started (200).
+    """
+    raise NotImplementedYetError("Starting a draft")

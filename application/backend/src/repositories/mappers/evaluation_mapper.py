@@ -2,8 +2,9 @@ from db.schema import EvaluationDB, EvaluationLabelDB, EvaluationTrialDB, SceneS
 from repositories.mappers.base_mapper_interface import IBaseMapper
 from schemas.evaluation import Evaluation, EvaluationLabel, EvaluationTrial, SceneSet, normal_label_name
 
-_ANNOTATIONS = {"index", "label_ids", "notes"}
-"""Trial fields not in its own columns (``label_ids``), or written only with the labels (``notes``)."""
+_ANNOTATIONS = {"index", "label_ids", "notes", "editable", "start_pose_offset", "runtime", "held_at"}
+"""Trial fields not in its own columns (``label_ids``), written only with the labels (``notes``), worked out on read
+(``editable``), or not stored yet (the v1 contract's offset, runtime and hold)."""
 
 
 class SceneSetMapper(IBaseMapper):

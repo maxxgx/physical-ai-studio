@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from schemas.base import BaseIDModel, UTCDatetime
 from schemas.model_export import VariantId
-from schemas.runtime_session import ExecutionConfig, ModelControlConfig
+from schemas.runtime_session import ExecutionConfig, JointUnit, ModelControlConfig, SessionModel
 
 SceneId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$", description="Stable key of a scene in its set")]
 PhotoId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}\.(jpg|png)$", description="A stored scene photo")]
@@ -29,14 +29,18 @@ LabelColor = Literal["blue", "orange", "purple", "teal", "red", "green", "yellow
 
 LABEL_COLORS: tuple[LabelColor, ...] = get_args(LabelColor)
 
-RESERVED_LABEL_KEYS = frozenset({"s", "f"})
-"""The run screen scores with S (Success) and F (Fail); Space starts a trial and Esc aborts one."""
+RESERVED_LABEL_KEYS = frozenset({"s", "f", "e", "n", "r", "c"})
+"""The run screen's own keys: S (Success), F (Fail), E (Edit), N (Note), R (scene matches photo), C (Compare);
+Space starts a trial and Esc aborts one."""
 
 TIMEOUT_LABEL = "Timeout"
+"""The label every evaluation has: the time limit ends a trial as Fail with it."""
 
 MAX_LABELS = 32
 """An evaluation's labels, Timeout included."""
-"""The label every evaluation has: the time limit ends a trial as Fail with it."""
+
+MAX_MODELS = 4
+"""Models in one evaluation; their order is their slot (colour)."""
 
 LabelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
@@ -53,7 +57,7 @@ def _label_key(key: object) -> object:
     if not isinstance(key, str) or len(key) != 1 or not key.isascii() or not key.isalnum():
         raise ValueError("A label's key is one letter or digit")
     if key.lower() in RESERVED_LABEL_KEYS:
-        raise ValueError(f"{key.upper()} scores the trial; pick another key")
+        raise ValueError(f"{key.upper()} is a run screen key; pick another key")
     return key.lower()
 
 
@@ -63,7 +67,7 @@ class LabelWrite(BaseModel):
     name: LabelName
     color: LabelColor | None = Field(None, description="Left out, the next colour of the palette")
     key: str | None = Field(
-        None, description="A letter or digit that toggles the label on the running trial; not S or F"
+        None, description="A letter or digit that toggles the label on the running trial; not S, F, E, N, R or C"
     )
 
     _valid_key = field_validator("key", mode="before")(_label_key)
@@ -146,7 +150,9 @@ class Scene(BaseModel):
     model_config = ConfigDict(json_schema_mode_override="validation")
 
     id: SceneId = Field(default_factory=_new_scene_id)
-    name: Annotated[str, Field(min_length=1, max_length=255)]
+    name: Annotated[str, Field(max_length=255)] = Field(
+        "", description="Empty, the server names it ``Scene N`` (its position when first saved; stable after)"
+    )
     prompt: Annotated[str, Field(min_length=1, max_length=1000, description="The task the model is given")]
     objects: list[Annotated[str, Field(max_length=255)]] = Field(default_factory=list)
     photo: PhotoId | None = Field(
@@ -195,16 +201,21 @@ class SceneSet(BaseIDModel):
 
 
 class CapturePhoto(BaseModel):
-    """Take a scene's photo from a camera of a live runtime session."""
+    """Take a scene's photo from a camera of a live runtime session, or only its start pose.
+
+    Every capture or upload stores a new photo; a stored photo is never overwritten.
+    """
 
     session_id: str
     camera_key: str = Field(description="The camera's key in the session (``SessionCamera.key``)")
+    photo: bool = Field(True, description="False takes only the start pose (Replace with current pose)")
 
 
 class CapturedPhoto(BaseModel):
     """A photo taken for a scene not saved yet: send ``photo`` and ``start`` with the scene when the set is saved."""
 
-    photo: PhotoId
+    photo: PhotoId | None
+    """``None`` when only the pose was taken."""
     start: SceneStart
 
 
@@ -248,18 +259,19 @@ class EvaluationControl(BaseModel):
         return ModelControlConfig(task=prompt, hz=self.hz, execution=self.execution, grace_s=self.grace_s)
 
 
-ScheduleOrder = Literal["blocked", "abba"]
-"""``blocked``: in each scene, all trials of one model, then the next; ``abba``: in each scene, rounds of every
-model, the order reversed every other round (A B B A A B ...)."""
+ScheduleOrder = Literal["blocked", "same", "abba"]
+"""``blocked`` (Reverse order each scene): in each scene, all trials of one model, then the next, the model order
+reversed every other scene; ``same``: as ``blocked`` with the same model order in every scene; ``abba`` (Alternate
+within a scene): in each scene, rounds of every model, the order reversed every other round (A B B A A B ...)."""
 
 AfterTrial = Literal["teleop", "hold"]
 """What drives the follower once a trial ends: the leader arm (if the environment has one), or nothing (hold)."""
 
 EvaluationStatus = Literal["planned", "running", "finished"]
 
-TrialStatus = Literal["pending", "running", "stopped", "scored"]
+TrialStatus = Literal["pending", "running", "stopped", "scored", "skipped"]
 """``pending``; ``running`` (the model drives, the episode records); ``stopped`` (the episode was saved or lost,
-waiting for its result); ``scored`` (it has a result)."""
+waiting for its result); ``scored`` (it has a result); ``skipped`` (its model was skipped; it never runs)."""
 
 TrialEndedBy = Literal["operator", "time_limit", "session_closed", "reset"]
 
@@ -273,7 +285,7 @@ class EvaluationCreate(BaseModel):
 
     name: Annotated[str, Field(min_length=1, max_length=255)]
     scene_set_id: UUID
-    models: Annotated[list[EvaluationModel], Field(min_length=1, max_length=16)]
+    models: Annotated[list[EvaluationModel], Field(min_length=1, max_length=MAX_MODELS)]
     trials_per_scene: Annotated[int, Field(ge=1, le=100, description="Trials of each model on each scene")] = 1
     order: ScheduleOrder = "blocked"
     time_limit_s: Annotated[float | None, Field(gt=0, le=3600)] = 60
@@ -309,6 +321,28 @@ class EvaluationUpdate(BaseModel):
     status: Literal["finished"] | None = Field(None, description="End the evaluation early")
 
 
+class PoseOffset(BaseModel):
+    """How far the follower was from the scene's start pose when the trial started, arm joints only."""
+
+    unit: JointUnit
+    max: float
+    """The largest ``|offset|`` over the arm joints."""
+    worst: str
+    """The joint with the largest offset."""
+    joints: dict[str, float]
+    """Follower minus start pose, by arm joint name."""
+
+
+class TrialRuntime(BaseModel):
+    """How the model ran, as the session acknowledged it at Start."""
+
+    backend: str
+    variant: VariantId
+    device_requested: str
+    device_resolved: str | None = None
+    """What the model worker reported; ``None`` when it did not say."""
+
+
 class EvaluationTrial(BaseModel):
     index: int
     model_id: UUID
@@ -334,7 +368,27 @@ class EvaluationTrial(BaseModel):
     error: str | None = None
     """Why the episode was not saved, when it was not."""
     started_at: UTCDatetime | None = None
+    """When the session acknowledged the start (episode open and model in control): the clock starts here."""
     ended_at: UTCDatetime | None = None
+    start_pose_offset: PoseOffset | None = None
+    """Measured by the server at Start; ``None``: not measured (no start pose, or no fresh reading)."""
+    runtime: TrialRuntime | None = None
+    held_at: UTCDatetime | None = None
+    """When the follower held after the model stopped, before the episode was saved or discarded."""
+    editable: bool = False
+    """Only the latest ended trial, until the next Start, takes a new result, labels or note."""
+
+
+class ModelScore(BaseModel):
+    """One model's score in one evaluation; ``slot`` is its place in the pick order (its colour)."""
+
+    model_id: UUID
+    slot: int
+    successes: int
+    n: int
+    """Scored trials."""
+    planned: int
+    skipped: int
 
 
 class EvaluationSummary(BaseIDModel):
@@ -360,9 +414,44 @@ class EvaluationSummary(BaseIDModel):
     finished_at: UTCDatetime | None = None
     n_trials: int = 0
     n_scored: int = 0
+    draft_id: UUID | None = None
+    """The setup draft it was started from."""
+    clone_of: UUID | None = None
+    """The evaluation it runs again."""
+    scene_set_origin_id: str | None = None
+    """The scene set it was made from, kept when that set is deleted: the key scores are grouped by."""
+    scene_set_name: str = ""
+    """The set's name when the evaluation was started."""
+    finished_early: bool = False
+    """Finished with trials still pending."""
+    model_scores: list[ModelScore] = Field(default_factory=list)
+    """One per model, in slot order."""
+
+
+LivePhase = Literal["preparing", "starting", "running", "stopping", "saving"]
+"""``preparing`` (loading dataset and model); ``starting`` (until the session acknowledges episode and control);
+``running`` (the model drives, the clock runs); ``stopping`` (until the follower holds); ``saving`` (the episode)."""
+
+StopReason = Literal["success", "fail", "abort", "time_limit"]
+
+
+class LiveTrial(BaseModel):
+    """What the trial in progress is doing right now; the run page follows it."""
+
+    index: int
+    attempt: int
+    session_id: str
+    phase: LivePhase
+    since: UTCDatetime
+    """When this phase began."""
+    control_acked_at: UTCDatetime | None = None
+    held_at: UTCDatetime | None = None
+    stop_reason: StopReason | None = None
 
 
 class Evaluation(EvaluationSummary):
+    live: LiveTrial | None = None
+    """The trial in progress in this process; ``None`` between trials."""
     trials: list[EvaluationTrial] = Field(default_factory=list)
     current_trial: int | None = Field(None, description="The trial running, or else the first waiting for its score")
     next_trial: int | None = Field(None, description="The first pending trial")
@@ -378,8 +467,23 @@ class Evaluation(EvaluationSummary):
         return self
 
 
+class TrialPrepare(BaseModel):
+    session_id: str = Field(description="The live runtime session to run the trial in")
+
+
+class PreparedTrial(BaseModel):
+    """The trial's dataset and model are loaded in the session: Start can follow."""
+
+    trial: EvaluationTrial
+    model: SessionModel
+
+
 class TrialStart(BaseModel):
     session_id: str = Field(description="The live runtime session to run the trial in")
+    attempt: Annotated[
+        int,
+        Field(ge=0, description="The trial's ``attempt`` as the client read it; refused (``stale_attempt``) if not"),
+    ]
 
 
 class TrialScore(BaseModel):
@@ -449,11 +553,18 @@ class SuccessStats(BaseModel):
 class ModelSceneResult(SuccessStats):
     model_id: UUID
     scene_id: str
+    skipped: int = 0
+    """Trials skipped (their model was skipped); never part of ``n`` or ``planned`` runs."""
 
 
 class ModelResult(SuccessStats):
     model_id: UUID
     name: str
+    trained_on_set: bool = False
+    """The model was trained on recordings of this evaluation's scene set."""
+    skipped: int = 0
+    not_run: int = 0
+    """Trials neither scored nor skipped: still pending, or stopped without a result."""
 
 
 class EvaluationResults(BaseModel):
@@ -461,3 +572,8 @@ class EvaluationResults(BaseModel):
     cells: list[ModelSceneResult]
     """One per model and scene, in the order of ``models`` then ``scenes``."""
     models: list[ModelResult]
+
+
+RecordingsOnDelete = Literal["keep", "delete"]
+"""What deleting an evaluation does to its recordings: ``keep`` (default) keeps the dataset as
+``kind=evaluation``; ``delete`` is refused in v1 (``ownership_unknown``)."""

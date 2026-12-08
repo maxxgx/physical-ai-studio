@@ -17,11 +17,19 @@ from sqlalchemy import select, update
 from db.schema import DatasetDB, JobDB, ModelDB, SnapshotDB
 from exceptions import InvalidModelParentError, ResourceNotFoundError, ResourceType
 from internal_datasets.episode_kinds import count_buckets
-from schemas.model_lineage import DataMix, LineageEvaluation, LineageNode, LineageScore, ModelLineage
-from services.evaluation_results import evaluation_results
-from services.evaluation_service import EvaluationService
+from schemas.model_lineage import (
+    Ancestry,
+    BaseAncestry,
+    DataMix,
+    LineageBase,
+    LineageNode,
+    ModelLineage,
+    ParentAncestry,
+    UnknownAncestry,
+)
 from services.model_import_service import IMPORT_JOB_MESSAGE
 from settings import get_settings
+from training.job import PRETRAINED_BASE_CHECKPOINTS
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -87,21 +95,28 @@ def _train_steps(job: JobDB | None) -> int | None:
     return None
 
 
+def base_name(base_id: str) -> str:
+    """``lerobot/pi05_base`` reads ``pi05 base``."""
+    return base_id.rsplit("/", 1)[-1].replace("_", " ")
+
+
+def ancestry(model: ModelDB) -> Ancestry:
+    """A recorded parent; else the policy's pretrained base (a gap); else unknown (a policy that trains from
+    scratch)."""
+    if model.parent_model_id:
+        return ParentAncestry(parent_model_id=model.parent_model_id)  # type: ignore[arg-type]
+    base_id = PRETRAINED_BASE_CHECKPOINTS.get(model.policy)
+    if base_id is None:
+        return UnknownAncestry()
+    return BaseAncestry(base_id=base_id)
+
+
 class ModelLineageService:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def lineage(self, project_id: UUID, evaluation_id: UUID | None) -> ModelLineage:
-        """Every model of the project, scored from ``evaluation_id`` when given.
-
-        Raises:
-            ResourceNotFoundError: The project has no such evaluation.
-        """
-        evaluation = (
-            await EvaluationService(self.session).get_evaluation(project_id, evaluation_id)
-            if evaluation_id is not None
-            else None
-        )
+    async def lineage(self, project_id: UUID, scene_set: str | None) -> ModelLineage:  # noqa: ARG002 - B12
+        """Every model of the project with its ancestry, and the pretrained bases its nodes descend from."""
         models = (await self.session.scalars(select(ModelDB).where(ModelDB.project_id == str(project_id)))).all()
         datasets = {
             row.id: row
@@ -149,24 +164,6 @@ class ModelLineageService:
             return result
 
         by_model = await asyncio.to_thread(mixes)
-        scores: dict[str, LineageScore] = {}
-        summary: LineageEvaluation | None = None
-        if evaluation is not None:
-            for result in evaluation_results(evaluation).models:
-                scores[str(result.model_id)] = LineageScore(
-                    successes=result.successes,
-                    n=result.n,
-                    success_rate=result.success_rate,
-                    planned=result.planned,
-                    aborted=result.aborted,
-                )
-            summary = LineageEvaluation(
-                id=evaluation.id,
-                name=evaluation.name,
-                status=evaluation.status,
-                created_at=evaluation.created_at,
-                model_ids=[model.model_id for model in evaluation.models],
-            )
         nodes = [
             LineageNode(
                 model_id=model.id,
@@ -181,11 +178,17 @@ class ModelLineageService:
                 train_steps=_train_steps(jobs.get(model.train_job_id) if model.train_job_id else None),
                 trained_in_studio=_trained_here(jobs.get(model.train_job_id) if model.train_job_id else None),
                 data_mix=by_model.get(model.id),
-                score=scores.get(model.id),
+                ancestry=ancestry(model),
             )
             for model in models
         ]
-        return ModelLineage(evaluation=summary, nodes=nodes)
+        used = {node.ancestry.base_id for node in nodes if isinstance(node.ancestry, BaseAncestry)}
+        bases = [
+            LineageBase(id=base_id, name=base_name(base_id), policy=policy)
+            for policy, base_id in PRETRAINED_BASE_CHECKPOINTS.items()
+            if base_id in used
+        ]
+        return ModelLineage(scene_sets=[], selected_scene_set=None, bases=bases, nodes=nodes)
 
     async def set_parent(self, model_id: UUID, parent_model_id: UUID | None) -> Model:
         """Make ``parent_model_id`` the model's parent, or clear it with ``None``.

@@ -29,7 +29,7 @@ from api.dependencies import (
 )
 from api.robot_simulation import resolve_export_cameras
 from api.utils import safe_archive_name
-from exceptions import ResourceNotFoundError, ResourceType
+from exceptions import NotImplementedYetError, ResourceNotFoundError, ResourceType
 from internal_datasets.utils import get_internal_read_dataset
 from robots.robot_client_factory import RobotClientFactory
 from runtime_session.registry import RuntimeSessionRegistry
@@ -38,7 +38,7 @@ from schemas.job import ModelExportJob, TrainJob
 from schemas.job_response import JobResponse
 from schemas.model import ModelExportAction
 from schemas.model_export import VariantId
-from schemas.model_lineage import ModelParentUpdate
+from schemas.model_lineage import LineageNode, ModelBaseUpdate, ModelParentUpdate
 from services import DatasetService, JobService, ModelDownloadService, ModelMetricsService, ModelService
 from services.environment_service import EnvironmentService
 from services.model_export_service import ModelExportService
@@ -195,6 +195,21 @@ async def set_model_parent(model_id: UUID, payload: ModelParentUpdate, session: 
     A model cannot be its own parent, nor the child of a model that descends from it.
     """
     return await ModelLineageService(session).set_parent(model_id, payload.parent_model_id)
+
+
+@router.put(
+    "/{model_id}/base",
+    responses={
+        400: {"description": "``no_base_for_policy``: the policy trains from scratch"},
+        409: {"description": "``has_parent``: the model has a recorded parent"},
+    },
+)
+async def set_model_base(model_id: UUID, payload: ModelBaseUpdate, session: AsyncSessionDep) -> LineageNode:  # noqa: ARG001 - 501 until built
+    """Confirm that a model with no recorded parent descends from its policy's pretrained base, or undo that.
+
+    Records descent with a gap: never a parent (``parent_model_id`` stays null).
+    """
+    raise NotImplementedYetError("Confirming a base")
 
 
 @router.get("/{model_id}/tasks")
