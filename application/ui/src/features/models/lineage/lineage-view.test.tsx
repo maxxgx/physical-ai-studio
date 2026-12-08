@@ -233,6 +233,47 @@ describe('LineageView', () => {
         expect(within(inspector).getByRole('button', { name: 'Evaluate vs sim r17' })).toBeInTheDocument();
     });
 
+    it('reads a finished-early score as what ran, on the node and in the inspector, never a full fraction', async () => {
+        mockApi();
+        const id = ID['r17 + real'];
+        const early = { successes: 1, n: 1, planned: 3, finished: true, finished_early: true };
+        server.use(
+            http.get('/api/projects/{project_id}/models/lineage', ({ request }) => {
+                const lineage = getMockedLineage(new URL(request.url).searchParams.get('scene_set'));
+                return HttpResponse.json({
+                    ...lineage,
+                    nodes: lineage.nodes.map((node) =>
+                        node.model_id === id && node.score ? { ...node, score: { ...node.score, ...early } } : node
+                    ),
+                });
+            }),
+            http.get('/api/projects/{project_id}/evaluations', () =>
+                HttpResponse.json(
+                    LINEAGE_EVALUATIONS.map((evaluation) =>
+                        evaluation.id === 'evaluation-smoke'
+                            ? {
+                                  ...evaluation,
+                                  finished_early: true,
+                                  model_scores: (evaluation.model_scores ?? []).map((own) => ({
+                                      ...own,
+                                      successes: 1,
+                                      n: 1,
+                                      planned: 3,
+                                  })),
+                              }
+                            : evaluation
+                    )
+                )
+            )
+        );
+        renderView({ selectedId: id });
+
+        expect(await screen.findByTestId(`lineage-node-${id}`)).toHaveAccessibleName('r17 + real, 1 of 3 run');
+        const inspector = await screen.findByRole('complementary', { name: 'r17 + real details' });
+        await waitFor(() => expect(within(inspector).getByText('1 of 3 run')).toBeInTheDocument());
+        expect(within(inspector).queryByText('1/1')).toBeNull();
+    });
+
     it('shows why the lineage did not load, and loads it on Retry', async () => {
         const user = userEvent.setup();
         let fail = true;

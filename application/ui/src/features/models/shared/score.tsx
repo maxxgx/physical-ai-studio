@@ -14,6 +14,11 @@ export const ScoreDots = ({ score }: { score: Pick<SchemaLineageScore, 'successe
 const ranText = ({ successes, n, planned }: Pick<SchemaLineageScore, 'successes' | 'n' | 'planned'>) =>
     `${successes} success${successes === 1 ? '' : 'es'} · ${n} of ${planned} run`;
 
+/** "3/3" for a run that ended as planned; otherwise "1 of 3 run" (compact, for a lineage node), never a rate. */
+export const compactScoreText = (
+    score: Pick<SchemaLineageScore, 'successes' | 'n' | 'planned' | 'finished' | 'finished_early'>
+) => (score.finished && !score.finished_early ? `${score.successes}/${score.n}` : `${score.n} of ${score.planned} run`);
+
 /** "3/3 ●●●", with Unfinished or Finished early when the run did not end as planned. */
 export const Score = ({ score, source }: { score: SchemaLineageScore; source?: string }) => {
     // Never a rate for a run that did not end as planned: what ran, out of what was planned.

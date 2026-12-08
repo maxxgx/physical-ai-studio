@@ -185,7 +185,7 @@ export const LineageInspector = ({
                                         </span>
                                         {score && (
                                             <span className={classes.scoreValue}>
-                                                {unfinished
+                                                {unfinished || evaluation.finished_early
                                                     ? `${score.n} of ${score.planned} run`
                                                     : `${score.successes}/${score.n}`}
                                                 <ScoreDots score={score} />

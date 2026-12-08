@@ -440,6 +440,7 @@ const finishedParts = (project_id: string, evaluation: SchemaEvaluation, panel: 
                 {evaluation.models.map((model) => {
                     const own = trials.filter((trial) => trial.model_id === model.model_id);
                     const done = own.filter((trial) => trial.status === 'scored');
+                    const planned = own.filter((trial) => trial.status !== 'skipped').length;
                     return (
                         <div key={model.model_id} className={classes.modelScore}>
                             <SlotSwatch slot={slotOf(evaluation, model.model_id)} />
@@ -448,7 +449,8 @@ const finishedParts = (project_id: string, evaluation: SchemaEvaluation, panel: 
                             <ScoreDots
                                 successes={done.filter((trial) => trial.result === 'success').length}
                                 n={done.length}
-                                planned={own.length}
+                                planned={planned}
+                                isFinished={done.length >= planned}
                             />
                         </div>
                     );

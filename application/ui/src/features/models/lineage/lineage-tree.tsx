@@ -4,6 +4,7 @@ import { ActionButton, Text } from '@geti-ui/ui';
 import { clsx } from 'clsx';
 
 import { SchemaLineageBase, SchemaLineageNode } from '../../../api/openapi-spec';
+import { compactScoreText } from '../shared/score';
 import { estimateWidth, fitText } from './fit-text';
 import {
     BASE_HEIGHT,
@@ -128,14 +129,15 @@ const prefersReducedMotion = () =>
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-const scoreLabel = (node: SchemaLineageNode) => (node.score ? `${node.score.successes}/${node.score.n}` : null);
+/** "3/3", or "1 of 3 run" for a run that was unfinished or finished early: never a rate. */
+const scoreLabel = (node: SchemaLineageNode) => (node.score ? compactScoreText(node.score) : null);
 
 const ScoreChip = ({ node, x, y }: { node: SchemaLineageNode; x: number; y: number }) => {
     const score = node.score;
     if (!score) {
         return null;
     }
-    const label = `${score.successes}/${score.n}`;
+    const label = compactScoreText(score);
     const planned = Math.max(score.planned, score.n);
     const dots = planned <= NODE_DOTS ? planned : 0;
     const width = 16 + label.length * 8 + dots * 9;

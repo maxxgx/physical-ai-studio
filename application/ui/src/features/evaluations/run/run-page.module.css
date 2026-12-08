@@ -644,12 +644,18 @@
 
 .modelScore {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--spectrum-global-dimension-size-100);
     padding: var(--spectrum-global-dimension-size-125);
     border: 1px solid var(--spectrum-global-color-gray-300);
     border-radius: var(--spectrum-alias-border-radius-regular);
     background: var(--spectrum-global-color-gray-75);
+}
+
+/* A model's name stays on one line; its score moves under it when both don't fit. */
+.modelScore > b {
+    white-space: nowrap;
 }
 
 .robot {

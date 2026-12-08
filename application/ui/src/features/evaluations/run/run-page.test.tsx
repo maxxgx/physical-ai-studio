@@ -211,6 +211,20 @@ describe('Run page', () => {
         );
     });
 
+    it('reads a model finished early as what ran, never a full fraction', async () => {
+        renderRunPage({
+            evaluation: evaluationWith(
+                { 0: scored('success'), 1: scored('fail') },
+                { status: 'finished', finished_early: true }
+            ),
+            state: loaded('model-b'),
+            simulated: true,
+        });
+        expect(await screen.findByLabelText('1 success · 1 of 3 run')).toBeInTheDocument();
+        expect(screen.getByLabelText('0 successes · 1 of 3 run')).toBeInTheDocument();
+        expect(screen.queryByLabelText('1/1')).toBeNull();
+    });
+
     it('leaves to the results with Leave, resume later', async () => {
         renderRunPage({ evaluation: evaluationWith(), state: loaded('model-a'), simulated: true });
         await userEvent.click(await screen.findByRole('button', { name: 'More' }));
