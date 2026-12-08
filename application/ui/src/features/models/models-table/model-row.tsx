@@ -13,11 +13,11 @@ import {
     View,
 } from '@geti-ui/ui';
 import { MoreMenu } from '@geti-ui/ui/icons';
-import { createSearchParams, useNavigate } from 'react-router';
+import { useNavigate } from 'react-router';
 
 import { SchemaModel, SchemaTrainJob } from '../../../api/openapi-spec';
 import { Table } from '../../../components/table/table';
-import { paths } from '../../../paths';
+import { newEvaluationUrl } from '../../evaluations/urls';
 import { useDatasetQuery, useEnvironmentQuery } from '../api/queries';
 import { SetParentDialog } from '../lineage/set-parent-dialog';
 import { durationBetween } from '../shared/duration';
@@ -92,11 +92,8 @@ export const ModelRow = ({
             onShowInLineage?.();
         }
         if (action === 'evaluate') {
-            // The Evaluate workspace, with this model selected in its setup.
-            navigate({
-                pathname: paths.project.evaluate({ project_id: model.project_id }),
-                search: createSearchParams({ model_id: model.id ?? '' }).toString(),
-            });
+            // A new evaluation's setup, with this model selected.
+            navigate(newEvaluationUrl(model.project_id, { modelIds: [model.id ?? ''] }));
         }
     };
 

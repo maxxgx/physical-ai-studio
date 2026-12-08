@@ -14,6 +14,7 @@ const models = project.path('/models');
 const cameras = project.path('cameras');
 const environments = project.path('environments');
 const environment = environments.path(':environment_id');
+const evaluations = project.path('/evaluations');
 
 export const paths = {
     root,
@@ -63,7 +64,14 @@ export const paths = {
             datasets: environment.path('/datasets'),
             models: environment.path('/models'),
         },
-        evaluate: project.path('/evaluate'),
+        evaluations: {
+            index: evaluations,
+            /** Setup; ``?draft=`` names the server draft, ``?models=`` (repeated) preselects models. */
+            new: evaluations.path('new'),
+            show: evaluations.path(':evaluation_id'),
+            run: evaluations.path(':evaluation_id/run'),
+            sceneSet: evaluations.path('scene-sets/:scene_set_id'),
+        },
         models: {
             index: models,
             inference: models.path('/:model_id/inference/:backend'),

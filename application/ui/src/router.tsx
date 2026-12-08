@@ -21,7 +21,15 @@ import { Edit as EnvironmentEdit } from './routes/environments/edit';
 import { Layout as EnvironmentsLayout } from './routes/environments/layout';
 import { New as EnvironmentNew } from './routes/environments/new';
 import { EnvironmentShow } from './routes/environments/show';
-import { Index as EvaluatePage } from './routes/evaluate/index';
+import {
+    EvaluateWorkspaceLayout,
+    EvaluationsIndex,
+    EvaluationsLayout,
+    ResultsPage,
+    RunPage,
+    SceneSetPage,
+    SetupPage,
+} from './routes/evaluations/index';
 import { Index as Models } from './routes/models/index';
 import { Index as Inference } from './routes/models/inference/index';
 import { OpenApi } from './routes/openapi';
@@ -107,9 +115,13 @@ export const router = createBrowserRouter([
                 path: paths.project.models.inference.pattern,
                 element: <Inference />,
             },
+            // The Evaluate workspace: the run and the scene set editor share its one live session.
             {
-                path: paths.project.evaluate.pattern,
-                element: <EvaluatePage />,
+                element: <EvaluateWorkspaceLayout />,
+                children: [
+                    { path: paths.project.evaluations.run.pattern, element: <RunPage /> },
+                    { path: paths.project.evaluations.sceneSet.pattern, element: <SceneSetPage /> },
+                ],
             },
             {
                 path: paths.project.index.pattern,
@@ -152,6 +164,18 @@ export const router = createBrowserRouter([
                     {
                         path: paths.project.models.index.pattern,
                         element: <Models />,
+                    },
+                    {
+                        path: paths.project.evaluations.new.pattern,
+                        element: <SetupPage />,
+                    },
+                    {
+                        path: paths.project.evaluations.index.pattern,
+                        element: <EvaluationsLayout />,
+                        children: [
+                            { index: true, element: <EvaluationsIndex /> },
+                            { path: paths.project.evaluations.show.pattern, element: <ResultsPage /> },
+                        ],
                     },
                     {
                         // robots
