@@ -57,7 +57,7 @@ from services.evaluation_service import EvaluationService, check_label_ids, chec
 from services.scene_reset import capture_start, move_follower, reset_simulation_objects
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
     from uuid import UUID
 
@@ -524,8 +524,16 @@ class EvaluationRunner:
             running.held_at = None
             return
         try:
-            held, running.ending = await session.hold_and_end(running.dataset_id, running.episode_id, save=save)
+            held, running.ending = await _unless_closed(
+                session, session.hold_and_end(running.dataset_id, running.episode_id, save=save)
+            )
             running.held_at = held.held_at
+        except _SessionClosedError:
+            # Ended (End session) or lost while the hold waited: nothing to save; the caller writes it off.
+            running.held_at = None
+            running.ending = None
+            running.enter("saving")
+            return
         except Exception:
             logger.exception(
                 "Evaluation {} trial {}: the hold failed; holding another way", running.evaluation_id, running.index
@@ -723,13 +731,14 @@ class EvaluationRunner:
                 running = self._running_attempt(evaluation, trial)
                 await self._hold(running, save=True, reason=score.result or "fail")
                 async with self._db() as db:
+                    # The result stands even if the session ended meanwhile: then the trial has no recording.
                     trial = await EvaluationService(db).trial_stopped(
                         project_id,
                         evaluation_id,
                         trial,
-                        ended_by="operator" if running.ending is not None else "session_closed",
+                        ended_by="operator",
                         episode_index=None,
-                        error=None if running.ending is not None else "The runtime session closed during the trial.",
+                        error=None if running.ending is not None else "The session ended; no recording was saved.",
                         held_at=running.held_at,
                     )
                 if running.ending is not None:
@@ -760,7 +769,11 @@ class EvaluationRunner:
                 raise EvaluationError(f"Trial {index} is stopping already.", error_code="trial_stopping")
             if trial.attempt != attempt or trial.status != "running" or running is None or running.index != index:
                 raise _not_abortable(trial, attempt)
-            await self._discard(running)
+            if not await self._discard(running):
+                # The session ended while the arm was to hold: the trial is stopped, unscored, without a recording.
+                await self._lost(running, trial)
+                async with self._db() as db:
+                    return (await EvaluationService(db).trial(project_id, evaluation_id, index))[1]
             async with self._db() as db:
                 return await EvaluationService(db).trial_reset(project_id, evaluation_id, trial)
 
@@ -784,13 +797,14 @@ class EvaluationRunner:
             async with self._db() as db:
                 return await EvaluationService(db).trial_reset(project_id, evaluation_id, trial)
 
-    async def _discard(self, running: _Running) -> None:
-        """Hold, then discard the episode in the background; hold the lock."""
+    async def _discard(self, running: _Running) -> bool:
+        """Hold, then discard the episode in the background; hold the lock. False if the session was gone."""
         await self._hold(running, save=False, reason="abort")
         if running.ending is None:
             self._let_go(running)
-            return
+            return False
         self._finish_discard_in_background(running)
+        return True
 
     def _finish_discard_in_background(self, running: _Running) -> None:
         async def finish() -> None:
@@ -920,6 +934,31 @@ class EvaluationRunner:
         if frame is None:
             raise EvaluationError(f"Camera {camera_key!r} has no frame yet.", error_code="no_frame")
         return frame.value.copy()
+
+
+class _SessionClosedError(Exception):
+    """The session closed before what was asked of it finished."""
+
+
+async def _unless_closed[T](session: RuntimeSession, work: Awaitable[T]) -> T:
+    """``work``, unless the session closes first: then it is cancelled.
+
+    Raises:
+        _SessionClosedError: The session closed first.
+    """
+    task = asyncio.ensure_future(work)
+    closed = asyncio.ensure_future(session.closed.wait())
+    try:
+        await asyncio.wait({task, closed}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        closed.cancel()
+    if task.done():
+        error = task.exception()
+        if isinstance(error, RuntimeSessionCommandError) and error.error_code == "session_closed":
+            raise _SessionClosedError from error
+        return task.result()
+    task.cancel()
+    raise _SessionClosedError
 
 
 def pose_offset(

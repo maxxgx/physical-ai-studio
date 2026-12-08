@@ -24,6 +24,7 @@ See the "RuntimeSession API" section of docs/feature_plans/runtime-inhousing-pla
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import time
 from contextlib import asynccontextmanager, contextmanager
@@ -282,6 +283,8 @@ class RuntimeSession:
         self._leader_supervisor: asyncio.Task[None] | None = None
         self._takeover: TakeoverState | None = None
         self._takeover_task: asyncio.Task[None] | None = None
+        self._forced: asyncio.Task[None] | None = None
+        """``end``'s teardown, which does not wait for the lock."""
 
     async def __aenter__(self) -> Self:
         self._bus = Bus.host(self.id)
@@ -297,6 +300,77 @@ class RuntimeSession:
     async def stop(self) -> None:
         """Close the session from outside its socket; the socket gets ``session_closed`` and closes."""
         await self._teardown("stopped", notify=True)
+
+    async def end(self, *, within: float = 20.0) -> datetime.datetime:
+        """End the session even when a stop is stuck: tear it down without waiting for the session's lock.
+
+        The control and the model go first, then the dataset and the environment (which ends the robot worker).
+        Returns once the teardown is confirmed (``finished``).
+
+        Raises:
+            TimeoutError: The teardown was not confirmed within ``within`` seconds (a worker that will not exit).
+        """
+        if not self.finished.is_set() and self._forced is None:
+            self.closed.set()
+            self._forced = asyncio.create_task(self._force_teardown(), name=f"end-{self.id}")
+        await asyncio.wait_for(asyncio.shield(self.finished.wait()), within)
+        return datetime.datetime.now(tz=datetime.UTC)
+
+    async def _force_teardown(self) -> None:
+        with anyio.CancelScope(shield=True):
+            try:
+                self._disarm_takeover("The session was ended.")
+                if self._leader_supervisor is not None:
+                    self._leader_supervisor.cancel()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._leader_monitor.stop(), 2.0)
+                for slot in (self._control, self._model, self._dataset, self._environment):
+                    try:
+                        await slot.unload()
+                    except Exception:
+                        logger.exception("Session {}: ending, the {} did not unload cleanly", self.id, slot.name)
+                self._drop_store()
+            finally:
+                self._registry.remove(self)
+                self._emit(
+                    ErrorMessage(
+                        component="session",
+                        message="The runtime session was ended.",
+                        error_code="session_closed",
+                        session_alive=False,
+                    )
+                )
+                if self._bus is not None:
+                    self._bus.close()
+                logger.warning("Session {} ended by force", self.id)
+                self.finished.set()
+
+    @asynccontextmanager
+    async def _locked_unless_closed(self) -> AsyncIterator[None]:
+        """The session's lock, or ``session_closed`` as soon as the session closes while waiting for it.
+
+        Raises:
+            RuntimeSessionCommandError: ``session_closed``.
+        """
+        if self.closed.is_set():
+            raise RuntimeSessionCommandError("The session closed.", error_code="session_closed")
+        acquire = asyncio.ensure_future(self._lock.acquire())
+        closed = asyncio.ensure_future(self.closed.wait())
+        try:
+            await asyncio.wait({acquire, closed}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            closed.cancel()
+        if not acquire.done() or acquire.cancelled():
+            acquire.cancel()
+            # It may have won the race just now: release what it took.
+            with contextlib.suppress(asyncio.CancelledError):
+                if await acquire:
+                    self._lock.release()
+            raise RuntimeSessionCommandError("The session closed.", error_code="session_closed")
+        try:
+            yield
+        finally:
+            self._lock.release()
 
     async def _teardown(self, reason: str, *, notify: bool) -> None:
         """Unload everything and unregister. Runs once, whichever of the socket and a stop gets here first."""
@@ -1302,9 +1376,10 @@ class RuntimeSession:
         """Take the follower from whatever drives it and hold it, leaving the open episode open.
 
         Raises:
-            RuntimeSessionCommandError: No environment, or ``dataset_mismatch``.
+            RuntimeSessionCommandError: No environment, ``dataset_mismatch``, or ``session_closed`` (it closed while
+                the hold waited).
         """
-        async with self._lock:
+        async with self._locked_unless_closed():
             loaded = self._environment.require("Load an environment first.")
             recording = self._dataset.value
             if recording is None or recording.dataset.id != dataset_id:
