@@ -1,7 +1,7 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, computed_field, field_validator
 
 from settings import get_settings
 
@@ -65,12 +65,18 @@ class Dataset(BaseIDModel):
     environment_id: Annotated[UUID, Field(description="Unique identifier")]
     kind: DatasetKind = Field("training", description="Only ``training`` can be created with ``POST /api/dataset``")
     origin: DatasetOrigin | None = Field(None, description="Set for an evaluation recording that has an evaluation")
-    read_only: bool = Field(False, description="Whether episodes and name are locked: every kind but ``training``")
 
-    @model_validator(mode="after")
-    def _read_only_follows_kind(self) -> "Dataset":
-        self.read_only = self.kind != "training"
-        return self
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _unset_kind_is_training(cls, kind: object) -> object:
+        """A row read before its insert set the column default has no kind yet: training data."""
+        return "training" if kind is None else kind
+
+    @computed_field(description="Whether episodes and name are locked: every kind but ``training``")  # type: ignore[prop-decorator]
+    @property
+    def read_only(self) -> bool:
+        """Output only: a client never sends it (``POST /api/dataset`` ignores it)."""
+        return self.kind != "training"
 
     @property
     def path(self) -> str:

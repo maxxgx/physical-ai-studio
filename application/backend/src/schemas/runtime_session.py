@@ -603,3 +603,15 @@ class SessionEnded(BaseModel):
     """``POST /api/runtime/sessions/{id}/end``: the session's teardown is confirmed."""
 
     ended_at: UTCDatetime
+
+
+class EpisodeEnded(BaseModel):
+    """Published on ``evt/episode_ended`` once ``hold_and_save`` or ``hold_and_discard`` has finished the episode."""
+
+    dataset_id: UUID
+    episode_id: str
+    saved: bool
+    """Saved (``hold_and_save``); else discarded, or the save failed (``error``)."""
+    error: str | None = None
+    episodes_recorded: int | None = None
+    """The dataset worker's count after the save: the saved episode is the last of these."""

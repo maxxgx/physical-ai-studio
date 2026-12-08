@@ -1,5 +1,6 @@
 import http
 from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
 
@@ -23,6 +24,7 @@ class ResourceType(StrEnum):
     EVALUATION = "Evaluation"
     EVALUATION_TRIAL = "Evaluation trial"
     EVALUATION_LABEL = "Evaluation label"
+    EVALUATION_DRAFT = "Evaluation draft"
 
 
 class BaseException(Exception):
@@ -41,7 +43,7 @@ class BaseException(Exception):
         http_status: int,
         *,
         phase: str | None = None,
-        details: dict[str, str] | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         self.message = message
         self.error_code = error_code
@@ -719,8 +721,15 @@ class SimulationNotRunningError(BaseException):
 class EvaluationError(BaseException):
     """An evaluation request that does not fit the evaluation's state (409) or its definition (400)."""
 
-    def __init__(self, message: str, *, error_code: str, http_status: int = http.HTTPStatus.CONFLICT) -> None:
-        super().__init__(message=message, error_code=error_code, http_status=http_status)
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str,
+        http_status: int = http.HTTPStatus.CONFLICT,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message=message, error_code=error_code, http_status=http_status, details=details)
 
 
 class InvalidModelParentError(BaseException):

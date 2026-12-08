@@ -1,28 +1,34 @@
-"""The project's lineage tree, and setting a model's parent without making a cycle.
+"""The project's lineage tree, setting a model's parent without making a cycle, and confirming a model's base.
 
-The tree is built from ``models.parent_model_id``. Each node carries its training data (dataset name, training
-steps), the data mix of the episodes it was trained on (counted from their tags, never by reading frames or videos),
-and its success in one selected evaluation: the tree never mixes scores from two runs.
+The tree is built from ``models.parent_model_id``. A model with no recorded parent whose policy only fine-tunes
+from a pretrained checkpoint (``PRETRAINED_BASE_CHECKPOINTS``) descends from that base: an ``assumed`` link, which the
+operator may confirm (``base_confirmed_at``). Confirming records descent with a gap, never a parent. Each node
+carries its training data, the data mix of the episodes it was trained on, and its latest score on one scene set: the
+latest evaluation on that set (by its origin id, kept when the set is deleted) that scored the model at least once.
 """
 
 from __future__ import annotations
 
 import asyncio
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select, update
 
-from db.schema import DatasetDB, JobDB, ModelDB, SnapshotDB
-from exceptions import InvalidModelParentError, ResourceNotFoundError, ResourceType
+from db.schema import DatasetDB, EvaluationDB, JobDB, ModelDB, SnapshotDB
+from exceptions import EvaluationError, InvalidModelParentError, ResourceNotFoundError, ResourceType
 from internal_datasets.episode_kinds import count_buckets
+from repositories.mappers.evaluation_mapper import EvaluationMapper
 from schemas.model_lineage import (
     Ancestry,
     BaseAncestry,
     DataMix,
     LineageBase,
     LineageNode,
+    LineageSceneSet,
+    LineageScore,
     ModelLineage,
     ParentAncestry,
     UnknownAncestry,
@@ -36,6 +42,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from schemas.evaluation import Evaluation, EvaluationTrial
     from schemas.model import Model
 
 
@@ -101,22 +108,85 @@ def base_name(base_id: str) -> str:
 
 
 def ancestry(model: ModelDB) -> Ancestry:
-    """A recorded parent; else the policy's pretrained base (a gap); else unknown (a policy that trains from
-    scratch)."""
+    """A recorded parent; else the policy's pretrained base (a gap, confirmed or assumed); else unknown (a policy
+    that trains from scratch)."""
     if model.parent_model_id:
         return ParentAncestry(parent_model_id=model.parent_model_id)  # type: ignore[arg-type]
     base_id = PRETRAINED_BASE_CHECKPOINTS.get(model.policy)
     if base_id is None:
         return UnknownAncestry()
-    return BaseAncestry(base_id=base_id)
+    return BaseAncestry(
+        base_id=base_id, confirmed=model.base_confirmed_at is not None, confirmed_at=model.base_confirmed_at
+    )
+
+
+def _when(evaluation: Evaluation) -> datetime:
+    when = evaluation.started_at or evaluation.created_at or datetime.min.replace(tzinfo=UTC)
+    return when if when.tzinfo is not None else when.replace(tzinfo=UTC)
+
+
+def scene_sets(evaluations: list[Evaluation]) -> list[LineageSceneSet]:
+    """The scene sets the evaluations ran, by origin id, latest first, named as the latest evaluation had it."""
+    groups: dict[str, list[Evaluation]] = {}
+    for evaluation in evaluations:
+        if evaluation.scene_set_origin_id is not None:
+            groups.setdefault(evaluation.scene_set_origin_id, []).append(evaluation)
+    found = []
+    for key, runs in groups.items():
+        latest = max(runs, key=_when)
+        found.append(
+            LineageSceneSet(key=key, name=latest.scene_set_name, evaluations=len(runs), latest_at=_when(latest))
+        )
+    found.sort(key=lambda scene_set: scene_set.latest_at or datetime.min.replace(tzinfo=UTC), reverse=True)
+    return found
+
+
+def _scored(evaluation: Evaluation, model_id: str) -> list[EvaluationTrial]:
+    return [t for t in evaluation.trials if str(t.model_id) == model_id and t.status == "scored"]
+
+
+def latest_score(
+    evaluations: list[Evaluation], scene_set: str, model_id: str, trained_on_set: bool
+) -> LineageScore | None:
+    """The model's score in the latest evaluation on ``scene_set`` that scored it at least once."""
+    runs = [e for e in evaluations if e.scene_set_origin_id == scene_set and _scored(e, model_id)]
+    if not runs:
+        return None
+    latest = max(runs, key=_when)
+    scored = _scored(latest, model_id)
+    planned = [t for t in latest.trials if str(t.model_id) == model_id and t.status != "skipped"]
+    return LineageScore(
+        evaluation_id=latest.id,
+        evaluation_at=_when(latest),
+        finished=latest.status == "finished",
+        finished_early=latest.finished_early,
+        successes=sum(t.result == "success" for t in scored),
+        n=len(scored),
+        planned=len(planned),
+        trained_on_set=trained_on_set,
+    )
 
 
 class ModelLineageService:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def lineage(self, project_id: UUID, scene_set: str | None) -> ModelLineage:  # noqa: ARG002 - B12
-        """Every model of the project with its ancestry, and the pretrained bases its nodes descend from."""
+    async def lineage(self, project_id: UUID, scene_set: str | None) -> ModelLineage:
+        """Every model of the project with its ancestry, the pretrained bases its nodes descend from, the scene sets
+        the project's evaluations ran, and each model's latest score on ``scene_set`` (else the latest scored set)."""
+        evaluations = [
+            EvaluationMapper.from_schema(row)
+            for row in (
+                await self.session.scalars(select(EvaluationDB).where(EvaluationDB.project_id == str(project_id)))
+            )
+            .unique()
+            .all()
+        ]
+        sets = scene_sets(evaluations)
+        selected = scene_set
+        if selected is None:
+            scored = [s for s in sets if any(e.scene_set_origin_id == s.key and e.n_scored for e in evaluations)]
+            selected = scored[0].key if scored else (sets[0].key if sets else None)
         models = (await self.session.scalars(select(ModelDB).where(ModelDB.project_id == str(project_id)))).all()
         datasets = {
             row.id: row
@@ -164,6 +234,22 @@ class ModelLineageService:
             return result
 
         by_model = await asyncio.to_thread(mixes)
+
+        def trained_on(model: ModelDB) -> bool:
+            """Whether the model's training data is a recording of the selected scene set."""
+            if selected is None:
+                return False
+            dataset_ids = {model.dataset_id}
+            snapshot = snapshots.get(model.snapshot_id) if model.snapshot_id else None
+            if snapshot is not None:
+                dataset_ids.add(snapshot.dataset_id)
+            for dataset_id in dataset_ids:
+                dataset = datasets.get(dataset_id) if dataset_id else None
+                origin = dataset.origin if dataset is not None and isinstance(dataset.origin, dict) else None
+                if origin is not None and origin.get("scene_set_id") == selected:
+                    return True
+            return False
+
         nodes = [
             LineageNode(
                 model_id=model.id,
@@ -179,6 +265,7 @@ class ModelLineageService:
                 trained_in_studio=_trained_here(jobs.get(model.train_job_id) if model.train_job_id else None),
                 data_mix=by_model.get(model.id),
                 ancestry=ancestry(model),
+                score=latest_score(evaluations, selected, model.id, trained_on(model)) if selected else None,
             )
             for model in models
         ]
@@ -188,7 +275,32 @@ class ModelLineageService:
             for policy, base_id in PRETRAINED_BASE_CHECKPOINTS.items()
             if base_id in used
         ]
-        return ModelLineage(scene_sets=[], selected_scene_set=None, bases=bases, nodes=nodes)
+        return ModelLineage(scene_sets=sets, selected_scene_set=selected, bases=bases, nodes=nodes)
+
+    async def set_base(self, model_id: UUID, confirmed: bool) -> LineageNode:
+        """Confirm (or undo) that a model with no recorded parent descends from its policy's base. Never a parent.
+
+        Raises:
+            ResourceNotFoundError: No such model.
+            EvaluationError: ``has_parent`` (409); ``no_base_for_policy`` (400).
+        """
+        model = await self.session.get(ModelDB, str(model_id))
+        if model is None:
+            raise ResourceNotFoundError(ResourceType.MODEL, str(model_id))
+        if model.parent_model_id is not None:
+            raise EvaluationError(
+                f"{model.name!r} has a recorded parent; clear it to confirm the base.", error_code="has_parent"
+            )
+        if model.policy not in PRETRAINED_BASE_CHECKPOINTS:
+            raise EvaluationError(
+                f"{model.policy.upper()} trains from scratch: it has no pretrained base.",
+                error_code="no_base_for_policy",
+                http_status=400,
+            )
+        model.base_confirmed_at = datetime.now(UTC) if confirmed else None
+        await self.session.commit()
+        lineage = await self.lineage(model.project_id, None)  # type: ignore[arg-type]
+        return next(node for node in lineage.nodes if str(node.model_id) == str(model_id))
 
     async def set_parent(self, model_id: UUID, parent_model_id: UUID | None) -> Model:
         """Make ``parent_model_id`` the model's parent, or clear it with ``None``.
@@ -214,6 +326,8 @@ class ModelLineageService:
             if parent_model_id is not None:
                 await self._check_parent(model, str(parent_model_id))
             model.parent_model_id = str(parent_model_id) if parent_model_id is not None else None
+            if parent_model_id is not None:
+                model.base_confirmed_at = None  # a recorded parent replaces the confirmed base
             await self.session.commit()
         except Exception:
             await self.session.rollback()

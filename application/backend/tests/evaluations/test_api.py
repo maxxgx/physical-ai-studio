@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -254,7 +255,12 @@ async def test_only_the_time_limit_puts_timeout_on_a_trial(client: TestClient, d
             await session.execute(
                 update(EvaluationTrialDB)
                 .where(EvaluationTrialDB.evaluation_id == evaluation["id"], EvaluationTrialDB.position == index)
-                .values(status="stopped" if ended_by else "running", attempt=1, ended_by=ended_by)
+                .values(
+                    status="stopped" if ended_by else "running",
+                    attempt=1,
+                    ended_by=ended_by,
+                    ended_at=datetime(2026, 12, 8, 9, index, tzinfo=UTC) if ended_by else None,
+                )
             )
         await session.commit()
 
@@ -274,13 +280,23 @@ async def test_only_the_time_limit_puts_timeout_on_a_trial(client: TestClient, d
     # A running trial cannot be tapped with it either: no time limit has ended it.
     running = client.patch(f"{trials}/2", json={"attempt": 1, "add_label_ids": [timeout]})
     assert running.json()["error_code"] == "timeout_label_builtin"
+    async with db() as session:  # trial 2 ends unrun, so trial 1 is the latest result, open to corrections
+        await session.execute(
+            update(EvaluationTrialDB)
+            .where(EvaluationTrialDB.evaluation_id == evaluation["id"], EvaluationTrialDB.position == 2)
+            .values(status="pending", attempt=0)
+        )
+        await session.commit()
 
     # Trial 1 ran out of time: Timeout can be taken off (a correction) and put back.
     timed = client.post(f"{trials}/1/result", json={"result": "fail", "attempt": 1, "add_label_ids": [timeout]})
     assert timed.json()["label_ids"] == [timeout], timed.text
     removed = client.post(f"{trials}/1/result", json={"result": "success", "attempt": 1, "label_ids": []})
     assert (removed.json()["result"], removed.json()["label_ids"]) == ("success", [])
-    back = client.patch(f"{trials}/1", json={"attempt": 1, "add_label_ids": [timeout]})
+    # Not on a Success, though: a Success never carries Timeout.
+    clash = client.patch(f"{trials}/1", json={"attempt": 1, "add_label_ids": [timeout]})
+    assert (clash.status_code, clash.json()["error_code"]) == (400, "timeout_success")
+    back = client.post(f"{trials}/1/result", json={"result": "fail", "attempt": 1, "add_label_ids": [timeout]})
     assert back.json()["label_ids"] == [timeout], back.text
 
 

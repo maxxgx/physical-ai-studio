@@ -1,0 +1,291 @@
+"""Setup drafts, the one idempotent Start, Run again, and the scene-set rules that came with them."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Any
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+
+from api.dependencies import get_evaluation_runner, get_robot_simulation_service, get_runtime_session_registry
+from api.evaluations import _capture
+from db.engine import get_async_db_session
+from db.schema import DatasetDB, EvaluationDB, EvaluationDraftDB
+from exceptions import EvaluationError
+from main import app
+from repositories.mappers import evaluation_mapper
+from runtime_session.registry import RuntimeSessionRegistry
+from schemas.evaluation import CapturePhoto, Scene, SceneStart
+from schemas.evaluation_draft import EvaluationDraftBody
+from services.evaluation_drafts import EvaluationDraftService
+from services.evaluation_runner import EvaluationRunner
+from services.evaluation_schedule import build_schedule
+from services.evaluation_service import EvaluationService
+
+from .test_api import SCENES, _png
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from .conftest import Seeded
+
+
+@pytest.fixture
+def client(db, db_factory) -> Iterator[TestClient]:
+    async def session():
+        async with db() as opened:
+            yield opened
+
+    app.dependency_overrides[get_async_db_session] = session
+    app.dependency_overrides[get_evaluation_runner] = lambda: EvaluationRunner(RuntimeSessionRegistry(), db=db_factory)
+    app.dependency_overrides[get_robot_simulation_service] = lambda: None
+    app.dependency_overrides[get_runtime_session_registry] = RuntimeSessionRegistry
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+
+
+def _set(client: TestClient, seeded: Seeded, scenes: list[dict] = SCENES) -> dict:
+    response = client.post(f"/api/projects/{seeded.project_id}/scene-sets", json={"name": "Spots", "scenes": scenes})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _body(seeded: Seeded, scene_set: dict, **overrides: Any) -> dict:
+    return {
+        "models": [
+            {"model_id": str(seeded.model_ids[0]), "backend": "torch", "device": "CPU"},
+            {"model_id": str(seeded.model_ids[1]), "backend": "torch"},
+        ],
+        "device": "GPU",
+        "scenes": {"source": "set", "scene_set_id": scene_set["id"]},
+        "environment_id": str(seeded.environment_id),
+        "trials_per_scene": 1,
+        "order": "same",
+        "time_limit_s": 45,
+        "labels": [{"name": "Slip", "key": "d", "color": "teal"}],
+        "control": {"hz": 15, "execution": {"mode": "sync", "request_threshold": 0.5}, "grace_s": 3},
+        **overrides,
+    }
+
+
+def _put(client: TestClient, seeded: Seeded, body: dict, draft_id: UUID | None = None) -> Any:
+    return client.put(f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft_id or uuid4()}", json=body)
+
+
+def _start(client: TestClient, seeded: Seeded, draft_id: str) -> Any:
+    return client.post(f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft_id}/start")
+
+
+async def _count(db, table, *where) -> int:
+    async with db() as session:
+        return await session.scalar(select(func.count()).select_from(table).where(*where))
+
+
+def test_a_draft_saves_as_typed_and_names_its_problems_by_field(client, seeded) -> None:
+    draft_id = uuid4()
+    empty = _put(client, seeded, {}, draft_id)
+    assert empty.status_code == 200, empty.text
+    assert {(p["field"], p["code"]) for p in empty.json()["problems"]} == {
+        ("models", "no_models"),
+        ("scenes", "no_scenes"),
+        ("environment_id", "no_environment"),
+    }
+    body = _body(
+        seeded,
+        _set(client, seeded),
+        labels=[{"name": "Slip", "key": "d"}, {"name": "slip"}, {"name": "Bump", "key": "d"}, {"name": "timeout"}],
+        models=[
+            {"model_id": str(seeded.model_ids[0]), "backend": "onnx"},
+            {"model_id": str(uuid4()), "backend": "torch"},
+        ],
+    )
+    saved = _put(client, seeded, body, draft_id).json()
+    assert saved["id"] == str(draft_id)
+    assert {(p["field"], p["code"]) for p in saved["problems"]} == {
+        ("models[0]", "model_export_missing"),
+        ("models[1]", "model_not_found"),
+        ("labels[1].name", "label_name_duplicate"),
+        ("labels[2].key", "label_key_duplicate"),
+        ("labels[3].name", "label_name_reserved"),
+    }
+    got = client.get(f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft_id}")
+    assert got.json()["body"]["labels"][1]["name"] == "slip"
+    assert client.get(f"/api/projects/{seeded.other_project_id}/evaluation-drafts/{draft_id}").status_code == 404
+    # A reserved run-screen key is refused at once.
+    assert _put(client, seeded, {"labels": [{"name": "Edit", "key": "e"}]}).status_code == 400
+
+    refused = _start(client, seeded, str(draft_id))
+    assert (refused.status_code, refused.json()["error_code"]) == (400, "start_refused")
+    assert ("labels[3].name", "label_name_reserved") in {(p["field"], p["code"]) for p in refused.json()["problems"]}
+
+
+def test_five_models_are_refused_at_start(client, seeded) -> None:
+    models = [{"model_id": str(uuid4()), "backend": "torch"} for _ in range(5)]
+    draft = _put(client, seeded, _body(seeded, _set(client, seeded), models=models)).json()
+    refused = _start(client, seeded, draft["id"])
+    assert refused.status_code == 400
+    assert ("models", "too_many_models") in {(p["field"], p["code"]) for p in refused.json()["problems"]}
+
+
+async def test_start_makes_the_recording_and_the_evaluation_once(client, db, seeded) -> None:
+    draft = _put(client, seeded, _body(seeded, _set(client, seeded))).json()
+    assert draft["problems"] == []
+    first = _start(client, seeded, draft["id"])
+    assert first.status_code == 201, first.text
+    again = _start(client, seeded, draft["id"])
+    assert (again.status_code, again.json()["id"]) == (200, first.json()["id"])
+
+    evaluation = first.json()
+    assert (evaluation["draft_id"], evaluation["scene_set_name"], evaluation["order"]) == (draft["id"], "Spots", "same")
+    assert [(m["device"], m["backend"]) for m in evaluation["models"]] == [("CPU", "torch"), ("GPU", "torch")]
+    assert evaluation["after_trial"] == "hold"
+    assert [label["name"] for label in evaluation["labels"]] == ["Slip", "Timeout"]
+    recording = client.get(f"/api/dataset/{evaluation['dataset_id']}").json()
+    assert (recording["kind"], recording["read_only"]) == ("evaluation", True)
+    assert recording["origin"]["evaluation_id"] == evaluation["id"]
+    assert recording["origin"]["scene_set_name"] == "Spots"
+    assert recording["name"].startswith("Eval · Spots · ")
+    assert await _count(db, DatasetDB, DatasetDB.kind == "evaluation") == 1
+
+    stored = client.get(f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft['id']}").json()
+    assert stored["submitted_evaluation_id"] == evaluation["id"]
+    edited = _put(client, seeded, _body(seeded, _set(client, seeded)), UUID(draft["id"]))
+    assert (edited.status_code, edited.json()["error_code"]) == (409, "draft_submitted")
+
+
+async def test_two_starts_at_once_make_one_evaluation_and_one_recording(db, seeded, client) -> None:
+    body = EvaluationDraftBody.model_validate(_body(seeded, _set(client, seeded)))
+    draft_id = uuid4()
+    async with db() as session:
+        await EvaluationDraftService(session).save(seeded.project_id, draft_id, body)
+
+    async def start() -> tuple[UUID, bool]:
+        async with db() as session:
+            evaluation, created = await EvaluationDraftService(session).start(seeded.project_id, draft_id)
+            return evaluation.id, created
+
+    results = await asyncio.gather(start(), start())
+    assert len({evaluation_id for evaluation_id, _ in results}) == 1
+    assert sorted(created for _, created in results) == [False, True]
+    assert await _count(db, EvaluationDB, EvaluationDB.draft_id == str(draft_id)) == 1
+    assert await _count(db, DatasetDB, DatasetDB.kind == "evaluation") == 1
+
+
+async def test_a_failure_after_the_recording_is_inserted_leaves_neither(db, seeded, client, monkeypatch) -> None:
+    draft = _put(client, seeded, _body(seeded, _set(client, seeded))).json()
+
+    def broken(_evaluation):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(evaluation_mapper.EvaluationMapper, "to_schema", staticmethod(broken))
+    with pytest.raises(RuntimeError):
+        async with db() as session:
+            await EvaluationDraftService(session).start(seeded.project_id, UUID(draft["id"]))
+    assert await _count(db, DatasetDB, DatasetDB.kind == "evaluation") == 0
+    assert await _count(db, EvaluationDB) == 0
+    async with db() as session:
+        assert (await session.get(EvaluationDraftDB, draft["id"])).submitted_evaluation_id is None
+
+
+def test_run_again_clones_the_run_and_reports_how_the_set_changed(client, seeded) -> None:
+    scene_set = _set(client, seeded)
+    draft = _put(client, seeded, _body(seeded, scene_set)).json()
+    evaluation = _start(client, seeded, draft["id"]).json()
+    url = f"/api/projects/{seeded.project_id}/evaluations/{evaluation['id']}/run-again"
+
+    unchanged = client.post(url)
+    assert unchanged.status_code == 201, unchanged.text
+    clone = unchanged.json()
+    assert clone["scene_set"] == {"changed": False, "as_run": 2, "now": 2}
+    assert clone["id"] != draft["id"]
+    body = clone["body"]
+    assert body["scenes"] == {"source": "snapshot", "evaluation_id": evaluation["id"]}
+    assert body["clone_of"] == evaluation["id"]
+    assert [(m["backend"], m["device"] or body["device"]) for m in body["models"]] == [
+        ("torch", "CPU"),
+        ("torch", "GPU"),
+    ]
+    assert body["control"]["hz"] == 15
+    assert (body["order"], body["time_limit_s"], body["environment_id"]) == ("same", 45, str(seeded.environment_id))
+    assert [(label["name"], label["key"], label["color"]) for label in body["labels"]] == [("Slip", "d", "teal")]
+    started = _start(client, seeded, clone["id"]).json()
+    assert started["scenes"] == evaluation["scenes"]
+    assert (started["clone_of"], started["scene_set_origin_id"]) == (evaluation["id"], scene_set["id"])
+
+    # A pose-only edit of the set is a change.
+    moved = [{**SCENES[0], "start": {"joints": {"shoulder_pan": 4.0}}}, SCENES[1]]
+    sets = f"/api/projects/{seeded.project_id}/scene-sets/{scene_set['id']}"
+    assert client.put(sets, json={"name": "Spots", "scenes": moved}).status_code == 200
+    assert client.post(url).json()["scene_set"] == {"changed": True, "as_run": 2, "now": 2}
+    assert client.put(sets, json={"name": "Spots", "scenes": SCENES[:1]}).status_code == 200
+    assert client.post(url).json()["scene_set"] == {"changed": True, "as_run": 2, "now": 1}
+    assert client.delete(sets).status_code == 204
+    assert client.post(url).json()["scene_set"] == {"changed": True, "as_run": 2, "now": None}
+    # The snapshot still starts without its set.
+    orphan = client.post(url).json()
+    assert _start(client, seeded, orphan["id"]).json()["scene_set_name"] == "Spots"
+
+
+def test_a_scene_without_a_name_is_named_by_its_position_once(client, seeded) -> None:
+    scene_set = _set(client, seeded, [SCENES[0], {"id": "S2", "prompt": "Put the CPU in the green box"}])
+    assert [scene["name"] for scene in scene_set["scenes"]] == ["Near left", "Scene 2"]
+    sets = f"/api/projects/{seeded.project_id}/scene-sets/{scene_set['id']}"
+    reordered = client.put(sets, json={"name": "Spots", "scenes": scene_set["scenes"][::-1]}).json()
+    assert [scene["name"] for scene in reordered["scenes"]] == ["Scene 2", "Near left"]  # stable once stored
+
+
+def test_a_retake_is_a_new_photo_and_the_old_one_stays_while_a_run_shows_it(client, seeded) -> None:
+    scene_set = _set(client, seeded)
+    sets = f"/api/projects/{seeded.project_id}/scene-sets/{scene_set['id']}"
+    photos = f"/api/projects/{seeded.project_id}/scene-photos"
+    first = client.put(f"{sets}/scenes/S1/photo", files={"photo": ("a.png", _png(), "image/png")}).json()
+    old = first["scenes"][0]["photo"]
+    draft = _put(client, seeded, _body(seeded, scene_set)).json()
+    evaluation = _start(client, seeded, draft["id"]).json()
+    assert evaluation["scenes"][0]["photo"] == old
+
+    retake = client.put(f"{sets}/scenes/S1/photo", files={"photo": ("b.png", _png((1, 2, 3)), "image/png")}).json()
+    assert retake["scenes"][0]["photo"] != old
+    assert client.get(f"{photos}/{old}").status_code == 200  # the evaluation still shows it
+    assert client.delete(f"/api/projects/{seeded.project_id}/evaluations/{evaluation['id']}").status_code == 204
+    client.put(f"{sets}/scenes/S1/photo", files={"photo": ("c.png", _png((4, 5, 6)), "image/png")})
+    assert client.get(f"{photos}/{old}").status_code == 404
+
+
+def test_same_keeps_one_model_order_in_every_scene() -> None:
+    scenes = [Scene(id=f"S{n}", name="", prompt="p") for n in (1, 2)]
+    a, b = uuid4(), uuid4()
+    same = [(t.scene_id, t.model_id) for t in build_schedule(scenes, [a, b], 1, "same")]
+    assert same == [("S1", a), ("S1", b), ("S2", a), ("S2", b)]
+    blocked = [(t.scene_id, t.model_id) for t in build_schedule(scenes, [a, b], 1, "blocked")]
+    assert blocked == [("S1", a), ("S1", b), ("S2", b), ("S2", a)]
+
+
+async def test_replace_with_current_pose_takes_no_photo(client, db, seeded) -> None:
+    class Runner:
+        def capture_frame(self, *_args: object) -> None:
+            pytest.fail("photo: false must not read a camera")
+
+        def follower_of(self, *_args: object) -> None:
+            raise EvaluationError("real arm", error_code="no_environment")
+
+        def capture_start(self, *_args: object) -> SceneStart:
+            return SceneStart(joints={"shoulder_pan": 2.0})
+
+    capture = CapturePhoto(session_id="s", camera_key="overview", photo=False)
+    image, start = await _capture(seeded.project_id, capture, Runner(), None)  # type: ignore[arg-type]
+    assert image is None
+    assert start.joints == {"shoulder_pan": 2.0}
+
+    scene_set = _set(client, seeded)
+    sets = f"/api/projects/{seeded.project_id}/scene-sets/{scene_set['id']}"
+    photo = client.put(f"{sets}/scenes/S1/photo", files={"photo": ("a.png", _png(), "image/png")}).json()
+    async with db() as session:
+        updated = await EvaluationService(session).set_scene_start(
+            seeded.project_id, UUID(scene_set["id"]), "S1", start
+        )
+    assert updated.scenes[0].photo == photo["scenes"][0]["photo"]  # the photo stays
+    assert updated.scenes[0].start == start

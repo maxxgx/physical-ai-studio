@@ -464,7 +464,49 @@ class Evaluation(EvaluationSummary):
         current += [trial.index for trial in self.trials if trial.status == "stopped"]
         self.current_trial = current[0] if current else None
         self.next_trial = next((trial.index for trial in self.trials if trial.status == "pending"), None)
+        editable = latest_editable(self.trials)
+        for trial in self.trials:
+            trial.editable = trial.index == editable
+        self.model_scores = model_scores(self.models, self.trials)
         return self
+
+
+def model_scores(models: list[EvaluationModel], trials: list[EvaluationTrial]) -> list[ModelScore]:
+    """Each model's score in pick order (its slot): scored trials, successes, trials planned to run, skipped."""
+    scores = []
+    for slot, model in enumerate(models):
+        mine = [trial for trial in trials if trial.model_id == model.model_id]
+        scored = [trial for trial in mine if trial.status == "scored" and trial.result is not None]
+        skipped = sum(trial.status == "skipped" for trial in mine)
+        scores.append(
+            ModelScore(
+                model_id=model.model_id,
+                slot=slot,
+                successes=sum(trial.result == "success" for trial in scored),
+                n=len(scored),
+                planned=len(mine) - skipped,
+                skipped=skipped,
+            )
+        )
+    return scores
+
+
+def latest_editable(trials: list[EvaluationTrial]) -> int | None:
+    """The one trial whose result, labels and note may still change: the latest that ended, until another starts.
+
+    None while a trial runs, or once a trial started after the latest one ended.
+    """
+    if any(trial.status == "running" for trial in trials):
+        return None
+    ended = [trial for trial in trials if trial.status in {"stopped", "scored"} and trial.ended_at is not None]
+    if not ended:
+        return None
+    latest = max(ended, key=lambda trial: trial.ended_at)  # type: ignore[arg-type, return-value]
+    ended_at = latest.ended_at
+    assert ended_at is not None  # noqa: S101 - filtered above
+    if any(trial.started_at is not None and trial.started_at > ended_at for trial in trials if trial is not latest):
+        return None
+    return latest.index
 
 
 class TrialPrepare(BaseModel):

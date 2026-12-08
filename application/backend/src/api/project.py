@@ -6,10 +6,10 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from lerobot.datasets.io_utils import load_tasks
 
 from api.dependencies import AsyncSessionDep, get_model_service, get_project_service, get_project_thumbnail_service
-from exceptions import NotImplementedYetError
 from schemas import EvaluationRecording, Model, Project
 from schemas.model_lineage import ModelLineage
 from services import ModelService, ProjectService, ProjectThumbnailService
+from services.evaluation_recordings import EvaluationRecordingService
 from services.model_lineage import ModelLineageService
 
 router = APIRouter(prefix="/api/projects", tags=["Projects"])
@@ -76,9 +76,9 @@ async def get_project_model_lineage(
 
 
 @router.get("/{project_id}/evaluation-recordings")
-async def list_evaluation_recordings(project_id: UUID) -> list[EvaluationRecording]:  # noqa: ARG001 - 501 until built
+async def list_evaluation_recordings(project_id: UUID, session: AsyncSessionDep) -> list[EvaluationRecording]:
     """The project's evaluation recordings (``kind=evaluation`` datasets), newest first: one row per dataset."""
-    raise NotImplementedYetError("Evaluation recordings")
+    return await EvaluationRecordingService(session).list(project_id)
 
 
 @router.get("/{project_id}/tasks")

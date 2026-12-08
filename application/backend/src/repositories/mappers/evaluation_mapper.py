@@ -2,9 +2,12 @@ from db.schema import EvaluationDB, EvaluationLabelDB, EvaluationTrialDB, SceneS
 from repositories.mappers.base_mapper_interface import IBaseMapper
 from schemas.evaluation import Evaluation, EvaluationLabel, EvaluationTrial, SceneSet, normal_label_name
 
-_ANNOTATIONS = {"index", "label_ids", "notes", "editable", "start_pose_offset", "runtime", "held_at"}
-"""Trial fields not in its own columns (``label_ids``), written only with the labels (``notes``), worked out on read
-(``editable``), or not stored yet (the v1 contract's offset, runtime and hold)."""
+_ANNOTATIONS = {"index", "label_ids", "notes", "editable"}
+"""Trial fields not in its own columns (``label_ids``), written only with the labels (``notes``), or worked out on
+read (``editable``)."""
+
+_TRIAL_JSON = {"start_pose_offset", "runtime"}
+"""Trial fields stored as JSON."""
 
 
 class SceneSetMapper(IBaseMapper):
@@ -37,7 +40,8 @@ class EvaluationTrialMapper(IBaseMapper):
     @staticmethod
     def to_schema(db_schema: EvaluationTrial) -> EvaluationTrialDB:
         """The trial's own columns; its labels are linked separately (``EvaluationRepository.set_annotations``)."""
-        fields = db_schema.model_dump(mode="python", exclude=_ANNOTATIONS)
+        fields = db_schema.model_dump(mode="python", exclude=_ANNOTATIONS | _TRIAL_JSON)
+        fields.update(db_schema.model_dump(mode="json", include=_TRIAL_JSON))
         fields["model_id"] = str(db_schema.model_id)
         return EvaluationTrialDB(position=db_schema.index, notes=db_schema.notes, **fields)
 
@@ -96,6 +100,11 @@ class EvaluationMapper(IBaseMapper):
             created_at=db_schema.created_at,
             started_at=db_schema.started_at,
             finished_at=db_schema.finished_at,
+            draft_id=data["draft_id"],
+            clone_of=data["clone_of"],
+            scene_set_origin_id=db_schema.scene_set_origin_id,
+            scene_set_name=db_schema.scene_set_name,
+            finished_early=db_schema.finished_early,
             labels=[
                 EvaluationLabelMapper.to_schema(label, str(db_schema.id), position)
                 for position, label in enumerate(db_schema.labels)
@@ -128,6 +137,11 @@ class EvaluationMapper(IBaseMapper):
                 "created_at": model.created_at,
                 "started_at": model.started_at,
                 "finished_at": model.finished_at,
+                "draft_id": model.draft_id,
+                "clone_of": model.clone_of,
+                "scene_set_origin_id": model.scene_set_origin_id,
+                "scene_set_name": model.scene_set_name,
+                "finished_early": model.finished_early,
                 "trials": [EvaluationTrialMapper.from_schema(trial, label_order) for trial in model.trials],
             }
         )

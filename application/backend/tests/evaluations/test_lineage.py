@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
 from db.engine import get_async_db_session
-from db.schema import EvaluationTrialDB, JobDB, ModelDB, SnapshotDB
+from db.schema import DatasetDB, EvaluationDB, EvaluationTrialDB, JobDB, ModelDB, SnapshotDB
 from internal_datasets.episode_kinds import EpisodeKind, write_episode_kinds
 from main import app
 from settings import get_settings
@@ -115,9 +116,8 @@ async def family(db, seeded: Seeded, tmp_path: Path) -> dict[str, UUID]:
     return {"F": f, "H": h, "G": g, "K": k}
 
 
-def _nodes(client: TestClient, seeded: Seeded, evaluation_id: str | None = None) -> dict[str, dict]:
-    params = {"evaluation_id": evaluation_id} if evaluation_id else {}
-    response = client.get(f"/api/projects/{seeded.project_id}/models/lineage", params=params)
+def _nodes(client: TestClient, seeded: Seeded) -> dict[str, dict]:
+    response = client.get(f"/api/projects/{seeded.project_id}/models/lineage")
     assert response.status_code == 200, response.text
     return {node["name"]: node for node in response.json()["nodes"]}
 
@@ -153,60 +153,6 @@ def test_the_lineage_has_every_model_with_its_parent_training_data_and_data_mix(
         "source": "dataset",
     }
     assert all(node["score"] is None for node in nodes.values())
-
-
-@pytest.mark.skip(reason="B12 keys lineage scores by scene set")
-async def test_scores_come_from_the_selected_evaluation_only(client, db, seeded, family) -> None:
-    scene_set = _scene_set(client, seeded)
-    # Friday evaluates F and H (2 scenes x 2 trials each); Monday evaluates H and G.
-    friday = _evaluation(client, seeded, scene_set).json()
-    monday = _evaluation(
-        client,
-        seeded,
-        scene_set,
-        name="Monday",
-        models=[{"model_id": str(family[name]), "backend": "torch"} for name in ("H", "G")],
-    )
-    assert monday.status_code == 201, monday.text
-    async with db() as session:
-        for trial in friday["trials"]:
-            # F: 1 of its 4 trials succeeds; H: 3 of 4.
-            wins = 1 if trial["model_id"] == str(family["F"]) else 3
-            mine = [t for t in friday["trials"] if t["model_id"] == trial["model_id"]]
-            result = "success" if mine.index(trial) < wins else "fail"
-            await session.execute(
-                update(EvaluationTrialDB)
-                .where(EvaluationTrialDB.evaluation_id == friday["id"], EvaluationTrialDB.position == trial["index"])
-                .values(status="scored", result=result)
-            )
-        await session.commit()
-
-    response = client.get(f"/api/projects/{seeded.project_id}/models/lineage", params={"evaluation_id": friday["id"]})
-    body = response.json()
-    assert body["evaluation"]["name"] == "Friday"
-    assert set(body["evaluation"]["model_ids"]) == {str(family["F"]), str(family["H"])}
-    nodes = {node["name"]: node for node in body["nodes"]}
-    assert (nodes["F"]["score"]["successes"], nodes["F"]["score"]["n"]) == (1, 4)
-    assert (nodes["H"]["score"]["successes"], nodes["H"]["score"]["n"]) == (3, 4)
-    assert nodes["H"]["score"]["success_rate"] == 0.75
-    assert nodes["G"]["score"] is None  # not in Friday: never Monday's number
-    assert nodes["K"]["score"] is None
-
-    monday_nodes = _nodes(client, seeded, monday.json()["id"])
-    assert monday_nodes["F"]["score"] is None
-    assert monday_nodes["G"]["score"] == {"successes": 0, "n": 0, "success_rate": None, "planned": 4, "aborted": 0}
-
-
-@pytest.mark.skip(reason="B12 keys lineage scores by scene set")
-def test_an_evaluation_of_another_project_is_not_found(client, seeded, family) -> None:
-    scene_set = _scene_set(client, seeded)
-    friday = _evaluation(client, seeded, scene_set).json()
-    response = client.get(
-        f"/api/projects/{seeded.other_project_id}/models/lineage", params={"evaluation_id": friday["id"]}
-    )
-    assert response.status_code == 404
-    # The UI reads this code to refresh its list of evaluations and fall back (lineage-view.tsx).
-    assert response.json()["error_code"] == "Evaluation_not_found"
 
 
 def _set_parent(client: TestClient, model_id: UUID, parent: UUID | None) -> Any:
@@ -385,3 +331,168 @@ async def test_reciprocal_parent_edits_at_once_leave_no_cycle(db, seeded, family
             assert current not in seen, "the stored lineage has a cycle"
             seen.add(current)
             current = parents.get(current)
+
+
+def _lineage(client, seeded, **params: Any) -> dict:
+    response = client.get(f"/api/projects/{seeded.project_id}/models/lineage", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _named(body: dict) -> dict[str, dict]:
+    return {node["name"]: node for node in body["nodes"]}
+
+
+async def _score(db, evaluation: dict, wins: dict[str, int], family, *, when: datetime) -> None:
+    """Score the evaluation's trials: ``wins[name]`` successes for each model, the rest fails."""
+    async with db() as session:
+        for name, model_id in family.items():
+            mine = [t for t in evaluation["trials"] if t["model_id"] == str(model_id)]
+            for position, trial in enumerate(mine):
+                result = "success" if position < wins.get(name, 0) else "fail"
+                await session.execute(
+                    update(EvaluationTrialDB)
+                    .where(
+                        EvaluationTrialDB.evaluation_id == evaluation["id"],
+                        EvaluationTrialDB.position == trial["index"],
+                    )
+                    .values(status="scored", result=result)
+                )
+        finished = all(t["model_id"] in {str(m) for m in family.values()} for t in evaluation["trials"])
+        await session.execute(
+            update(EvaluationDB)
+            .where(EvaluationDB.id == evaluation["id"])
+            .values(started_at=when, status="finished" if finished else "running")
+        )
+        await session.commit()
+
+
+async def test_scores_are_the_latest_evaluation_on_the_selected_set(client, db, seeded, family) -> None:
+    spots, shelf = (
+        _scene_set(client, seeded),
+        client.post(
+            f"/api/projects/{seeded.project_id}/scene-sets",
+            json={"name": "Shelf", "scenes": [{"id": "A", "name": "A", "prompt": "Put it on the shelf"}]},
+        ).json(),
+    )
+    pair = [{"model_id": str(family[name]), "backend": "torch"} for name in ("F", "H")]
+    monday = _evaluation(client, seeded, spots, name="Monday", models=pair).json()
+    friday = _evaluation(client, seeded, spots, name="Friday", models=pair).json()
+    shelf_run = _evaluation(client, seeded, shelf, name="Shelf run", models=pair[:1]).json()
+    await _score(
+        db, monday, {"F": 4, "H": 0}, {"F": family["F"], "H": family["H"]}, when=datetime(2026, 12, 7, tzinfo=UTC)
+    )
+    await _score(
+        db, friday, {"F": 1, "H": 3}, {"F": family["F"], "H": family["H"]}, when=datetime(2026, 12, 8, tzinfo=UTC)
+    )
+    await _score(db, shelf_run, {"F": 1}, {"F": family["F"]}, when=datetime(2026, 12, 6, tzinfo=UTC))
+
+    body = _lineage(client, seeded, scene_set=spots["id"])
+    assert body["selected_scene_set"] == spots["id"]
+    assert [(s["key"], s["name"], s["evaluations"]) for s in body["scene_sets"]] == [
+        (spots["id"], "Spots", 2),
+        (shelf["id"], "Shelf", 1),
+    ]
+    nodes = _named(body)
+    assert (nodes["F"]["score"]["evaluation_id"], nodes["F"]["score"]["successes"], nodes["F"]["score"]["n"]) == (
+        friday["id"],
+        1,
+        4,
+    )  # Friday's, never Monday's 4/4
+    assert (nodes["H"]["score"]["successes"], nodes["H"]["score"]["planned"]) == (3, 4)
+    assert nodes["H"]["score"]["finished"] is True
+    assert nodes["G"]["score"] is None and nodes["K"]["score"] is None
+    shelf_nodes = _named(_lineage(client, seeded, scene_set=shelf["id"]))
+    assert shelf_nodes["F"]["score"]["evaluation_id"] == shelf_run["id"]
+    assert shelf_nodes["H"]["score"] is None
+    # Left out: the latest scored set.
+    assert _lineage(client, seeded)["selected_scene_set"] == spots["id"]
+
+    # A deleted scene set is still the key its evaluations are grouped by.
+    assert client.delete(f"/api/projects/{seeded.project_id}/scene-sets/{spots['id']}").status_code == 204
+    after = _lineage(client, seeded, scene_set=spots["id"])
+    assert spots["id"] in [s["key"] for s in after["scene_sets"]]
+    assert _named(after)["F"]["score"]["evaluation_id"] == friday["id"]
+
+
+async def test_an_unfinished_run_still_counts_and_says_so(client, db, seeded, family) -> None:
+    spots = _scene_set(client, seeded)
+    run = _evaluation(client, seeded, spots, models=[{"model_id": str(family["F"]), "backend": "torch"}]).json()
+    async with db() as session:
+        first = run["trials"][0]
+        await session.execute(
+            update(EvaluationTrialDB)
+            .where(EvaluationTrialDB.evaluation_id == run["id"], EvaluationTrialDB.position == first["index"])
+            .values(status="scored", result="success")
+        )
+        await session.commit()
+    score = _named(_lineage(client, seeded, scene_set=spots["id"]))["F"]["score"]
+    assert (score["successes"], score["n"], score["planned"], score["finished"]) == (1, 1, 4, False)
+
+
+async def test_trained_on_set_follows_the_recording_origin_and_survives_delete(client, db, seeded, family) -> None:
+    spots = _scene_set(client, seeded)
+    run = _evaluation(client, seeded, spots, models=[{"model_id": str(family["H"]), "backend": "torch"}]).json()
+    await _score(db, run, {"H": 1}, {"H": family["H"]}, when=datetime(2026, 12, 8, tzinfo=UTC))
+    recording = str(uuid4())
+    async with db() as session:
+        session.add(
+            DatasetDB(
+                id=recording,
+                name="Eval · Spots · 2026-12-07 21.00",
+                path="/nowhere",
+                project_id=str(seeded.project_id),
+                environment_id=str(seeded.environment_id),
+                default_task="",
+                kind="evaluation",
+                origin={"evaluation_id": str(uuid4()), "scene_set_id": spots["id"], "evaluation_deleted": True},
+            )
+        )
+        await session.flush()
+        # r16_dagger: trained on the recordings of an evaluation since deleted (Keep recordings).
+        await session.execute(
+            update(ModelDB).where(ModelDB.id == str(family["H"])).values(dataset_id=recording, snapshot_id=None)
+        )
+        await session.commit()
+    nodes = _named(_lineage(client, seeded, scene_set=spots["id"]))
+    assert nodes["H"]["score"]["trained_on_set"] is True
+    results = client.get(f"/api/projects/{seeded.project_id}/evaluations/{run['id']}/results").json()
+    assert [m["trained_on_set"] for m in results["models"]] == [True]
+
+
+async def test_confirming_a_base_never_records_a_parent(client, db, seeded, family) -> None:
+    pi = await _add_model(db, seeded, "pi05 SPS", policy="pi05")
+    act = family["F"]
+    body = _lineage(client, seeded)
+    assert body["bases"] == [{"id": "lerobot/pi05_base", "name": "pi05 base", "policy": "pi05"}]
+    nodes = _named(body)
+    assert nodes["pi05 SPS"]["ancestry"] == {
+        "kind": "base",
+        "base_id": "lerobot/pi05_base",
+        "confirmed": False,
+        "confirmed_at": None,
+    }
+    assert nodes["F"]["ancestry"] == {"kind": "unknown"}  # ACT trains from scratch
+    assert nodes["H"]["ancestry"] == {"kind": "parent", "parent_model_id": str(act)}
+
+    confirmed = client.put(f"/api/models/{pi}/base", json={"confirmed": True})
+    assert confirmed.status_code == 200, confirmed.text
+    node = confirmed.json()
+    assert (node["parent_model_id"], node["ancestry"]["kind"], node["ancestry"]["confirmed"]) == (None, "base", True)
+    assert node["ancestry"]["confirmed_at"] is not None
+    async with db() as session:
+        assert (await session.get(ModelDB, str(pi))).parent_model_id is None
+    undone = client.put(f"/api/models/{pi}/base", json={"confirmed": False}).json()
+    assert (undone["ancestry"]["confirmed"], undone["parent_model_id"]) == (False, None)
+
+    refused = client.put(f"/api/models/{act}/base", json={"confirmed": True})
+    assert (refused.status_code, refused.json()["error_code"]) == (400, "no_base_for_policy")
+    other = await _add_model(db, seeded, "pi05 r16", policy="pi05")
+    client.put(f"/api/models/{other}/base", json={"confirmed": True})
+    assert client.put(f"/api/models/{other}/parent", json={"parent_model_id": str(pi)}).status_code == 200
+    node = _named(_lineage(client, seeded))["pi05 r16"]
+    assert node["ancestry"] == {"kind": "parent", "parent_model_id": str(pi)}  # a parent clears the confirmation
+    has_parent = client.put(f"/api/models/{other}/base", json={"confirmed": True})
+    assert (has_parent.status_code, has_parent.json()["error_code"]) == (409, "has_parent")
+    client.put(f"/api/models/{other}/parent", json={"parent_model_id": None})
+    assert _named(_lineage(client, seeded))["pi05 r16"]["ancestry"]["confirmed"] is False

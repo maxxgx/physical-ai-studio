@@ -1,7 +1,18 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, ForeignKeyConstraint, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -174,6 +185,10 @@ class DatasetDB(Base):
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
     environment_id: Mapped[str] = mapped_column(ForeignKey("project_environments.id"))
     default_task: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="training", server_default="training")
+    """``training``, ``evaluation`` (an evaluation's recordings: read-only) or ``model_link``."""
+    origin: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
+    """For an evaluation recording: ``schemas.dataset.DatasetOrigin``, kept when the evaluation is deleted."""
 
     environment: Mapped["ProjectEnvironmentDB"] = relationship("ProjectEnvironmentDB", back_populates="datasets")
     project: Mapped["ProjectDB"] = relationship("ProjectDB", back_populates="datasets")
@@ -228,6 +243,8 @@ class ModelDB(Base):
     train_job_id: Mapped[str | None] = mapped_column(
         ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, default=None
     )
+    base_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    """The operator confirmed this parentless model descends from its policy's pretrained base; never a parent."""
     project: Mapped["ProjectDB"] = relationship("ProjectDB", back_populates="models")
     dataset: Mapped["DatasetDB | None"] = relationship("DatasetDB", back_populates="models")
     snapshot: Mapped["SnapshotDB | None"] = relationship("SnapshotDB", back_populates="models")
@@ -298,6 +315,13 @@ class EvaluationDB(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.current_timestamp())
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    draft_id: Mapped[str | None] = mapped_column(Text, nullable=True, unique=True, index=True, default=None)
+    """The setup draft it was started from: Start's idempotency key."""
+    clone_of: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    scene_set_origin_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    """The scene set it was made from; unlike ``scene_set_id``, kept when the set is deleted."""
+    scene_set_name: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    finished_early: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
 
     trials: Mapped[list["EvaluationTrialDB"]] = relationship(
         "EvaluationTrialDB",
@@ -364,6 +388,10 @@ class EvaluationTrialDB(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    held_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    runtime: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    start_pose_offset: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    """Measured at Start against the scene's pose; null = not measured."""
 
     evaluation: Mapped["EvaluationDB"] = relationship("EvaluationDB", back_populates="trials")
     label_links: Mapped[list["EvaluationTrialLabelDB"]] = relationship(
@@ -388,3 +416,17 @@ class EvaluationTrialLabelDB(Base):
     label_id: Mapped[str] = mapped_column(
         ForeignKey("evaluation_labels.id", ondelete="CASCADE"), primary_key=True, index=True
     )
+
+
+class EvaluationDraftDB(Base):
+    """Evaluation setup as the operator left it, under the id the client chose (``schemas/evaluation_draft.py``)."""
+
+    __tablename__ = "evaluation_drafts"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    body: Mapped[dict] = mapped_column(JSON, nullable=False)
+    submitted_evaluation_id: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    """Set once started; no foreign key, so a draft stays read-only after its evaluation is deleted."""
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.current_timestamp())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.current_timestamp())
