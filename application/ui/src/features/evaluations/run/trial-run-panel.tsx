@@ -388,7 +388,10 @@ export const TrialRunPanel = ({ evaluation }: { evaluation: SchemaEvaluation }) 
         setStarting(index);
         setStartError(null);
         try {
-            await startTrial.mutateAsync({ params: path(index), body: { session_id } });
+            await startTrial.mutateAsync({
+                params: path(index),
+                body: { session_id, attempt: phase.trial.attempt ?? 0 },
+            });
         } catch (error) {
             const message = errorMessage(error, 'The trial did not start.');
             setStartError(message);

@@ -287,6 +287,9 @@ export const EvaluationSetup = () => {
                     default_task: sceneSet.scenes[0]?.prompt ?? '',
                     project_id,
                     environment_id,
+                    kind: 'training',
+                    origin: null,
+                    read_only: false,
                 },
             });
             const evaluation = await createEvaluation.mutateAsync({

@@ -381,7 +381,7 @@ describe('SceneSetEditor', () => {
         expect(screen.getByText('1 new photo · kept when you save')).toBeInTheDocument();
         expect(screen.getByRole('heading', { name: 'New scene set' })).toBeInTheDocument();
         expect(requests.map(({ path }) => path)).toEqual(['capture']);
-        expect(requests[0].body).toEqual({ session_id: 'session-1', camera_key: 'overview' });
+        expect(requests[0].body).toEqual({ session_id: 'session-1', camera_key: 'overview', photo: true });
 
         await userEvent.click(screen.getByRole('button', { name: 'Save scene set' }));
         await waitFor(() => expect(requests.map(({ path }) => path)).toEqual(['capture', 'create']));

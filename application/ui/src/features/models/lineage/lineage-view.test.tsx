@@ -17,10 +17,7 @@ import {
 } from '../../../test-utils/mocks/mock-lineage';
 import { render } from '../../../test-utils/render';
 import { evaluationInvalidates } from '../../evaluations/api';
-import { defaultEvaluationId, LineageView } from './lineage-view';
-
-const chip = (name: string) =>
-    within(screen.getByTestId(`lineage-node-${ID[name]}`)).getByTestId('score-chip').textContent;
+import { LineageView } from './lineage-view';
 
 const mockApi = () => {
     const asked: (string | null)[] = [];
@@ -28,7 +25,7 @@ const mockApi = () => {
         http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
         http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
         http.get('/api/projects/{project_id}/models/lineage', ({ request }) => {
-            const evaluationId = new URL(request.url).searchParams.get('evaluation_id');
+            const evaluationId = new URL(request.url).searchParams.get('scene_set');
             asked.push(evaluationId);
             return HttpResponse.json(getMockedLineage(evaluationId));
         })
@@ -43,64 +40,7 @@ const renderView = (onOpen = rs.fn(), queryClient = createQueryClient()) =>
         queryClient,
     });
 
-describe('defaultEvaluationId', () => {
-    it('takes the latest evaluation that compares at least two models', () => {
-        // The newest, Smoke test, has one model.
-        expect(defaultEvaluationId(LINEAGE_EVALUATIONS)).toBe('evaluation-real-1113');
-    });
-
-    it('falls back to the latest, and to none without evaluations', () => {
-        expect(defaultEvaluationId([LINEAGE_EVALUATIONS[2]])).toBe('evaluation-smoke');
-        expect(defaultEvaluationId([])).toBeNull();
-    });
-});
-
 describe('LineageView', () => {
-    it('scores every model from the default evaluation, and "—" for the models not in it', async () => {
-        const asked = mockApi();
-        renderView();
-
-        await screen.findByTestId(`lineage-node-${ID['r17 + dagger']}`);
-        expect(asked).toEqual(['evaluation-real-1113']); // never a lineage without the picked evaluation first
-        expect(chip('r17 + dagger')).toBe('8/10 · 80%');
-        expect(chip('sim r17')).toBe('6/10 · 60%');
-        expect(chip('pi05 base')).toBe('0/10 · 0%');
-        expect(chip('sim r20')).toBe('—');
-        expect(chip('ACT scratch')).toBe('—');
-        expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Real robot · Nov 13');
-    });
-
-    it('switches every score to the picked evaluation at once', async () => {
-        const user = userEvent.setup();
-        const asked = mockApi();
-        renderView();
-        await screen.findByTestId(`lineage-node-${ID['sim r20']}`);
-
-        await user.click(screen.getByRole('button', { name: /Scores from/ }));
-        await user.click(await screen.findByRole('option', { name: /Sim · 30 seeds/ }));
-
-        await waitFor(() => expect(chip('sim r20')).toBe('26/30 · 87%'));
-        expect(asked.at(-1)).toBe('evaluation-sim-30');
-        expect(chip('r17 + dagger')).toBe('30/30 · 100%');
-        // In Real robot · Nov 13 but not in this one: no number carried over from the other run.
-        expect(chip('real demos')).toBe('—');
-        expect(chip('r17 + real')).toBe('—');
-        expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Sim · 30 seeds');
-    });
-
-    it('shows a tree without scores when no evaluation is picked', async () => {
-        const user = userEvent.setup();
-        mockApi();
-        renderView();
-        await screen.findByTestId(`lineage-node-${ID['r17 + dagger']}`);
-
-        await user.click(screen.getByRole('button', { name: /Scores from/ }));
-        await user.click(await screen.findByRole('option', { name: 'No evaluation' }));
-
-        await waitFor(() => expect(chip('r17 + dagger')).toBe('—'));
-        expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Pick an evaluation');
-    });
-
     it('draws the data-mix bar from the episode counts', async () => {
         mockApi();
         renderView();
@@ -121,7 +61,7 @@ describe('LineageView', () => {
             http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
             http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
             http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
-                HttpResponse.json(getMockedImportLineage(new URL(request.url).searchParams.get('evaluation_id')))
+                HttpResponse.json(getMockedImportLineage(new URL(request.url).searchParams.get('scene_set')))
             )
         );
         renderView();
@@ -144,7 +84,7 @@ describe('LineageView', () => {
             http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(LINEAGE_EVALUATIONS)),
             http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
             http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
-                HttpResponse.json(getMockedImportLineage(new URL(request.url).searchParams.get('evaluation_id')))
+                HttpResponse.json(getMockedImportLineage(new URL(request.url).searchParams.get('scene_set')))
             )
         );
         renderView();
@@ -212,7 +152,7 @@ describe('LineageView', () => {
             http.get('/api/projects/{project_id}/models/lineage', ({ request }) =>
                 fail
                     ? HttpResponse.json({ message: 'database is locked', error_code: 'boom' } as never, { status: 500 })
-                    : HttpResponse.json(getMockedLineage(new URL(request.url).searchParams.get('evaluation_id')))
+                    : HttpResponse.json(getMockedLineage(new URL(request.url).searchParams.get('scene_set')))
             )
         );
         renderView();
@@ -221,137 +161,6 @@ describe('LineageView', () => {
         fail = false;
         await user.click(screen.getByRole('button', { name: 'Retry' }));
         expect(await screen.findByTestId(`lineage-node-${ID['sim r17']}`)).toBeInTheDocument();
-        expect(screen.queryByTestId('lineage-error')).not.toBeInTheDocument();
-    });
-
-    it('falls back to the default evaluation when the picked one is deleted', async () => {
-        const user = userEvent.setup();
-        let evaluations = LINEAGE_EVALUATIONS;
-        const asked = mockApi();
-        server.use(http.get('/api/projects/{project_id}/evaluations', () => HttpResponse.json(evaluations)));
-        const queryClient = createQueryClient();
-        renderView(rs.fn(), queryClient);
-        await screen.findByTestId(`lineage-node-${ID['sim r20']}`);
-        await user.click(screen.getByRole('button', { name: /Scores from/ }));
-        await user.click(await screen.findByRole('option', { name: /Sim · 30 seeds/ }));
-        await waitFor(() => expect(chip('sim r20')).toBe('26/30 · 87%'));
-
-        evaluations = LINEAGE_EVALUATIONS.filter((evaluation) => evaluation.id !== 'evaluation-sim-30');
-        await queryClient.invalidateQueries({ queryKey: ['get', '/api/projects/{project_id}/evaluations'] });
-
-        await waitFor(() => expect(chip('r17 + dagger')).toBe('8/10 · 80%'));
-        expect(chip('sim r20')).toBe('—');
-        expect(asked.at(-1)).toBe('evaluation-real-1113');
-        expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Real robot · Nov 13');
-    });
-
-    it('reads the list again and falls back when the server no longer has the cached evaluation', async () => {
-        // The list in the cache is fresh by its 5-minute window, but Real robot · Nov 13 was deleted since.
-        const remaining = LINEAGE_EVALUATIONS.filter((evaluation) => evaluation.id !== 'evaluation-real-1113');
-        const asked: (string | null)[] = [];
-        let listReads = 0;
-        server.use(
-            http.get('/api/projects/{project_id}/evaluations', () => {
-                listReads += 1;
-                return HttpResponse.json(remaining);
-            }),
-            http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
-            http.get('/api/projects/{project_id}/models/lineage', ({ request }) => {
-                const evaluationId = new URL(request.url).searchParams.get('evaluation_id');
-                asked.push(evaluationId);
-                if (evaluationId === 'evaluation-real-1113') {
-                    return HttpResponse.json(
-                        {
-                            error_code: 'Evaluation_not_found',
-                            message: 'The requested Evaluation could not be found.',
-                            http_status: 404,
-                        } as never,
-                        { status: 404 }
-                    );
-                }
-                return HttpResponse.json(getMockedLineage(evaluationId));
-            })
-        );
-        const queryClient = createQueryClient();
-        queryClient.setQueryData(
-            ['get', '/api/projects/{project_id}/evaluations', { params: { path: { project_id: 'project-1' } } }],
-            LINEAGE_EVALUATIONS
-        );
-        renderView(rs.fn(), queryClient);
-
-        // Falls back to the newest remaining one with two models or more: Sim · 30 seeds.
-        await waitFor(() => expect(chip('sim r20')).toBe('26/30 · 87%'));
-        expect(asked).toEqual(['evaluation-real-1113', 'evaluation-sim-30']);
-        expect(listReads).toBe(1); // read once, because of the 404
-        expect(screen.queryByTestId('lineage-error')).not.toBeInTheDocument();
-        expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Sim · 30 seeds');
-    });
-
-    it('keeps an explicit pick pending until the fresh list confirms it is gone, then falls back once', async () => {
-        const user = userEvent.setup();
-        // The cached list's default is Real robot · Nov 13; the fresh list has a newer two-model evaluation, which is
-        // its default, and no longer has Smoke test, the non-default pick.
-        const newer = {
-            ...LINEAGE_EVALUATIONS[0],
-            id: 'evaluation-newer',
-            name: 'Sim · rerun',
-            created_at: '2026-11-15T08:00:00Z',
-        };
-        const fresh = [...LINEAGE_EVALUATIONS.filter((evaluation) => evaluation.id !== 'evaluation-smoke'), newer];
-        let listed = LINEAGE_EVALUATIONS;
-        let releaseList: () => void = () => {};
-        const asked: (string | null)[] = [];
-        server.use(
-            http.get('/api/projects/{project_id}/evaluations', async () => {
-                if (listed === fresh) {
-                    await new Promise<void>((resolve) => (releaseList = resolve));
-                }
-                return HttpResponse.json(listed);
-            }),
-            http.get('/api/projects/{project_id}/models', () => HttpResponse.json(LINEAGE_MODELS)),
-            http.get('/api/projects/{project_id}/models/lineage', ({ request }) => {
-                const evaluationId = new URL(request.url).searchParams.get('evaluation_id');
-                asked.push(evaluationId);
-                if (evaluationId === 'evaluation-smoke' && listed === fresh) {
-                    return HttpResponse.json(
-                        { error_code: 'Evaluation_not_found', message: 'Gone', http_status: 404 } as never,
-                        { status: 404 }
-                    );
-                }
-                if (evaluationId === 'evaluation-newer') {
-                    const lineage = getMockedLineage('evaluation-sim-30');
-                    return HttpResponse.json({
-                        ...lineage,
-                        evaluation: lineage.evaluation && {
-                            ...lineage.evaluation,
-                            id: 'evaluation-newer',
-                            name: 'Sim · rerun',
-                        },
-                    });
-                }
-                return HttpResponse.json(getMockedLineage(evaluationId));
-            })
-        );
-        const queryClient = createQueryClient();
-        renderView(rs.fn(), queryClient);
-        await waitFor(() => expect(chip('r17 + dagger')).toBe('8/10 · 80%')); // Real robot · Nov 13, the default
-
-        listed = fresh; // Smoke test is deleted on the server; the cached list still has it
-        await user.click(screen.getByRole('button', { name: /Scores from/ }));
-        await user.click(await screen.findByRole('option', { name: /Smoke test/ }));
-
-        // The 404 for Smoke test: the list is being read again; nothing is drawn meanwhile, least of all the stale
-        // default's scores.
-        await waitFor(() => expect(asked).toContain('evaluation-smoke'));
-        await waitFor(() => expect(screen.queryByTestId('lineage-tree')).not.toBeInTheDocument());
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(screen.queryByTestId('lineage-tree')).not.toBeInTheDocument();
-        releaseList();
-
-        await waitFor(() => expect(screen.getByTestId('lineage-caption')).toHaveTextContent('Sim · rerun'));
-        expect(chip('sim r20')).toBe('26/30 · 87%');
-        // Straight from the pick to the fresh default: the stale default was never asked for again.
-        expect(asked.slice(asked.indexOf('evaluation-smoke'))).toEqual(['evaluation-smoke', 'evaluation-newer']);
         expect(screen.queryByTestId('lineage-error')).not.toBeInTheDocument();
     });
 

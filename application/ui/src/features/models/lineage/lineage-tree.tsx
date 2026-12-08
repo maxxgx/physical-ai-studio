@@ -58,7 +58,7 @@ export const scoreText = (node: SchemaLineageNode): string => {
     if (score.n === 0) {
         return '0 scored';
     }
-    return `${score.successes}/${score.n} · ${Math.round((score.success_rate ?? 0) * 100)}%`;
+    return `${score.successes}/${score.n} · ${Math.round((score.successes / score.n) * 100)}%`;
 };
 
 /** The dataset a node is linked to, by name (its id if the project has no such dataset). */
@@ -109,7 +109,7 @@ const tooltip = (node: SchemaLineageNode, evaluationName: string | null) =>
         `data: ${mixText(node)}`,
         evaluationName
             ? node.score
-                ? `${evaluationName}: ${node.score.successes}/${node.score.n} succeeded · ${node.score.aborted} aborted`
+                ? `${evaluationName}: ${node.score.successes}/${node.score.n} succeeded`
                 : `${evaluationName}: not in this evaluation`
             : 'no evaluation selected',
     ].join('\n');

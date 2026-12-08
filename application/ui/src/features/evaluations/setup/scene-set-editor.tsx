@@ -273,7 +273,7 @@ export const SceneSetEditor = ({
         try {
             const { photo, start } = await capture.mutateAsync({
                 params: { path: { project_id } },
-                body: { session_id, camera_key },
+                body: { session_id, camera_key, photo: true },
             });
             setDraft((previous) => ({
                 ...previous,

@@ -91,6 +91,9 @@ const mockApi = (initialJobs: SchemaTrainJob[]) => {
                         default_task: 'test',
                         project_id: projectId,
                         environment_id: 'environment-1',
+                        kind: 'training',
+                        origin: null,
+                        read_only: false,
                     },
                 ],
             })

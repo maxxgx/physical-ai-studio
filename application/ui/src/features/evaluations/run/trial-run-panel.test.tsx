@@ -249,7 +249,7 @@ describe('TrialRunPanel', () => {
 
         await userEvent.keyboard(' ');
         expect(await screen.findByText('Recording episode')).toBeInTheDocument();
-        expect(requests[0]).toEqual({ path: 'start 0', body: { session_id: 'session-1' } });
+        expect(requests[0]).toEqual({ path: 'start 0', body: { session_id: 'session-1', attempt: 0 } });
         expect(screen.getByText(/0[01]:\d\d left/)).toBeInTheDocument();
 
         // The prototype's outcome digits are gone.
@@ -792,7 +792,9 @@ describe('TrialRunPanel label writes and score transitions', () => {
         expect(note).toHaveTextContent('S is Start trial, so Score trial Success has no key');
         await waitFor(() => expect(screen.getByRole('button', { name: /start trial 01/i })).toBeEnabled());
         await userEvent.keyboard('s');
-        await waitFor(() => expect(requests[0]).toEqual({ path: 'start 0', body: { session_id: 'session-1' } }));
+        await waitFor(() =>
+            expect(requests[0]).toEqual({ path: 'start 0', body: { session_id: 'session-1', attempt: 0 } })
+        );
         expect(screen.getByRole('button', { name: /success/i })).not.toHaveAttribute('aria-keyshortcuts');
     });
 

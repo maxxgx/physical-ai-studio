@@ -132,46 +132,69 @@ export const LINEAGE_MODEL_IDS = Object.fromEntries(SEEDS.map((seed) => [seed.na
     string
 >;
 
-const score = (successes: number, n: number, aborted = 0): SchemaLineageScore => ({
+/** The pretrained checkpoint pi05 models descend from. */
+export const PI05_BASE = { id: 'lerobot/pi05_base', name: 'pi05 base', policy: 'pi05' };
+
+const score = (evaluation_id: string, successes: number, n: number, planned = n): SchemaLineageScore => ({
+    evaluation_id,
+    evaluation_at: EVALUATION_AT[evaluation_id] ?? null,
+    finished: n === planned,
+    finished_early: false,
     successes,
     n,
-    success_rate: n ? successes / n : null,
-    planned: n,
-    aborted,
+    planned,
+    trained_on_set: false,
 });
 
-/** The scores each evaluation gives, by model name; a model left out was not in it. */
+const EVALUATION_AT: Record<string, string> = {
+    'evaluation-sim-30': '2026-11-11T18:00:00Z',
+    'evaluation-real-1113': '2026-11-13T15:00:00Z',
+    'evaluation-smoke': '2026-11-14T08:00:00Z',
+};
+
+/** Scene sets, by key (``scene_set_origin_id``), and the evaluations on each. */
+export const LINEAGE_SCENE_SETS = [
+    { key: 'set-real', name: 'Real desk · bins', evaluations: 2, latest_at: '2026-11-14T08:00:00Z' },
+    { key: 'set-sim', name: 'Desk twin · 30 seeds', evaluations: 1, latest_at: '2026-11-11T18:00:00Z' },
+];
+
+/** The latest score each model has on each scene set; a model left out has none there. */
 const SCORES: Record<string, Record<string, SchemaLineageScore>> = {
-    'evaluation-real-1113': {
-        'pi05 base': score(0, 10),
-        'sim r17': score(6, 10, 1),
-        'r17 + dagger': score(8, 10),
-        'r17 + real': score(9, 10),
-        'real demos': score(5, 10),
+    'set-real': {
+        'sim r17': score('evaluation-real-1113', 6, 10),
+        'r17 + dagger': score('evaluation-real-1113', 8, 10),
+        'r17 + real': score('evaluation-smoke', 2, 3),
+        'real demos': score('evaluation-real-1113', 5, 10),
     },
-    'evaluation-sim-30': {
-        'sim r17': score(21, 30),
-        'sim r20': score(26, 30),
-        'r17 + dagger': score(30, 30),
-    },
-    'evaluation-smoke': {
-        'r17 + real': score(2, 3),
+    'set-sim': {
+        'sim r17': score('evaluation-sim-30', 21, 30),
+        'sim r20': score('evaluation-sim-30', 26, 30),
+        'r17 + dagger': score('evaluation-sim-30', 30, 30),
     },
 };
 
-const summary = (id: string, name: string, created_at: string, n: number): SchemaEvaluationSummary => {
-    const models = Object.keys(SCORES[id]).map((modelName) => ({
+const MEMBERS: Record<string, string[]> = {
+    'evaluation-sim-30': ['sim r17', 'sim r20', 'r17 + dagger'],
+    'evaluation-real-1113': ['sim r17', 'r17 + dagger', 'real demos'],
+    'evaluation-smoke': ['r17 + real'],
+};
+
+const summary = (id: string, name: string, set: string, created_at: string, n: number): SchemaEvaluationSummary => {
+    const models = MEMBERS[id].map((modelName) => ({
         model_id: LINEAGE_MODEL_IDS[modelName],
         backend: 'openvino' as const,
         device: 'auto',
         variant: 'original' as const,
         name: modelName,
     }));
+    const setName = LINEAGE_SCENE_SETS.find(({ key }) => key === set)?.name ?? set;
     return {
         id,
         project_id: PROJECT_ID,
         name,
-        scene_set_id: 'set-1',
+        scene_set_id: set,
+        scene_set_origin_id: set,
+        scene_set_name: setName,
         scenes: [],
         models,
         trials_per_scene: n,
@@ -186,35 +209,58 @@ const summary = (id: string, name: string, created_at: string, n: number): Schem
         notes: '',
         status: 'finished',
         created_at,
+        started_at: created_at,
         n_trials: models.length * n,
         n_scored: models.length * n,
+        draft_id: null,
+        clone_of: null,
+        finished_early: false,
+        model_scores: models.map(({ model_id, name: modelName }, slot) => {
+            const own = SCORES[set][modelName];
+            return {
+                model_id,
+                slot,
+                successes: own?.evaluation_id === id ? own.successes : 0,
+                n: own?.evaluation_id === id ? own.n : n,
+                planned: n,
+                skipped: 0,
+            };
+        }),
     };
 };
 
-/** Newest last: Smoke (one model) is the newest, so the default skips it for Real 11-13. */
+/** Newest last. */
 export const LINEAGE_EVALUATIONS: SchemaEvaluationSummary[] = [
-    summary('evaluation-sim-30', 'Sim · 30 seeds', '2026-11-11T18:00:00Z', 30),
-    summary('evaluation-real-1113', 'Real robot · Nov 13', '2026-11-13T15:00:00Z', 10),
-    summary('evaluation-smoke', 'Smoke test', '2026-11-14T08:00:00Z', 3),
+    summary('evaluation-sim-30', 'Sim · 30 seeds', 'set-sim', '2026-11-11T18:00:00Z', 30),
+    summary('evaluation-real-1113', 'Real robot · Nov 13', 'set-real', '2026-11-13T15:00:00Z', 10),
+    summary('evaluation-smoke', 'Smoke test', 'set-real', '2026-11-14T08:00:00Z', 3),
 ];
 
-export const getMockedLineage = (evaluationId: string | null): SchemaModelLineage => {
-    const evaluation = LINEAGE_EVALUATIONS.find((item) => item.id === evaluationId) ?? null;
-    const scores = evaluationId ? (SCORES[evaluationId] ?? {}) : {};
+const ancestryOf = (seed: Seed): SchemaLineageNode['ancestry'] => {
+    if (seed.parent_model_id) {
+        return { kind: 'parent', parent_model_id: seed.parent_model_id };
+    }
+    if ((seed.policy ?? 'pi05') === 'pi05') {
+        return { kind: 'base', base_id: PI05_BASE.id, confirmed: false, confirmed_at: null };
+    }
+    return { kind: 'unknown' };
+};
+
+/** The lineage with each model's latest score on ``sceneSetKey`` (the newest set when ``null``). */
+export const getMockedLineage = (sceneSetKey: string | null = null): SchemaModelLineage => {
+    const selected = sceneSetKey ?? LINEAGE_SCENE_SETS[0].key;
+    const scores = SCORES[selected] ?? {};
     return {
-        evaluation: evaluation && {
-            id: evaluation.id!,
-            name: evaluation.name,
-            status: evaluation.status,
-            created_at: evaluation.created_at,
-            model_ids: evaluation.models.map((model) => model.model_id),
-        },
+        scene_sets: LINEAGE_SCENE_SETS,
+        selected_scene_set: selected,
+        bases: [PI05_BASE],
         nodes: SEEDS.map((seed) => ({
             policy: 'pi05',
             version: 1,
             trained_in_studio: true,
             snapshot_id: null,
             ...seed,
+            ancestry: ancestryOf(seed),
             score: scores[seed.name] ?? null,
         })),
     };
@@ -247,8 +293,8 @@ export const LONG_NAMES: Record<string, string> = {
     'r17 + real': 'bucket v2 ft_r3 + dagger round 2 (SPS final)',
 };
 
-export const getMockedImportLineage = (evaluationId: string | null): SchemaModelLineage => {
-    const lineage = getMockedLineage(evaluationId);
+export const getMockedImportLineage = (sceneSetKey: string | null = null): SchemaModelLineage => {
+    const lineage = getMockedLineage(sceneSetKey);
     return {
         ...lineage,
         nodes: lineage.nodes.map((node) => {

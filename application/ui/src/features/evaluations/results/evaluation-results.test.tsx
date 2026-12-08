@@ -45,6 +45,9 @@ const model = (model_id: string, name: string, n: number, successes: number, pla
     planned,
     aborted,
     labels: { 'label-timeout': n - successes, 'label-slip': 1 },
+    trained_on_set: false,
+    skipped: 0,
+    not_run: planned - n,
 });
 
 const RESULTS: SchemaEvaluationResults = {
