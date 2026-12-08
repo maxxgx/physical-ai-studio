@@ -25,6 +25,7 @@ from cli.hf import inspection
         ("models", "import-dir"),
         ("datasets",),
         ("datasets", "import-dir"),
+        ("datasets", "classify-recordings"),
         ("hf",),
         ("hf", "model"),
         ("hf", "model", "inspect"),
