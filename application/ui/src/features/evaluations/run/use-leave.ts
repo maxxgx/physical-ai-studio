@@ -197,17 +197,19 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         keepRunning();
     };
 
-    // Still stopping after 5 s, or a hold the session could not confirm (it waited 15 s): End session… is offered.
+    // No proof the arm holds after 5 s (a stop, or a hold for leaving or Finish), or a hold the session could not
+    // confirm (it waited 15 s): End session… is offered.
     const isStopping = run.phase.kind === 'stopping' && !isStopHeld(run.phase);
+    const isWaiting = isStopping || release === 'sending' || (leave.state === 'leaving' && !isFree);
     const [isStuck, setIsStuck] = useState(false);
     useEffect(() => {
-        if (!isStopping) {
+        if (!isWaiting) {
             setIsStuck(false);
             return;
         }
         const timer = window.setTimeout(() => setIsStuck(true), STUCK_AFTER_MS);
         return () => window.clearTimeout(timer);
-    }, [isStopping]);
+    }, [isWaiting]);
     // End the session that drives the trial (it may be another tab's), else the one that last could drive the arm.
     const session_id = evaluation.live?.session_id ?? owner ?? state?.session_id ?? null;
     const endSession = useCallback(async () => {
@@ -215,21 +217,29 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
             return;
         }
         setLeave((previous) => ({ state: 'ending', target: previous.target }));
+        // Ended (or already gone, 404): that session no longer drives anything. A replacement that is connected now
+        // could, so it must hold (``release_and_hold``) before the page goes: never leave on another session's End.
+        const ended = () => {
+            setOwner(null);
+            if (current !== null && current !== session_id) {
+                setRelease('idle');
+                setLeave((previous) => ({ state: 'leaving', target: previous.target }));
+            } else {
+                go(leave.target);
+            }
+        };
         try {
             await end.mutateAsync({ params: { path: { session_id } } });
-            setOwner(null);
-            go(leave.target);
+            ended();
         } catch (error) {
             const status =
                 typeof error === 'object' && error !== null && 'http_status' in error ? error.http_status : null;
             if (status === 404) {
-                // Already gone: nothing holds the session any more.
-                setOwner(null);
-                go(leave.target);
+                ended();
             }
             // 504: the teardown is not confirmed; stay on Ending session… and ask again.
         }
-    }, [end, go, leave.target, session_id]);
+    }, [end, go, leave.target, session_id, current]);
     useEffect(() => {
         if (leave.state !== 'ending' || end.isPending) {
             return;
@@ -246,6 +256,10 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         isStuck: isStuck || release === 'failed' || (isLost && leave.state === 'leaving'),
         isUnknown,
         isDeparting,
+        /** Nothing may start or hand the arm to the leader: departing, or who drives the arm is not known. */
+        isInhibited: isDeparting || isUnknown,
+        /** A hold for leaving or Finish is in flight: no receipt yet. */
+        isHolding: release === 'sending',
         stay,
         finishEarly,
         endSession,

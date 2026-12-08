@@ -17,6 +17,7 @@ import {
 } from '../../../test-utils/mocks/mock-observation';
 import { defaultAck, gate, renderRunPage } from '../../../test-utils/run-page-harness';
 import { jointName } from './arm-card';
+import { STUCK_AFTER_MS } from './use-leave';
 
 /** The follower stands at 0, 10, 20, 30, 40, 50 (and the gripper at 60) in the mocked observation. */
 const START: SchemaSceneStart = {
@@ -215,6 +216,21 @@ describe('Real arm between trials', () => {
         await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
         expect(view.session.sent.filter(({ command }) => command === 'set_control').at(-1)).toMatchObject({
             within_deg: 7,
+        });
+    });
+
+    it('sends the bound on screen at the click: opened at 25°, the leader at 4°, confirmed at 4°', async () => {
+        const view = render();
+        view.publish({}, { shoulder_lift: 25 });
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        const dialog = await screen.findByRole('alertdialog');
+        expect(dialog).toHaveTextContent('The arm jumps up to 25° (shoulder)');
+
+        view.publish({}, { shoulder_lift: 4 });
+        await waitFor(() => expect(dialog).toHaveTextContent('The arm jumps up to 4° (shoulder)'));
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
+        expect(view.session.sent.filter(({ command }) => command === 'set_control').at(-1)).toMatchObject({
+            within_deg: 4,
         });
     });
 
@@ -483,4 +499,51 @@ describe('Departing', () => {
         expect(armed(view)).toBe(0);
         await act(async () => receipt.release());
     });
+
+    it('blocks Start and both takeovers while ownership is unknown, even on the replacement session', async () => {
+        const { receipt, ackCommand } = gatedHold();
+        const view = render(START, TELEOP, ackCommand);
+        view.publish({}, {});
+        await userEvent.click(await screen.findByRole('checkbox', { name: /Scene 1 matches photo/ }));
+        await waitFor(async () => expect(await startButton()).toBeEnabled());
+
+        // Socket A drops; the page reconnects as session B, the arm idle and the readings aligned.
+        act(() => view.session.setState(null));
+        act(() => view.session.setState({ ...realArm(), session_id: 'session-2' }));
+        view.publish({}, { shoulder_lift: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(screen.getAllByText('Arm state unknown').length).toBeGreaterThan(0);
+        expect(armed(view)).toBe(0);
+        expect(screen.queryByRole('button', { name: 'Take over now…' })).toBeNull();
+        expect(await startButton()).toBeDisabled();
+
+        // Back: A is ended, and B must still hold before the page goes.
+        await userEvent.click(screen.getByRole('button', { name: 'Back' }));
+        await userEvent.click(await screen.findByRole('button', { name: 'End session…' }));
+        await userEvent.click(
+            within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'End session' })
+        );
+        await waitFor(() => expect(view.requests.map(({ path }) => path)).toContain('end session-1'));
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'release_and_hold' }));
+        expect(screen.getByTestId('location').textContent).toContain('/run');
+        await act(async () => receipt.release());
+        await waitFor(() => expect(screen.getByTestId('location').textContent).not.toContain('/run'));
+        expect(armed(view)).toBe(0);
+    });
+
+    it('says Holding… while Finish early waits for its receipt, never Resume, and offers End after 5 s', async () => {
+        const { receipt, ackCommand } = gatedHold();
+        render(START, TELEOP, ackCommand);
+        await userEvent.click(await screen.findByRole('button', { name: 'More' }));
+        await userEvent.click(await screen.findByRole('menuitem', { name: 'Finish early…' }));
+        await userEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: /Finish/ }));
+
+        expect(await screen.findByText('Holding…')).toBeInTheDocument();
+        expect(screen.queryByText('Arm held for leaving')).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
+        expect(
+            await screen.findByRole('button', { name: 'End session…' }, { timeout: STUCK_AFTER_MS + 2000 })
+        ).toBeInTheDocument();
+        await act(async () => receipt.release());
+    }, 15_000);
 });

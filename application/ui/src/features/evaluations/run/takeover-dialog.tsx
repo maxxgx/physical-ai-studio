@@ -57,8 +57,10 @@ export const TakeoverDialog = ({ jump, fresh, followerKey, onTakeOver }: Takeove
                         variant='accent'
                         isDisabled={!fresh || isSending}
                         onPress={() => {
+                            // The bound on screen now is the one confirmed: a later increase asks again.
+                            setShown({ jump, followerKey });
                             setIsSending(true);
-                            void onTakeOver(shown.jump).then((outcome) => {
+                            void onTakeOver(jump).then((outcome) => {
                                 setIsSending(false);
                                 if (outcome === 'ask-again') {
                                     setIsRefused(true);
