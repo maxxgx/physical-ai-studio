@@ -269,6 +269,8 @@ class EvaluationService:
             project_id=project_id,
             name=create.name,
             scene_set_id=scene_set.id,
+            scene_set_origin_id=str(scene_set.id),
+            scene_set_name=scene_set.name,
             scenes=scene_set.scenes,
             models=named,
             trials_per_scene=create.trials_per_scene,

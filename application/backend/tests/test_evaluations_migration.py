@@ -216,3 +216,81 @@ def test_downgrade_keeps_every_rate_even_with_a_label_named_success(tmp_path: Pa
             ("fail",),
             (None,),
         ]
+
+
+_TABLES = ("projects", "datasets", "models", "scene_sets", "evaluations", "evaluation_trials", "evaluation_labels")
+
+
+def _counts(database: Path) -> dict[str, int]:
+    with sqlite3.connect(database) as connection:
+        return {table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in _TABLES}
+
+
+def test_v1_upgrade_keeps_every_prototype_row_and_makes_every_dataset_training(tmp_path: Path) -> None:
+    scenes = '[{"id": "S1", "name": "Left", "prompt": "pick the red block"}]'
+    configuration, database = _legacy(
+        tmp_path, '[{"name": "success", "success": true}, {"name": "wrong box", "success": false}]', []
+    )
+    with sqlite3.connect(database) as connection:
+        connection.execute("INSERT INTO project_environments (id, project_id, name) VALUES ('env', 'p', 'Desk')")
+        for dataset_id, name in (("d1", "Eval · Spots · 2026-12-04 10.43"), ("d2", "Demos"), ("d3", "link")):
+            connection.execute(
+                "INSERT INTO datasets (id, name, path, project_id, environment_id, default_task) "
+                "VALUES (?, ?, ?, 'p', 'env', '')",
+                (dataset_id, name, f"/data/{dataset_id}"),
+            )
+        connection.execute(
+            "INSERT INTO models (id, name, path, policy, properties, dataset_id, project_id, version) "
+            "VALUES ('m', 'pi05 SPS', '/models/m', 'pi05', '{}', 'd3', 'p', 1)"
+        )
+        connection.execute(
+            f"INSERT INTO scene_sets (id, project_id, name, scenes) VALUES ('s', 'p', 'Spots', '{scenes}')"
+        )
+        connection.execute(f"UPDATE evaluations SET scene_set_id = 's', scenes = '{scenes}', dataset_id = 'd1'")
+        connection.execute(
+            "INSERT INTO evaluations (id, project_id, name, scenes, models, trials_per_scene, trial_order, outcomes, "
+            "control, after_trial, operator, notes, status) "
+            "VALUES ('orphan', 'p', 'Gone', '[]', '[]', 1, 'blocked', '[]', '{}', 'teleop', '', '', 'finished')"
+        )
+        for position, outcome, touch in ((0, "success", 0), (1, "wrong box", 1), (2, None, 0)):
+            connection.execute(
+                "INSERT INTO evaluation_trials (evaluation_id, position, model_id, scene_id, repeat, prompt, status, "
+                "outcome, human_touch, notes) VALUES ('e', ?, 'm', 'S1', 0, 'pick', ?, ?, ?, '')",
+                (position, "pending" if outcome is None else "scored", outcome, touch),
+            )
+    command.upgrade(configuration, "a4c8e1f2b753")
+    before = _counts(database)
+
+    command.upgrade(configuration, "head")
+    assert _counts(database) == before
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT DISTINCT kind FROM datasets").fetchall() == [("training",)]
+        assert connection.execute("SELECT COUNT(*) FROM datasets WHERE origin IS NOT NULL").fetchone() == (0,)
+        rows = connection.execute(
+            "SELECT id, scene_set_origin_id, scene_set_name, scenes, finished_early, draft_id FROM evaluations "
+            "ORDER BY id"
+        ).fetchall()
+        assert [(row[0], row[1], row[2], row[4], row[5]) for row in rows] == [
+            ("e", "s", "Spots", 0, None),
+            ("orphan", None, "", 0, None),
+        ]
+        assert json.loads(rows[0][3]) == json.loads(scenes)  # the snapshot is untouched
+        trials = connection.execute(
+            "SELECT position, result, held_at, runtime, start_pose_offset FROM evaluation_trials ORDER BY position"
+        ).fetchall()
+        assert trials == [(0, "success", None, None, None), (1, "fail", None, None, None), (2, None, None, None, None)]
+        assert connection.execute("SELECT base_confirmed_at FROM models").fetchall() == [(None,)]
+        connection.execute("INSERT INTO evaluation_drafts (id, project_id, body) VALUES ('draft', 'p', '{}')")
+        connection.execute("UPDATE evaluations SET draft_id = 'draft' WHERE id = 'e'")
+        with pytest.raises(sqlite3.IntegrityError):  # one evaluation per draft: Start's idempotency key
+            connection.execute("UPDATE evaluations SET draft_id = 'draft' WHERE id = 'orphan'")
+
+    command.downgrade(configuration, "a4c8e1f2b753")
+    assert _counts(database) == before
+    with sqlite3.connect(database) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(datasets)")}
+    assert "evaluation_drafts" not in tables
+    assert not columns & {"kind", "origin"}
+    command.upgrade(configuration, "head")  # and up again
+    assert _counts(database) == before
