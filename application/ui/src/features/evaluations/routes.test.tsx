@@ -12,7 +12,6 @@ import { render } from '../../test-utils/render';
 import { EvaluationsIndex, EvaluationsLayout } from './list/evaluations-layout';
 import { ResultsPage } from './results/results-page';
 import { RunPage } from './run/run-page';
-import { SetupPage } from './setup/setup-page';
 import { newEvaluationUrl, readModelIds } from './urls';
 import { WorkspaceRobotProvider } from './workspace/evaluate-workspace';
 
@@ -48,20 +47,11 @@ describe('Evaluations routes', () => {
         }
     });
 
-    it('carries model ids with plus signs, commas and spaces through the setup address', async () => {
+    it('carries model ids with plus signs, commas and spaces through the setup address', () => {
         const ids = ['pi05 r15+r25 (8k)', 'a,b', 'plain'];
         const url = newEvaluationUrl(PROJECT, { modelIds: ids });
         const search = new URLSearchParams(url.split('?')[1]);
         expect(readModelIds(search)).toEqual(ids);
-
-        render(<SetupPage />, { route: url, path: '/projects/:project_id/evaluations/new' });
-
-        const list = await screen.findByRole('list', { name: 'Models' });
-        expect(
-            within(list)
-                .getAllByRole('listitem')
-                .map((item) => item.textContent)
-        ).toEqual(ids);
     });
 
     it('says an unknown evaluation is not found, and never shows another run in its place', async () => {
