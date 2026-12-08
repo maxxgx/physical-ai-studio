@@ -150,3 +150,29 @@ def test_verified_ids_are_classified_idempotently_and_nothing_is_deleted(databas
     assert _footprint(database) == before
     plan = _run()
     assert all("(no change)" in line for line in plan.output.splitlines() if " rule " in line)
+
+
+def test_a_kept_recording_keeps_its_deleted_owner_on_a_rerun(database: Path) -> None:
+    """Review #14: after Delete → Keep, a Studio-named recording matches rule 2 again; it must keep its tombstone."""
+    kept = str(uuid4())
+    tombstone = {
+        "evaluation_id": "e0000000-0000-0000-0000-00000000dead",
+        "evaluation_started_at": "2026-12-07T21:00:00Z",
+        "scene_set_id": "set-1",
+        "scene_set_name": "Spots",
+        "evaluation_deleted": True,
+    }
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO datasets (id, name, path, project_id, environment_id, default_task, kind, origin) "
+            "VALUES (?, 'Eval · Spots · 2026-12-07 21.00', '/nowhere', ?, 'env', '', 'evaluation', ?)",
+            (kept, PROJECT, json.dumps(tombstone)),
+        )
+    plan = _run()
+    (line,) = [line for line in plan.output.splitlines() if line.startswith(kept)]
+    assert "rule 4  evaluation (no change)" in line and "already evaluation" in line
+    applied = _run("--apply", "--ids", f"{kept},{ORPHAN}")
+    assert applied.exit_code == 0, applied.output
+    kinds = _kinds(database)
+    assert kinds[kept] == ("evaluation", tombstone)  # never reset to an unlinked orphan
+    assert kinds[ORPHAN] == ("evaluation", None)
