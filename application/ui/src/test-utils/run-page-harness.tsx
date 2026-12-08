@@ -197,5 +197,9 @@ export const renderRunPage = ({
             await act(() => queryClient.invalidateQueries());
         },
         evaluation: () => current,
+        /** What the server answers from now on, without telling the page (it reads it again when it does). */
+        serve: (next: SchemaEvaluation) => {
+            current = next;
+        },
     };
 };

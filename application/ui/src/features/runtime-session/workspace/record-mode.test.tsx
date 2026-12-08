@@ -143,6 +143,8 @@ describe('whyNotRecordable', () => {
     const teleop = { type: 'teleop' as const, hz: 30, grace_s: 3 };
     const state = (overrides: Partial<SchemaSessionState>): SchemaSessionState => ({
         session_id: 's',
+        departing: false,
+        environment_generation: 0,
         environment,
         dataset: DATASET,
         control: teleop,

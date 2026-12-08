@@ -42,6 +42,8 @@ export const getMockedSessionState = (overrides: Partial<SchemaSessionState> = {
     model: null,
     autopilot_recording: null,
     takeover: null,
+    departing: false,
+    environment_generation: 0,
     ...overrides,
 });
 

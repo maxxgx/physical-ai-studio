@@ -43,6 +43,9 @@ import { useRunKeys } from './use-run-keys';
 import classes from './run-page.module.css';
 
 /** What Take over now… warns of: the largest jump when the positions compare, else that it is not known. */
+/** Manual takeover refusals that mean: confirm again, on what the readings say now. */
+const ASK_AGAIN = new Set(['takeover_bound_exceeded', 'readings_stale', 'environment_mismatch']);
+
 const RUN_AGAIN = '/api/projects/{project_id}/evaluations/{evaluation_id}/run-again';
 
 /** While the model drives or a start, stop or save is unresolved, the page is guarded: no Results, no ⋮ exits. */
@@ -262,12 +265,23 @@ const StoppingBanner = ({
     leave,
     onEnd,
     isStopping,
+    canResume,
 }: {
     leave: LeaveController;
     onEnd: () => void;
     isStopping: boolean;
+    /** Between trials: a session still latched from a departure can be resumed here. */
+    canResume: boolean;
 }) => (
     <>
+        {canResume && leave.isDeparting && leave.leave === 'idle' && !leave.isStuck && (
+            <div className={classes.banner} data-tone='info' role='status'>
+                <span className={classes.bannerText}>Arm held for leaving</span>
+                <Button variant='secondary' onPress={leave.stay}>
+                    Resume
+                </Button>
+            </div>
+        )}
         {leave.leave === 'leaving' && (
             <div className={classes.banner} data-tone='info' role='status'>
                 Leaving once the arm is held
@@ -339,7 +353,11 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     // A follower-only arm (no leader configured) has nothing to match: its follower reading alone gates Start.
     const hasLeader = state?.environment?.leader_id != null;
     const fresh = readings.freshFor(hasLeader && !isLeaderInControl);
-    const followerKey = `${state?.environment?.environment_id ?? ''}:${state?.environment?.robot_id ?? ''}`;
+    const followerKey = [
+        state?.environment?.environment_id,
+        state?.environment?.robot_id,
+        state?.environment_generation,
+    ].join(':');
     // A real arm starts only on a fresh robot reading: a missing reference pose warns, a missing reading blocks.
     // A leave or Finish early under way starts nothing.
     const armReady = state?.environment != null && (!isRealArm || fresh) && !leave.isDeparting;
@@ -496,6 +514,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                             leave={leave}
                             onEnd={() => setIsEnding(true)}
                             isStopping={run.phase.kind === 'stopping'}
+                            canResume={run.phase.kind === 'between'}
                         />
                     }
                     onRunAgain={() => void onRunAgain()}
@@ -526,12 +545,24 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                         jump={takeoverJump(readings.alignment)}
                         fresh={fresh}
                         followerKey={followerKey}
-                        onTakeOver={() =>
-                            void send({ command: 'set_control', control: { type: 'teleop' } as never }).then((ack) =>
-                                // The arm could not be released to the leader (``release_failed``): said on the step.
-                                setTakeoverError(ack.ok ? null : (ack.error?.message ?? 'The arm was not released'))
-                            )
-                        }
+                        onTakeOver={async (jump) => {
+                            // The bound the operator confirmed, on the robot it was confirmed on: the server grants
+                            // teleop only within it, on fresh readings (a jump it can't measure goes unbounded).
+                            const ack = await send({
+                                command: 'set_control',
+                                control: { type: 'teleop' } as never,
+                                ...(jump === null ? {} : { within_deg: Math.max(1, jump.degrees) }),
+                                environment_generation: state?.environment_generation ?? 0,
+                            });
+                            const code = ack.error?.error_code ?? null;
+                            // The arm could not be released to the leader (``release_failed``): said on the step.
+                            setTakeoverError(
+                                ack.ok || code === 'session_departing' || (code !== null && ASK_AGAIN.has(code))
+                                    ? null
+                                    : (ack.error?.message ?? 'The arm was not released')
+                            );
+                            return ack.ok ? 'done' : code !== null && ASK_AGAIN.has(code) ? 'ask-again' : 'done';
+                        }}
                     />
                 )}
             </DialogContainer>

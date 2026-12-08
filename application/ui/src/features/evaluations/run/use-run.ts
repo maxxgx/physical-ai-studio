@@ -190,6 +190,8 @@ export const useRun = (evaluation: SchemaEvaluation) => {
                     code !== 'start_expired' &&
                     code !== 'start_cancelled' &&
                     code !== 'hold_unconfirmed' &&
+                    // The session departs (a leave or Finish is holding the arm): Start stays off until Resume.
+                    code !== 'session_departing' &&
                     stopping.current === null
                 ) {
                     // An expired or cancelled Start (a stop won) is back to Ready, unscored, with nothing to say; one
@@ -274,14 +276,33 @@ export const useRun = (evaluation: SchemaEvaluation) => {
               : attempt >= 1
                 ? { attempt }
                 : null;
-        return stop(
-            () =>
-                body === null
-                    ? Promise.reject(new Error('No Start or attempt to name'))
-                    : abort.mutateAsync({ params: path(index), body }),
-            index,
-            attempt
-        );
+        const send = async () => {
+            if (body === null) {
+                throw new Error('No Start or attempt to name');
+            }
+            try {
+                await abort.mutateAsync({ params: path(index), body });
+            } catch (error) {
+                if (errorCode(error) !== 'start_mismatch') {
+                    throw error;
+                }
+                // Our id is not the Start that runs this trial: read live again, and stop the one the server names.
+                ourStart.current = null;
+                const fresh = await queryClient.fetchQuery({
+                    ...$api.queryOptions('get', EVALUATION, { params: { path: { project_id, evaluation_id } } }),
+                    staleTime: 0,
+                });
+                const now = fresh.live?.index === index ? fresh.live : null;
+                if (now === null || now.attempt < 1) {
+                    return;
+                }
+                await abort.mutateAsync({
+                    params: path(index),
+                    body: { attempt: now.attempt, session_id: now.session_id },
+                });
+            }
+        };
+        return stop(send, index, attempt);
     };
 
     const toggleLabel = (label_id: string, on: boolean) => {

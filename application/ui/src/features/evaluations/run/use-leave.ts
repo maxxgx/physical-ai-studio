@@ -73,7 +73,9 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
      * Departing (a leave or Finish early under way): nothing may start or hand the arm to the leader, from before the
      * hold is sent until the page goes or the operator chooses to stay.
      */
-    const [isDeparting, setIsDeparting] = useState(false);
+    const [isDepartingHere, setIsDeparting] = useState(false);
+    /** This page's departure, or the server's latch (``SessionState.departing``) from one before. */
+    const isDeparting = isDepartingHere || state?.departing === true;
     /** Free to go now without asking any session: none could drive the arm, and nothing is live. */
     const isFree = !isConnected && !isLost && evaluation.live == null && atRest;
     const isBusy = !isFree || leave.state === 'leaving' || leave.state === 'ending';
@@ -184,8 +186,12 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         }
     };
 
-    /** Stay after a hold that was not confirmed: the explicit resume (Start and takeover come back). */
+    /**
+     * Stay (after a hold that was not confirmed) or Resume (the session is still latched from a departure): the
+     * explicit return to driving. The server's latch clears on ``resume_control``; Start and takeover come back.
+     */
     const stay = () => {
+        void send({ command: 'resume_control' });
         setIsDeparting(false);
         setRelease('idle');
         keepRunning();

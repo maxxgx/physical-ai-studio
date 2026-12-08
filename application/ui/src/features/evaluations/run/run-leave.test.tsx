@@ -461,4 +461,103 @@ describe('Leaving the run page', () => {
             })
         );
     });
+
+    it('Stay after an unconfirmed hold resumes control on the server, and Start comes back', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(SCORED('2026-12-08T10:00:00Z'), false),
+            state: { ...teleopState(), control: null, takeover: null },
+            simulated: true,
+            ackCommand: (command) =>
+                command.command === 'release_and_hold'
+                    ? {
+                          type: 'ack',
+                          request_id: 'r',
+                          ok: false,
+                          error: { message: 'No', error_code: 'hold_unconfirmed' },
+                      }
+                    : defaultAck(command),
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await userEvent.click(screen.getByRole('button', { name: 'Back' }));
+        await userEvent.click(await screen.findByRole('button', { name: 'Stay' }));
+
+        expect(view.session.sent).toContainEqual({ command: 'resume_control' });
+        await waitFor(async () => expect(await screen.findByRole('button', { name: /^Start trial 02/ })).toBeEnabled());
+    });
+
+    it("keeps Start off while the server's session departs, until Resume", async () => {
+        const departed = { ...teleopState(), control: null, takeover: null, departing: true };
+        const view = renderRunPage({
+            evaluation: evaluationWith(SCORED('2026-12-08T10:00:00Z'), false),
+            state: departed,
+            simulated: true,
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        expect(await screen.findByRole('button', { name: /^Start trial 02/ })).toBeDisabled();
+
+        await userEvent.click(screen.getByRole('button', { name: 'Resume' }));
+        expect(view.session.sent).toContainEqual({ command: 'resume_control' });
+        act(() => view.session.setState({ ...departed, departing: false }));
+        await waitFor(async () => expect(await screen.findByRole('button', { name: /^Start trial 02/ })).toBeEnabled());
+    });
+
+    it('takes a Start refused with session_departing quietly', async () => {
+        renderRunPage({
+            evaluation: evaluationWith({ status: 'pending', attempt: 0 }, false),
+            state: state(),
+            simulated: true,
+            answers: { start: () => apiError(409, 'session_departing', 'The session is departing') },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await userEvent.click(await screen.findByRole('button', { name: /^Start trial 01/ }));
+        expect(await screen.findByRole('heading', { name: 'Prepare trial 01' })).toBeInTheDocument();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('on start_mismatch, reads live again and stops the trial the server names', async () => {
+        const held = gate();
+        let aborts = 0;
+        const view = renderRunPage({
+            evaluation: evaluationWith({ status: 'pending', attempt: 0 }, false),
+            state: state(),
+            simulated: true,
+            answers: {
+                start: async () => {
+                    await held.promise;
+                    return apiError(409, 'start_cancelled');
+                },
+                abort: () => {
+                    aborts += 1;
+                    if (aborts > 1) {
+                        return undefined;
+                    }
+                    // Another session's Start runs this trial: our id is not it.
+                    view.serve(
+                        getMockedEvaluation({
+                            ...evaluationWith(RUNNING, false),
+                            live: getMockedLiveTrial({
+                                index: 0,
+                                phase: 'running',
+                                attempt: 1,
+                                session_id: 'session-2',
+                            }),
+                        })
+                    );
+                    return apiError(409, 'start_mismatch');
+                },
+            },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await userEvent.click(await screen.findByRole('button', { name: /^Start trial 01/ }));
+        expect(await screen.findByText('Starting…')).toBeInTheDocument();
+        await userEvent.keyboard('{Escape}');
+
+        await waitFor(() => expect(aborts).toBe(2));
+        expect(view.requests.filter(({ path }) => path === 'abort 0').map(({ body }) => body)).toEqual([
+            { request_id: expect.any(String), session_id: 'session-1' },
+            { attempt: 1, session_id: 'session-2' },
+        ]);
+        await act(async () => held.release());
+    });
 });

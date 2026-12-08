@@ -29,6 +29,7 @@ import {
     SchemaObservationMessage,
     SchemaReleaseAndHoldCommand,
     SchemaReloadEnvironmentCommand,
+    SchemaResumeControlCommand,
     SchemaSaveEpisodeCommand,
     SchemaSessionState,
     SchemaSetControlCommand,
@@ -67,7 +68,8 @@ type Command =
     | Omit<SchemaStopAutopilotRecordingCommand, 'request_id'>
     | Omit<SchemaTakeOverWhenAlignedCommand, 'request_id'>
     | Omit<SchemaCancelTakeoverCommand, 'request_id'>
-    | Omit<SchemaReleaseAndHoldCommand, 'request_id'>;
+    | Omit<SchemaReleaseAndHoldCommand, 'request_id'>
+    | Omit<SchemaResumeControlCommand, 'request_id'>;
 
 /** A model export to load: which model, and the backend and device it runs on. */
 export type SessionModelToLoad = Omit<SchemaLoadModelCommand, 'request_id' | 'command'>;

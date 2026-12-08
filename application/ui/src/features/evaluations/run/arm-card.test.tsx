@@ -158,7 +158,12 @@ describe('Real arm between trials', () => {
         await userEvent.click(
             within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Take over' })
         );
-        expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
+        expect(view.session.sent).toContainEqual({
+            command: 'set_control',
+            control: { type: 'teleop' },
+            within_deg: 14,
+            environment_generation: 0,
+        });
     });
 
     it('keeps the jump live in Take over now…, and asks again when it grows past what was shown', async () => {
@@ -175,7 +180,42 @@ describe('Real arm between trials', () => {
         expect(view.session.sent.some(({ command }) => command === 'set_control')).toBe(false);
 
         await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
-        expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
+        // The bound the operator confirmed, and the robot it was confirmed on: the server enforces both.
+        expect(view.session.sent).toContainEqual({
+            command: 'set_control',
+            control: { type: 'teleop' },
+            within_deg: 9,
+            environment_generation: 0,
+        });
+    });
+
+    it('asks again with the new number when the server finds the jump past the bound (takeover_bound_exceeded)', async () => {
+        let refusals = 0;
+        const view = render(START, null, (command) =>
+            command.command === 'set_control' && refusals++ === 0
+                ? {
+                      type: 'ack',
+                      request_id: 'r',
+                      ok: false,
+                      error: { message: 'Past the bound', error_code: 'takeover_bound_exceeded' },
+                  }
+                : defaultAck(command)
+        );
+        view.publish({}, { shoulder_lift: 4 });
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        const dialog = await screen.findByRole('alertdialog');
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
+
+        // The leader moved before the grant: the dialog stays, with the number now, and asks again.
+        view.publish({}, { shoulder_lift: 7 });
+        await userEvent.click(await within(dialog).findByRole('button', { name: 'Check again' }));
+        expect(dialog).toHaveTextContent('The arm jumps up to 7° (shoulder)');
+        expect(screen.queryByRole('alert')).toBeNull();
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
+        await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+        expect(view.session.sent.filter(({ command }) => command === 'set_control').at(-1)).toMatchObject({
+            within_deg: 7,
+        });
     });
 
     it('refuses Take over while the readings are stale, and asks again when the follower changes', async () => {
@@ -380,7 +420,12 @@ describe('Real arm between trials', () => {
         expect(dialog).toHaveTextContent('The arm jumps to the leader’s pose, however far');
         expect(dialog).not.toHaveTextContent('°');
         await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
-        expect(view.session.sent).toContainEqual({ command: 'set_control', control: { type: 'teleop' } });
+        // No measured jump, so no bound: only the robot it was confirmed on.
+        expect(view.session.sent).toContainEqual({
+            command: 'set_control',
+            control: { type: 'teleop' },
+            environment_generation: 0,
+        });
         expect(view.session.sent.some(({ command }) => command === 'take_over_when_aligned')).toBe(false);
     });
 });

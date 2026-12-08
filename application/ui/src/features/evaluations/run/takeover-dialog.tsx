@@ -16,7 +16,8 @@ interface TakeoverDialogProps {
     fresh: boolean;
     /** Which follower the readings are of: another one asks again. */
     followerKey: string;
-    onTakeOver: () => void;
+    /** Take over within the confirmed jump: ``ask-again`` when the server refused it on what it measured. */
+    onTakeOver: (jump: Jump | null) => Promise<'done' | 'ask-again'>;
 }
 
 /**
@@ -26,8 +27,11 @@ interface TakeoverDialogProps {
 export const TakeoverDialog = ({ jump, fresh, followerKey, onTakeOver }: TakeoverDialogProps) => {
     const { dismiss } = useDialogContainer();
     const [shown, setShown] = useState({ jump, followerKey });
+    /** The server refused the last Take over on its own measurement: confirm again. */
+    const [isRefused, setIsRefused] = useState(false);
+    const [isSending, setIsSending] = useState(false);
     const grew = shown.jump !== null && (jump === null || jump.degrees > shown.jump.degrees);
-    const asksAgain = followerKey !== shown.followerKey || grew;
+    const asksAgain = isRefused || followerKey !== shown.followerKey || grew;
     return (
         <Dialog role='alertdialog' size='S'>
             <Heading>Take over now?</Heading>
@@ -38,16 +42,30 @@ export const TakeoverDialog = ({ jump, fresh, followerKey, onTakeOver }: Takeove
                     Cancel
                 </Button>
                 {asksAgain ? (
-                    <Button variant='accent' isDisabled={!fresh} onPress={() => setShown({ jump, followerKey })}>
+                    <Button
+                        variant='accent'
+                        isDisabled={!fresh}
+                        onPress={() => {
+                            setShown({ jump, followerKey });
+                            setIsRefused(false);
+                        }}
+                    >
                         Check again
                     </Button>
                 ) : (
                     <Button
                         variant='accent'
-                        isDisabled={!fresh}
+                        isDisabled={!fresh || isSending}
                         onPress={() => {
-                            onTakeOver();
-                            dismiss();
+                            setIsSending(true);
+                            void onTakeOver(shown.jump).then((outcome) => {
+                                setIsSending(false);
+                                if (outcome === 'ask-again') {
+                                    setIsRefused(true);
+                                } else {
+                                    dismiss();
+                                }
+                            });
                         }}
                     >
                         Take over
