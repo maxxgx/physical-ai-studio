@@ -165,11 +165,14 @@ def test_drafts(spec) -> None:
         "project_id",
         "body",
         "submitted_evaluation_id",
+        "body_hash",
         "problems",
         "created_at",
         "updated_at",
     }
     assert set(_props(spec, "DraftProblem")) == {"field", "code", "message"}
+    assert "body_hash" in _props(spec, "EvaluationDraft")  # r2 #12: Start names the body it saw
+    assert set(_props(spec, "DraftStart")) == {"body_hash"}
     assert {"no_models", "too_many_models", "no_scenes", "no_environment", "model_export_missing"} <= _enum(
         _props(spec, "DraftProblem")["code"]
     )
@@ -211,10 +214,12 @@ def test_trial_fields(spec) -> None:
     assert _ref(trial["start_pose_offset"]) == "PoseOffset"
     assert set(_props(spec, "PoseOffset")) == {"unit", "max", "worst", "joints"}
     assert set(_props(spec, "TrialRuntime")) == {"backend", "variant", "device_requested", "device_resolved"}
-    assert set(_props(spec, "TrialStart")) == {"session_id", "attempt"}
-    assert set(_schema(spec, "TrialStart")["required"]) == {"session_id", "attempt"}
+    # r2: a client-made Start request id and the Prepare's token (review r2 #1, #11).
+    assert set(_props(spec, "TrialStart")) == {"session_id", "attempt", "request_id", "prepare_token"}
+    assert set(_schema(spec, "TrialStart")["required"]) == {"session_id", "request_id", "prepare_token"}
+    assert set(_props(spec, "TrialAttempt")) == {"attempt", "request_id", "session_id"}
     assert set(_props(spec, "TrialPrepare")) == {"session_id"}
-    assert set(_props(spec, "PreparedTrial")) == {"trial", "model"}
+    assert set(_props(spec, "PreparedTrial")) == {"trial", "model", "prepare_token"}
     assert _enum(_props(spec, "StartFailed")["half"]) == {"episode", "control"}
 
 
@@ -268,6 +273,8 @@ def test_takeover_commands_are_client_commands(spec) -> None:
     assert take["within_deg"]["default"] == 3
     assert take["within_deg"]["maximum"] == 3  # the server never engages wider (review #12)
     assert _enum(_props(spec, "CancelTakeoverCommand")["command"]) == {"cancel_takeover"}
+    # One operation for leaving between trials: disarm, unload any control, hold with a receipt (r2 #7).
+    assert _enum(_props(spec, "ReleaseAndHoldCommand")["command"]) == {"release_and_hold"}
     assert "evaluation_id" in _props(spec, "LoadDatasetCommand")
 
 

@@ -215,6 +215,16 @@ class Recording:
                 "Add a camera to the environment first.",
                 error_code="no_cameras",
             )
+        others = [session for session in _OPEN.get(self.dataset.id, ()) if session != self._session_id]
+        if self.dataset.kind == "evaluation" and others:
+            # One writer per evaluation recording, from opening until its copy-back is done: two sessions would
+            # each copy back their own cache over the whole dataset, and the last close would erase the other's
+            # (scored) episodes.
+            raise RuntimeSessionCommandError(
+                f"{self.dataset.name!r} is being recorded in another session; close that session (or wait until it "
+                "has copied its episodes back), then prepare again.",
+                error_code="recording_in_use",
+            )
         async with AsyncExitStack() as stack:
             _OPEN.setdefault(self.dataset.id, []).append(self._session_id)
             # Registered first, so it runs last: after the worker has stopped and copied back.

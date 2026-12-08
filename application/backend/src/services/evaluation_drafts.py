@@ -8,6 +8,8 @@ transaction: the repositories commit eagerly, so this writes ORM rows itself and
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
@@ -73,6 +75,11 @@ def _consumed(evaluation_id: str) -> EvaluationError:
     )
 
 
+def body_hash(body: object) -> str:
+    """A stable hash of a stored draft body (keys sorted), as clients acknowledge it."""
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _problem(field: str, code: str, message: str) -> DraftProblem:
     return DraftProblem(field=field, code=code, message=message)  # type: ignore[arg-type]
 
@@ -124,6 +131,7 @@ class EvaluationDraftService:
             project_id=UUID(row.project_id),
             body=body,
             submitted_evaluation_id=UUID(row.submitted_evaluation_id) if row.submitted_evaluation_id else None,
+            body_hash=body_hash(row.body),
             problems=problems,
             created_at=row.created_at,
             updated_at=row.updated_at,
@@ -270,7 +278,7 @@ class EvaluationDraftService:
             return None
         return await EvaluationService(self.session).get_evaluation(project_id, UUID(evaluation_id))
 
-    async def start(self, project_id: UUID, draft_id: UUID) -> tuple[Evaluation, bool]:
+    async def start(self, project_id: UUID, draft_id: UUID, acknowledged: str | None = None) -> tuple[Evaluation, bool]:
         """Make the draft's recording and evaluation, in one transaction; the evaluation already made if any.
 
         Returns:
@@ -287,6 +295,13 @@ class EvaluationDraftService:
             return started, False
         if row.submitted_evaluation_id:
             raise _consumed(row.submitted_evaluation_id)
+        if acknowledged is not None and acknowledged != body_hash(row.body):
+            raise EvaluationError(
+                "This setup was changed since you last saw it (another tab?); review it, then start.",
+                error_code="draft_changed",
+                details={"body_hash": body_hash(row.body)},
+            )
+        seen_at = row.updated_at
         body = EvaluationDraftBody.model_validate(row.body)
         problems = await self.problems(project_id, body)
         if problems:
@@ -362,7 +377,11 @@ class EvaluationDraftService:
             # Consumed once and for good: only a draft no Start has consumed takes this evaluation.
             consumed = await self.session.execute(
                 update(EvaluationDraftDB)
-                .where(EvaluationDraftDB.id == str(draft_id), EvaluationDraftDB.submitted_evaluation_id.is_(None))
+                .where(
+                    EvaluationDraftDB.id == str(draft_id),
+                    EvaluationDraftDB.submitted_evaluation_id.is_(None),
+                    EvaluationDraftDB.updated_at == seen_at,  # the body checked is the body started
+                )
                 .values(submitted_evaluation_id=str(evaluation_id), updated_at=stamp)
                 .execution_options(synchronize_session=False)
             )

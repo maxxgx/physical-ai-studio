@@ -227,6 +227,14 @@ class _Worker[C](ABC):
                 self._kill()
 
 
+class WorkerExitUnconfirmedError(RuntimeError):
+    """A worker was asked to stop and killed, and is still there: its exit is not verified."""
+
+    def __init__(self, worker: object) -> None:
+        super().__init__(f"{getattr(worker, 'name', worker)} has not exited")
+        self.worker = worker
+
+
 class ThreadWorker[C](threading.Thread, _Worker[C], ABC):
     """A worker on its own thread, for work that releases the GIL or is light.
 
@@ -314,3 +322,7 @@ class ProcessWorker[C](mp.Process, _Worker[C], ABC):
         logger.warning("Killing worker {}", self.name)
         self.kill()
         self.join(timeout=1.0)
+        if self.is_alive():
+            # A timed join is no proof: the process is still there (stuck in the kernel, say).
+            logger.error("Worker {} is still alive after it was killed", self.name)
+            raise WorkerExitUnconfirmedError(self)

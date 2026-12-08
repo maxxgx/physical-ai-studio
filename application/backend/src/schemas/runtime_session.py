@@ -245,6 +245,17 @@ class TakeOverWhenAlignedCommand(BaseModel):
     within_deg: float = Field(3, gt=0, le=3, description="At most 3 degrees: the server never engages wider")
 
 
+class ReleaseAndHoldCommand(BaseModel):
+    """Take the follower from whatever drives it (teleop too), disarm a takeover, and hold it.
+
+    The ack's ``result`` is ``{held_at}``, and only once the robot worker confirms the hold is applied (fresh,
+    settled measurements, no gaps); otherwise the ack is ``hold_unconfirmed``. Never waits behind dataset work.
+    """
+
+    command: Literal["release_and_hold"] = "release_and_hold"
+    request_id: str
+
+
 class CancelTakeoverCommand(BaseModel):
     """Disarm ``take_over_when_aligned``; the follower stays held."""
 
@@ -267,7 +278,8 @@ RuntimeSessionCommand = Annotated[
     | StartAutopilotRecordingCommand
     | StopAutopilotRecordingCommand
     | TakeOverWhenAlignedCommand
-    | CancelTakeoverCommand,
+    | CancelTakeoverCommand
+    | ReleaseAndHoldCommand,
     Field(discriminator="command"),
 ]
 

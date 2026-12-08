@@ -518,14 +518,27 @@ class PreparedTrial(BaseModel):
 
     trial: EvaluationTrial
     model: SessionModel
+    prepare_token: str
+    """Start must send it back. It binds the follower, the environment load, the session, the model and the
+    recording this Prepare checked; any reload (in place too) makes it stale (``409 model_not_ready``)."""
+
+
+StartRequestId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{8,48}$")]
 
 
 class TrialStart(BaseModel):
     session_id: str = Field(description="The live runtime session to run the trial in")
     attempt: Annotated[
-        int,
+        int | None,
         Field(ge=0, description="The trial's ``attempt`` as the client read it; refused (``stale_attempt``) if not"),
-    ]
+    ] = None
+    request_id: StartRequestId = Field(
+        description=(
+            "A new id the client makes for this Start before sending it, and keeps: an abort naming it wins even "
+            "if it arrives first. One per Start; a retry is a new id."
+        )
+    )
+    prepare_token: str = Field(description="From the trial's Prepare (``PreparedTrial.prepare_token``)")
 
 
 class TrialScore(BaseModel):
@@ -554,11 +567,23 @@ class TrialScore(BaseModel):
 
 
 class TrialAttempt(BaseModel):
-    """Which attempt an Abort or a retry is for: refused once the trial is scored or another attempt started."""
+    """Which attempt an Abort or a retry is for: refused once the trial is scored or another attempt started.
+
+    An Abort may name the Start instead (``request_id``): it then wins over that Start wherever it is, and holds
+    ``session_id``'s follower if the Start never handed over.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    attempt: Annotated[int, Field(ge=1)]
+    attempt: Annotated[int | None, Field(ge=1)] = None
+    request_id: StartRequestId | None = None
+    session_id: str | None = None
+
+    @model_validator(mode="after")
+    def _names_something(self) -> TrialAttempt:
+        if self.attempt is None and self.request_id is None:
+            raise ValueError("Send the attempt, or the Start's request_id")
+        return self
 
 
 class TrialAnnotation(BaseModel):

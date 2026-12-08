@@ -39,6 +39,11 @@ class LeaderMonitor:
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    @property
+    def read_at(self) -> float | None:
+        """When the latest reading was taken (monotonic, the driver's own stamp)."""
+        return self._read_at
+
     def reading(self) -> tuple[dict[str, float] | None, float | None]:
         """The latest reading and its age in seconds; ``(None, None)`` before the first."""
         if self._latest is None or self._read_at is None:

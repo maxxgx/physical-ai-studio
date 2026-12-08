@@ -106,3 +106,32 @@ async def test_a_hold_is_confirmed_only_after_a_streak_longer_than_a_drivers_cac
     started = time.monotonic()
     await asyncio.wait_for(session.hold(), 10)
     assert time.monotonic() - started >= HOLD_CONFIRM_S
+
+
+async def test_stop_latches_the_arm_before_waiting_for_the_session(session) -> None:
+    """Review r2 #10: a dataset operation owns the session lock (or a control join is slow); the arm must stop at
+    once, not after."""
+    await session.load_environment(make_environment(leader=False))
+    await _until(lambda: session.store.read(STATE) is not None)
+    taken, release = asyncio.Event(), asyncio.Event()
+
+    async def busy() -> None:
+        async with session._lock:
+            taken.set()
+            await release.wait()
+
+    hog = asyncio.create_task(busy())
+    await taken.wait()
+    before = _follower(session)
+    holding = asyncio.create_task(session.hold())
+    await asyncio.sleep(0.3)
+    # The trajectory a control had published goes on being written; the latched worker ignores it.
+    session.store.write(ACTION, before + 30.0, timestamp=time.monotonic())
+    await asyncio.sleep(0.6)
+    assert np.allclose(_follower(session), before, atol=1e-6)
+    assert not holding.done()  # the receipt still waits for the session's own work
+    release.set()
+    await hog
+    held = await asyncio.wait_for(holding, 10)
+    assert held.held_at is not None
+    assert np.allclose(_follower(session), before, atol=1e-6)

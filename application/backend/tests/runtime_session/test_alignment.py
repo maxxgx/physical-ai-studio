@@ -148,3 +148,14 @@ def test_openarm_reports_seven_arm_joints_and_a_gripper_in_degrees() -> None:
     assert compare(joint_units("OpenArm_Follower", names), follower, 0.05, follower, 0.05).comparable
     # An unverified type stays unknown: never guessed.
     assert {joint.unit for joint in joint_units("SomeArm_Follower", names)} == {"unknown"}
+
+
+def test_the_dwell_needs_distinct_advancing_samples() -> None:
+    """Review r2 #5: polling one unchanged sample for 301 ms engaged."""
+    gate = TakeoverGate(within_deg=3.0)
+    aligned = _at(1.0)
+    for step in range(40):  # the same follower and leader samples, read again and again
+        assert gate.step(aligned, now=step * 0.01, stamps=(5.0, 5.0)) == "wait"
+    fresh = TakeoverGate(within_deg=3.0)
+    decisions = [fresh.step(aligned, now=t * 0.05, stamps=(10 + t * 0.05, 10 + t * 0.05)) for t in range(10)]
+    assert decisions[-1] == "engage"

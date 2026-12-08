@@ -101,9 +101,20 @@ class EvaluationDraft(BaseModel):
     body: EvaluationDraftBody
     submitted_evaluation_id: UUID | None = None
     """Set once started: the draft is then read-only."""
+    body_hash: str = ""
+    """Of the body as saved: Start must send the hash of the body the client last saw acknowledged
+    (``DraftStart``), so a body saved meanwhile (another tab) is never started unseen."""
     problems: list[DraftProblem] = Field(default_factory=list)
     created_at: UTCDatetime | None = None
     updated_at: UTCDatetime | None = None
+
+
+class DraftStart(BaseModel):
+    """What Start of a draft names: the body it acknowledged."""
+
+    body_hash: str = Field(
+        description="``EvaluationDraft.body_hash`` of the save the client last saw; else 409 ``draft_changed``"
+    )
 
 
 class SceneSetChange(BaseModel):

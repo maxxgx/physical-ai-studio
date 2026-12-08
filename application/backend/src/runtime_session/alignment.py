@@ -23,6 +23,9 @@ FRESH_S = 0.5
 MAX_AUTO_DEG = 3.0
 """The widest threshold an automatic takeover may use, whatever a client asks for."""
 
+ENGAGE_MIN_SAMPLES = 3
+"""Distinct, advancing follower and leader samples the dwell must see."""
+
 ENGAGE_AFTER_S = 0.3
 """Every arm joint must stay within the threshold this long, on fresh readings, before the leader takes over."""
 
@@ -145,6 +148,8 @@ class TakeoverGate:
 
     within_deg: float
     _within_since: float | None = None
+    _counted: int = 0
+    _last_stamps: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         self.within_deg = min(self.within_deg, MAX_AUTO_DEG)
@@ -152,9 +157,16 @@ class TakeoverGate:
     def restart(self) -> None:
         """Count the dwell again from the next reading (continuity was lost)."""
         self._within_since = None
+        self._counted = 0
 
-    def step(self, alignment: Alignment | None, now: float | None = None) -> str:
-        """``wait``, ``engage`` or ``disarm`` (with the reason: ``readings_stale``, ``not_comparable``)."""
+    def step(
+        self, alignment: Alignment | None, now: float | None = None, stamps: tuple[float, float] | None = None
+    ) -> str:
+        """``wait``, ``engage`` or ``disarm`` (with the reason: ``readings_stale``, ``not_comparable``).
+
+        With ``stamps`` (when the follower and the leader readings were taken), a reading counts towards the dwell
+        only if both advanced since the last one counted: re-reading one unchanged sample never engages.
+        """
         now = time.monotonic() if now is None else now
         if alignment is None or not alignment.fresh:
             return "disarm:readings_stale"
@@ -166,8 +178,15 @@ class TakeoverGate:
             or alignment.max_arm > self.within_deg
             or any(row.role == "arm" and not row.within for row in alignment.joints)
         ):
-            self._within_since = None
+            self.restart()
             return "wait"
+        if stamps is not None:
+            last = self._last_stamps
+            if last is not None and (stamps[0] <= last[0] or stamps[1] <= last[1]):
+                return "wait"  # the same samples again: no evidence the arm and leader stayed together
+            self._last_stamps = stamps
+        self._counted += 1
         if self._within_since is None:
             self._within_since = now
-        return "engage" if now - self._within_since >= ENGAGE_AFTER_S else "wait"
+        enough = stamps is None or self._counted >= ENGAGE_MIN_SAMPLES
+        return "engage" if now - self._within_since >= ENGAGE_AFTER_S and enough else "wait"
