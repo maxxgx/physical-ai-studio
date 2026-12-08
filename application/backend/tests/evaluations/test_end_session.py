@@ -92,3 +92,46 @@ async def test_a_worker_that_never_exits_is_504_not_a_false_success(session, reg
     ended = await end_runtime_session(session.id, registry) if registry.get(session.id) else None
     await asyncio.wait_for(session.finished.wait(), 10)
     assert ended is None or ended.ended_at is not None
+
+
+async def test_end_session_never_reports_success_while_a_robot_worker_is_still_exiting(
+    session, registry, db_factory, seeded, monkeypatch
+) -> None:
+    """Review #4: the socket's teardown is mid-way (the follower still disconnecting); End session must not answer
+    200 until that worker has exited, and the follower goes before the dataset's copy-back."""
+    from runtime_session.dataset import Recording
+    from runtime_session.environment import Environment
+
+    from .test_runner import _dataset
+
+    order: list[str] = []
+    release = asyncio.Event()
+    environment_exit, recording_exit = Environment.__aexit__, Recording.__aexit__
+
+    async def slow_environment(self, *exc):
+        order.append("environment")
+        await release.wait()  # the robot worker parks the arm, slowly
+        await environment_exit(self, *exc)
+
+    async def recording(self, *exc):
+        order.append("dataset")
+        await recording_exit(self, *exc)
+
+    monkeypatch.setattr(Environment, "__aexit__", slow_environment)
+    monkeypatch.setattr(Recording, "__aexit__", recording)
+    monkeypatch.setattr(runtime_sessions, "END_WITHIN_S", 0.5)
+    # Patched before loading: an exit stack keeps the exit it saw at entry.
+    await session.load_environment(make_environment())
+    await session.load_dataset(_dataset(seeded))
+
+    closing = asyncio.create_task(session.stop())  # the page went away: the normal teardown starts
+    await _until(lambda: bool(order), within=20)
+    assert order == ["environment"], order
+    with pytest.raises(StudioError) as refused:
+        await end_runtime_session(session.id, registry)
+    assert (refused.value.http_status, refused.value.error_code) == (504, "teardown_unconfirmed")
+    assert not session.finished.is_set()
+    release.set()
+    await asyncio.wait_for(closing, 30)
+    assert session.finished.is_set()
+    assert order == ["environment", "dataset"]  # the follower is secured before the copy-back
