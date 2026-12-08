@@ -17,7 +17,7 @@ from api.dependencies import (
     get_episode_thumbnail_service,
 )
 from api.utils import safe_archive_name
-from exceptions import InvalidResourceError, ResourceInUseError, ResourceType
+from exceptions import EvaluationError, InvalidResourceError, ResourceInUseError, ResourceType
 from internal_datasets.episode_kinds import EpisodeKindsUnreadableError
 from internal_datasets.lerobot.lerobot_dataset import InternalLeRobotDataset
 from internal_datasets.mutations.delete_episode_mutation import DeleteEpisodesMutation
@@ -26,6 +26,7 @@ from internal_datasets.utils import get_internal_read_dataset
 from runtime_session.dataset import editing, is_being_edited
 from schemas import Dataset, Episode, EpisodeInfo
 from services import DatasetDownloadService, DatasetService, EpisodeThumbnailService
+from services.evaluation_recordings import check_writable
 
 router = APIRouter(prefix="/api/dataset", tags=["Dataset"])
 
@@ -74,8 +75,9 @@ async def update_episode_task(
     dataset_service: Annotated[DatasetService, Depends(get_dataset_service)],
     registry: RuntimeSessionRegistryDep,
 ) -> Episode:
-    """Change the task an episode was recorded with."""
+    """Change the task an episode was recorded with. Refused (409) for an evaluation's recordings."""
     dataset = await dataset_service.get_dataset_by_id(dataset_id)
+    check_writable(dataset)
     if (holder := registry.holder_of_dataset(dataset.id)) is not None:
         # The session records into a copy of the dataset and copies it back when it unloads, undoing the edit.
         raise ResourceInUseError(
@@ -150,8 +152,9 @@ async def delete_episodes_of_dataset(
     episode_indices: list[int],
     dataset_service: Annotated[DatasetService, Depends(get_dataset_service)],
 ) -> list[Episode]:
-    """Get dataset episodes of dataset by id."""
+    """Delete episodes of a dataset. Refused (409) for an evaluation's recordings."""
     dataset = await dataset_service.get_dataset_by_id(dataset_id)
+    check_writable(dataset)
     dataset_client = get_internal_read_dataset(dataset)
     mutation = DeleteEpisodesMutation(dataset_client)
     try:
@@ -221,8 +224,14 @@ async def dataset_download_endpoint(
 async def create_dataset(
     dataset: Dataset, dataset_service: Annotated[DatasetService, Depends(get_dataset_service)]
 ) -> Dataset:
-    """Create a new dataset."""
-    return await dataset_service.create_dataset(dataset)
+    """Create a new dataset of training data; evaluation recordings are made only by starting an evaluation."""
+    if dataset.kind != "training":
+        raise EvaluationError(
+            "Only training datasets are created here; an evaluation makes its own recordings.",
+            error_code="kind_not_allowed",
+            http_status=400,
+        )
+    return await dataset_service.create_dataset(dataset.model_copy(update={"origin": None}))
 
 
 class DatasetNameUpdate(BaseModel):
@@ -235,7 +244,7 @@ async def update_dataset_name(
     payload: DatasetNameUpdate,
     dataset_service: Annotated[DatasetService, Depends(get_dataset_service)],
 ) -> Dataset:
-    """Update dataset name by id."""
+    """Update dataset name by id. Refused (409) for an evaluation's recordings."""
     return await dataset_service.update_dataset_name(dataset_id=dataset_id, name=payload.name)
 
 
@@ -245,5 +254,5 @@ async def delete_dataset(
     dataset_service: Annotated[DatasetService, Depends(get_dataset_service)],
     remove_files: bool = False,
 ) -> None:
-    """Delete dataset by id and optionally remove dataset files."""
+    """Delete dataset by id and optionally remove dataset files. An evaluation's recordings are kept (409)."""
     await dataset_service.delete_dataset(dataset_id=dataset_id, remove_files=remove_files)

@@ -44,6 +44,7 @@ from schemas.evaluation import (
     TrialScore,
     normal_label_name,
 )
+from services.evaluation_recordings import EvaluationRecordingService
 from services.evaluation_results import evaluation_results
 from services.evaluation_schedule import build_schedule
 from settings import get_settings
@@ -312,10 +313,11 @@ class EvaluationService:
         return await self.get_evaluation(project_id, evaluation_id)
 
     async def delete_evaluation(self, project_id: UUID, evaluation_id: UUID) -> None:
-        """Delete the evaluation and its trials; their episodes stay in the dataset."""
+        """Delete the evaluation and its trials; its recordings are kept, marked as from a deleted evaluation."""
         evaluation = await self.get_evaluation(project_id, evaluation_id)
         if any(trial.status == "running" for trial in evaluation.trials):
             raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
+        await EvaluationRecordingService(self.session).keep_for_deleted(evaluation_id)
         await self._evaluations(project_id).delete_by_id(evaluation_id)
         await self._collect_photos(project_id, released=_photos(evaluation.scenes))
 

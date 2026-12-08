@@ -323,7 +323,7 @@ class RuntimeSession:
             ),
             "load_dataset": (
                 LoadDatasetCommand,
-                lambda command: self._load_dataset_by_id(command.dataset_id, command.fps),
+                lambda command: self._load_dataset_by_id(command.dataset_id, command.fps, command.evaluation_id),
             ),
             "load_model": (LoadModelCommand, self._load_model_command),
             "unload_model": (UnloadModelCommand, lambda _command: self.unload_model()),
@@ -350,8 +350,10 @@ class RuntimeSession:
         # The simulation may have started elsewhere while the draft was being looked up.
         await self._follow()
 
-    async def _load_dataset_by_id(self, dataset_id: UUID, fps: int | None) -> None:
-        await self.load_dataset(await self._resolve.dataset(dataset_id), fps)
+    async def _load_dataset_by_id(self, dataset_id: UUID, fps: int | None, evaluation_id: UUID | None) -> None:
+        dataset = await self._resolve.dataset(dataset_id)
+        check_recording_owner(dataset, evaluation_id)
+        await self.load_dataset(dataset, fps)
 
     async def _load_model_command(self, command: LoadModelCommand) -> None:
         await self.load_model(
@@ -1364,3 +1366,19 @@ def _failed_with(failure: str, kind: type[Exception]) -> bool:
 def _message(failure: str) -> str:
     """A reported failure without the exception's name in front."""
     return failure.partition(": ")[2] or failure
+
+
+def check_recording_owner(dataset: Dataset, evaluation_id: UUID | None) -> None:
+    """Refuse recording into an evaluation's recordings except for the evaluation that owns them.
+
+    Raises:
+        RuntimeSessionCommandError: ``dataset_read_only``: not the owner, or the recording has none.
+    """
+    if not dataset.read_only:
+        return
+    origin = dataset.origin
+    if origin is None or origin.evaluation_deleted or origin.evaluation_id != evaluation_id:
+        raise RuntimeSessionCommandError(
+            f"{dataset.name!r} holds an evaluation's recordings; only that evaluation records into it.",
+            error_code="dataset_read_only",
+        )
