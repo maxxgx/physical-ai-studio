@@ -175,3 +175,30 @@ async def test_an_observation_goes_out_at_least_every_half_second_without_new_da
     gaps = np.diff(sent)
     assert len(sent) >= 4
     assert gaps.max() <= HEARTBEAT_S + 0.1
+
+
+async def test_takeover_revalidates_at_handoff_after_waiting_for_the_lock(new_session, fake_cameras) -> None:
+    """Review #11: the dwell passed while the session was busy; the leader left before the lock came free."""
+    session = await _held(new_session)
+    _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 1.0)  # aligned
+    taken = asyncio.Event()
+    release = asyncio.Event()
+
+    async def busy() -> None:  # a dataset copy-back, say, owns the lock
+        async with session._lock:
+            taken.set()
+            await release.wait()
+
+    await session.take_over_when_aligned(_command())
+    hog = asyncio.create_task(busy())
+    await taken.wait()
+    await asyncio.sleep(0.6)  # the dwell is long passed; the watcher waits for the lock
+    _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 14.0)  # the operator moved the leader away
+    await asyncio.sleep(0.2)
+    release.set()
+    await hog
+    await asyncio.sleep(0.6)
+    assert session.state().control is None  # never engaged on the old decision
+    assert session.state().takeover is not None  # still armed: the dwell counts again
+    _move_leader(session, shoulder_lift=FOLLOWER_START[1] + 1.0)
+    await _until(lambda: session.state().control == TeleopControlConfig())

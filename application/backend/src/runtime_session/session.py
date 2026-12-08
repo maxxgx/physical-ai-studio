@@ -149,6 +149,9 @@ _PARK_S = RobotWorker.stop_timeout_s + 5.0
 _START_ENDED = frozenset({"start_cancelled", "start_expired"})
 """Refusals of a Start that the runner treats as "never handed over"."""
 
+_HANDOFF_WAIT_S = 0.1
+"""A takeover that waited longer than this for the session's lock counts its dwell again."""
+
 _HOLD_ASK_S = 2.0
 
 _RELEASE_ASK_S = 5.0
@@ -1748,20 +1751,58 @@ class RuntimeSession:
             self._emit(StateMessage(data=self.state()))
 
     async def _watch_takeover(self, gate: TakeoverGate) -> None:
+        generation = self._generation
         while self._takeover is not None:
             decision = gate.step(self.alignment(gate.within_deg))
             if decision.startswith("disarm"):
                 self._disarm_takeover(decision.partition(":")[2])
                 return
-            if decision == "engage":
-                logger.info("Session {}: the leader matches the arm; teleop takes over", self.id)
-                try:
-                    await self.set_control(TeleopControlConfig())  # disarms it
-                except Exception:
-                    logger.exception("Session {}: the takeover could not start teleop", self.id)
-                    self._disarm_takeover("teleop failed")
+            if decision == "engage" and await self._engage_takeover(gate, generation):
                 return
             await asyncio.sleep(0.05)
+
+    def _handoff_refusal(self, generation: int, alignment: Alignment | None) -> str | None:
+        """Why the leader may not take over now (the takeover is disarmed), or ``None``. Hold the lock."""
+        if self._generation != generation:
+            return "the environment changed"
+        if self._control.value is not None or self._autopilot is not None:
+            return "something else drives the arm"
+        if alignment is None or not alignment.fresh:
+            return "readings_stale"
+        if not alignment.comparable:
+            return "not_comparable"
+        return None
+
+    async def _engage_takeover(self, gate: TakeoverGate, generation: int) -> bool:
+        """Hand the follower to the leader only if, once the lock is ours, it is still the same environment, still
+        held, and the readings are still fresh and within the threshold. Whether the watch is over.
+
+        A dwell interrupted by waiting for the lock starts again: continuity was not observed meanwhile.
+        """
+        asked = time.monotonic()
+        async with self._lock:
+            if self._takeover is None:
+                return True
+            if time.monotonic() - asked > _HANDOFF_WAIT_S:
+                gate.restart()
+                return False
+            loaded = self._environment.value
+            alignment = self.alignment(gate.within_deg)
+            if loaded is None or (reason := self._handoff_refusal(generation, alignment)) is not None:
+                self._disarm_takeover(reason if loaded is not None else "the environment changed")
+                return True
+            if gate.step(alignment) != "engage":
+                gate.restart()
+                return False
+            logger.info("Session {}: the leader matches the arm; teleop takes over", self.id)
+            try:
+                await self._switch_control(loaded.environment, TeleopControlConfig())  # disarms it
+            except Exception:
+                logger.exception("Session {}: the takeover could not start teleop", self.id)
+                self._disarm_takeover("teleop failed")
+            finally:
+                self._emit(StateMessage(data=self.state()))
+            return True
 
     async def _discard_started_episode(self, command: StartEpisodeCommand, token: str | None) -> None:
         """Discard the episode the start with ``token`` opened, only if it is still the open one."""
