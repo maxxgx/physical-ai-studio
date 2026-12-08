@@ -101,7 +101,7 @@ class EvaluationService:
         Raises:
             EvaluationError: A scene's photo is not stored in the project (400).
         """
-        scenes = [_with_stored_photo(project_id, scene, None) for scene in write.scenes]
+        scenes = _named([_with_stored_photo(project_id, scene, None) for scene in write.scenes])
         stamp = now()
         scene_set = SceneSet(
             id=uuid4(), project_id=project_id, name=write.name, scenes=scenes, created_at=stamp, updated_at=stamp
@@ -117,7 +117,7 @@ class EvaluationService:
         """
         existing = await self.get_scene_set(project_id, scene_set_id)
         stored = {scene.id: scene for scene in existing.scenes}
-        scenes = [_with_stored_photo(project_id, scene, stored.get(scene.id)) for scene in write.scenes]
+        scenes = _named([_with_stored_photo(project_id, scene, stored.get(scene.id)) for scene in write.scenes])
         await self._save_scenes(project_id, existing, scenes, name=write.name)
         await self._collect_photos(project_id, released=_photos(existing.scenes))
         return await self.get_scene_set(project_id, scene_set_id)
@@ -149,6 +149,14 @@ class EvaluationService:
         scenes = [s.model_copy(update=update) if s.id == scene.id else s for s in scene_set.scenes]
         await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
         await self._collect_photos(project_id, released=_photos(scene_set.scenes))
+        return await self.get_scene_set(project_id, scene_set_id)
+
+    async def set_scene_start(self, project_id: UUID, scene_set_id: UUID, scene_id: str, start: SceneStart) -> SceneSet:
+        """Replace only the scene's start (Replace with current pose); its photo stays."""
+        scene_set = await self.get_scene_set(project_id, scene_set_id)
+        scene = _scene(scene_set, scene_id)
+        scenes = [s.model_copy(update={"start": start}) if s.id == scene.id else s for s in scene_set.scenes]
+        await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
         return await self.get_scene_set(project_id, scene_set_id)
 
     async def clear_scene_photo(self, project_id: UUID, scene_set_id: UUID, scene_id: str) -> SceneSet:
@@ -749,6 +757,14 @@ def _with_stored_photo(project_id: UUID, scene: Scene, stored: Scene | None) -> 
             http_status=400,
         )
     return scene.model_copy(update={"photo": photo, "start": start})
+
+
+def _named(scenes: list[Scene]) -> list[Scene]:
+    """A scene saved without a name is ``Scene N``, N its position now; stored, the name stays."""
+    return [
+        scene if scene.name.strip() else scene.model_copy(update={"name": f"Scene {position}"})
+        for position, scene in enumerate(scenes, start=1)
+    ]
 
 
 def _scene(scene_set: SceneSet, scene_id: str) -> Scene:

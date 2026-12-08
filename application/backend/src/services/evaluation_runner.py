@@ -55,7 +55,7 @@ from schemas.runtime_session import (
 )
 from services.dataset_service import DatasetService
 from services.evaluation_service import EvaluationService, check_label_ids, check_timeout_not_added
-from services.scene_reset import capture_start, follower_joints, move_follower, reset_simulation_objects
+from services.scene_reset import capture_start, move_follower, reset_simulation_objects
 from workers.dataset_worker import RecordingStatus
 
 if TYPE_CHECKING:
@@ -247,7 +247,6 @@ class EvaluationRunner:
                     variant=model.variant,
                 ),
             )
-        await self._keep_start_pose(project_id, evaluation, trial, session)
         episode_id = f"eval-{evaluation_id.hex[:8]}-{index}"
         try:
             await _command(
@@ -466,22 +465,6 @@ class EvaluationRunner:
                 running.session_id,
                 trial.ended_by,
             )
-
-    async def _keep_start_pose(
-        self, project_id: UUID, evaluation: Evaluation, trial: EvaluationTrial, session: RuntimeSession
-    ) -> None:
-        """Keep the follower's pose as the scene's start pose, if the scene has none: later trials reset to it."""
-        scene = next((s for s in evaluation.scenes if s.id == trial.scene_id), None)
-        if scene is None or (scene.start is not None and scene.start.joints):
-            return
-        joints = follower_joints(session.store)
-        if not joints:
-            return
-        start = (scene.start or SceneStart()).model_copy(update={"joints": joints})
-        scenes = [s.model_copy(update={"start": start}) if s.id == scene.id else s for s in evaluation.scenes]
-        async with self._db() as db:
-            await EvaluationService(db).set_evaluation_scenes(project_id, evaluation.id, scenes)
-        logger.info("Evaluation {} scene {}: start pose kept from trial {}", evaluation.id, scene.id, trial.index)
 
     def follower_of(self, project_id: UUID, session_id: str) -> UUID:
         """The follower robot of a live session's environment.

@@ -383,7 +383,7 @@ async def test_a_trial_whose_session_closes_is_stopped_as_interrupted_at_once(
     assert (retried.status, retried.aborts) == ("pending", 1)
 
 
-async def test_the_first_trial_keeps_the_scene_start_pose_and_reset_scene_moves_the_arm_back(
+async def test_a_trial_never_writes_the_start_pose_and_reset_scene_moves_the_arm_back(
     session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
 ) -> None:
     await session.load_environment(make_environment(leader=False))  # the follower holds between trials
@@ -392,8 +392,11 @@ async def test_the_first_trial_keeps_the_scene_start_pose_and_reset_scene_moves_
     start = follower_joints(session.store)
 
     await runner.start_trial(seeded.project_id, evaluation.id, 0, session.id)
-    kept = (await _read(db_factory, seeded, evaluation)).scenes[0].start
-    assert kept is not None and kept.joints == start
+    # The snapshot is frozen: a trial never makes up a start pose (the trial's offset reads "Not measured").
+    assert (await _read(db_factory, seeded, evaluation)).scenes[0].start is None
+    scenes = [s.model_copy(update={"start": SceneStart(joints=start)}) for s in evaluation.scenes]
+    async with db_factory() as db:  # as the scene editor would have captured it
+        await EvaluationService(db).set_evaluation_scenes(seeded.project_id, evaluation.id, scenes)
     # The model drives the arm away from where the trial started.
     first = next(iter(start))
     await _until(lambda: follower_joints(session.store)[first] > start[first] + 3)

@@ -8,10 +8,11 @@ import asyncio
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, UploadFile, status
+from fastapi import APIRouter, Depends, File, Response, UploadFile, status
 from fastapi.responses import FileResponse
 
 from api.dependencies import (
+    AsyncSessionDep,
     DatasetServiceDep,
     EvaluationRunnerDep,
     ModelServiceDep,
@@ -46,6 +47,7 @@ from schemas.evaluation import (
     TrialStart,
 )
 from schemas.evaluation_draft import EvaluationDraft, EvaluationDraftBody, RunAgainDraft, StartFailed, StartRefused
+from services.evaluation_drafts import EvaluationDraftService
 from services.evaluation_runner import EvaluationRunner
 from services.evaluation_service import MAX_PHOTO_BYTES, EvaluationService
 from services.robot_simulation_service import RobotSimulationService
@@ -121,10 +123,13 @@ async def _follower_simulation(
 
 async def _capture(
     project_id: UUID, capture: CapturePhoto, runner: EvaluationRunner, simulations: RobotSimulationService
-) -> tuple[bytes, SceneStart]:
-    """The camera's latest frame as a JPEG, and how the scene starts now (the follower, a simulation's objects)."""
-    frame = runner.capture_frame(project_id, capture.session_id, capture.camera_key)
-    image = await asyncio.to_thread(encode_jpeg_rgb, frame, 90)
+) -> tuple[bytes | None, SceneStart]:
+    """The camera's latest frame as a JPEG (``None`` with ``photo: false``), and how the scene starts now (the
+    follower, a simulation's objects)."""
+    image: bytes | None = None
+    if capture.photo:
+        frame = runner.capture_frame(project_id, capture.session_id, capture.camera_key)
+        image = await asyncio.to_thread(encode_jpeg_rgb, frame, 90)
     try:
         sim_url = await _follower_simulation(project_id, capture.session_id, runner, simulations)
     except (SimulationNotServingError, EvaluationError):
@@ -143,8 +148,14 @@ async def capture_scene_photo(
     runner: EvaluationRunnerDep,
     simulations: RobotSimulationServiceDep,
 ) -> SceneSet:
-    """Set the scene's photo from the latest frame of a camera of a live runtime session, and its start pose."""
+    """Set the scene's photo from the latest frame of a camera of a live runtime session, and its start pose.
+
+    Every capture stores a new photo; the one it replaces stays while an evaluation shows it. With ``photo: false``
+    only the start pose is replaced (Replace with current pose).
+    """
     image, start = await _capture(project_id, capture, runner, simulations)
+    if image is None:
+        return await service.set_scene_start(project_id, scene_set_id, scene_id, start)
     return await service.set_scene_photo(project_id, scene_set_id, scene_id, image, start)
 
 
@@ -166,7 +177,8 @@ async def capture_draft_photo(
     scene takes is removed after a day.
     """
     image, start = await _capture(project_id, capture, runner, simulations)
-    return CapturedPhoto(photo=EvaluationService.store_draft_photo(project_id, image), start=start)
+    photo = EvaluationService.store_draft_photo(project_id, image) if image is not None else None
+    return CapturedPhoto(photo=photo, start=start)
 
 
 @photos.get("/{photo}", response_class=FileResponse)
@@ -251,12 +263,12 @@ async def delete_evaluation(
     status_code=status.HTTP_201_CREATED,
     responses={404: _ERROR},
 )
-async def run_again(project_id: UUID, evaluation_id: UUID) -> RunAgainDraft:  # noqa: ARG001 - 501 until built
+async def run_again(project_id: UUID, evaluation_id: UUID, session: AsyncSessionDep) -> RunAgainDraft:
     """A new draft that runs this evaluation again: its scenes as run, models, format, device, control and labels.
 
     ``scene_set`` says whether the scene set changed since (*As run then · 3 | As it is now · 2*).
     """
-    raise NotImplementedYetError("Run again")
+    return await EvaluationDraftService(session).run_again(project_id, evaluation_id)
 
 
 @evaluations.post("/{evaluation_id}/models/{model_id}/skip", responses={404: _ERROR, 409: _ERROR})
@@ -399,16 +411,18 @@ async def reset_scene(
 
 
 @drafts.put("/{draft_id}", responses={409: {"description": "``draft_submitted``: a started draft is read-only"}})
-async def save_draft(project_id: UUID, draft_id: UUID, body: EvaluationDraftBody) -> EvaluationDraft:  # noqa: ARG001 - 501 until built
+async def save_draft(
+    project_id: UUID, draft_id: UUID, body: EvaluationDraftBody, session: AsyncSessionDep
+) -> EvaluationDraft:
     """Create or replace the setup draft with this id (the client picks it). Saved as typed; ``problems`` lists
     what Start would refuse."""
-    raise NotImplementedYetError("Evaluation drafts")
+    return await EvaluationDraftService(session).save(project_id, draft_id, body)
 
 
 @drafts.get("/{draft_id}", responses={404: _ERROR})
-async def get_draft(project_id: UUID, draft_id: UUID) -> EvaluationDraft:  # noqa: ARG001 - 501 until built
+async def get_draft(project_id: UUID, draft_id: UUID, session: AsyncSessionDep) -> EvaluationDraft:
     """A setup draft; ``submitted_evaluation_id`` is set once it started."""
-    raise NotImplementedYetError("Evaluation drafts")
+    return await EvaluationDraftService(session).get(project_id, draft_id)
 
 
 @drafts.post(
@@ -419,9 +433,14 @@ async def get_draft(project_id: UUID, draft_id: UUID) -> EvaluationDraft:  # noq
         400: {"model": StartRefused, "description": "Every problem, by field"},
     },
 )
-async def start_draft(project_id: UUID, draft_id: UUID) -> Evaluation:  # noqa: ARG001 - 501 until built
+async def start_draft(
+    project_id: UUID, draft_id: UUID, session: AsyncSessionDep, response: Response, runner: EvaluationRunnerDep
+) -> Evaluation:
     """Start the evaluation: its recording (``kind=evaluation``) and the evaluation are made in one transaction.
 
     Keyed by the draft id: a repeat returns the evaluation already started (200).
     """
-    raise NotImplementedYetError("Starting a draft")
+    evaluation, created = await EvaluationDraftService(session).start(project_id, draft_id)
+    if not created:
+        response.status_code = status.HTTP_200_OK
+    return await runner.refresh(project_id, evaluation)
