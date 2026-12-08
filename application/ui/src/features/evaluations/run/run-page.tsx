@@ -514,6 +514,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     onUncover={() => setResultsOpen(false)}
                     onEdit={setEditing}
                     onNote={setEditing}
+                    onEndSession={() => setIsEnding(true)}
                     stoppingBanner={
                         <StoppingBanner
                             leave={leave}

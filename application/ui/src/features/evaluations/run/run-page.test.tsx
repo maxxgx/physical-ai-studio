@@ -407,4 +407,21 @@ describe('Run page', () => {
             'The held arm could not be released'
         );
     });
+
+    it('offers only End session when a timed-out Start left its episode open (episode_open)', async () => {
+        renderRunPage({
+            evaluation: evaluationWith(),
+            state: loaded('model-a'),
+            simulated: true,
+            answers: { start: () => apiError(409, 'episode_open') },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await userEvent.click(await start());
+
+        const alert = await screen.findByRole('alert');
+        expect(alert).toHaveTextContent('Its recording is still open · end the session');
+        expect(within(alert).getByRole('button', { name: 'End session…' })).toBeInTheDocument();
+        expect(await start()).toBeDisabled();
+        expect(screen.queryByRole('button', { name: /Retry/ })).toBeNull();
+    });
 });

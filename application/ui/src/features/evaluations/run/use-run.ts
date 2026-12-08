@@ -130,6 +130,8 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     const [isWaitingForSave, setIsWaitingForSave] = useState(false);
     /** Start was refused for want of a fresh follower reading (``follower_stale``): blocked until Reconnect. */
     const [followerStale, setFollowerStale] = useState(false);
+    /** A Start left its episode open (``episode_open``): nothing starts again in this session. */
+    const [mustEndSession, setMustEndSession] = useState(false);
     const liveCleared = evaluation.live == null;
     useEffect(() => {
         if (!isWaitingForSave || !liveCleared) {
@@ -176,7 +178,11 @@ export const useRun = (evaluation: SchemaEvaluation) => {
                     ourStart.current = null;
                 }
                 const code = errorCode(error);
-                if (code === 'session_busy') {
+                if (code === 'episode_open') {
+                    // The Start timed out and its episode could not be discarded: no retry, only End session.
+                    setMustEndSession(true);
+                    setStartError('Its recording is still open · end the session');
+                } else if (code === 'session_busy') {
                     setIsWaitingForSave(true);
                 } else if (code === 'follower_stale') {
                     // No fresh robot reading: Start waits for Reconnect.
@@ -345,6 +351,7 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         /** Start was refused while the last episode still saves: it waits, pending, until the save is done. */
         isWaitingForSave,
         followerStale,
+        mustEndSession,
         /** Reconnect asked for after ``follower_stale``: Start may try again. */
         clearFollowerStale: () => setFollowerStale(false),
         startedAt: phase.kind === 'running' || phase.kind === 'stopping' ? startedAt : null,

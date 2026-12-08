@@ -29,7 +29,7 @@ import { useProjectId } from '../../projects/use-project';
 import { evaluationInvalidates, scenePhotoUrl, useEvaluationResults } from '../api';
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { jointName } from '../run/arm-card';
-import { sceneNumber, slotOf, trialModel, trialNumber, trialScene } from '../run/run-model';
+import { isInterrupted, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from '../run/run-model';
 import { ORDER_LABELS } from '../schedule';
 import { ScoreDots } from '../score-dots';
 import { backendLabel } from '../setup/models-card';
@@ -82,7 +82,7 @@ const resultText = (trial: SchemaEvaluationTrial) => {
     if (trial.status === 'skipped') {
         return 'Skipped';
     }
-    if ((trial.aborts ?? 0) > 0) {
+    if (isInterrupted(trial)) {
         return 'Stopped once';
     }
     return '—';

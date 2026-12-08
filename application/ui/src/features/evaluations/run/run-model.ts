@@ -39,10 +39,17 @@ export interface InFlight {
 }
 
 /** The next trial to run: the server's ``next_trial``, never a skipped one. */
+/**
+ * Whether a trial was stopped without a result: aborted (Esc), or interrupted (the session closed, or the recording
+ * was lost while the model drove, ``ended_by: "recording_lost"``). It is unscored and runs again.
+ */
+export const isInterrupted = (trial: SchemaEvaluationTrial) => (trial.aborts ?? 0) > 0 || trial.status === 'stopped';
+
 export const nextTrial = (evaluation: SchemaEvaluation): SchemaEvaluationTrial | null => {
     const trials = evaluation.trials ?? [];
     const next = evaluation.next_trial != null ? trials[evaluation.next_trial] : undefined;
-    if (next !== undefined && next.status === 'pending') {
+    // The server's next trial may be an interrupted one: Prepare runs it again.
+    if (next !== undefined && (next.status === 'pending' || next.status === 'stopped')) {
         return next;
     }
     return trials.find((trial) => trial.status === 'pending') ?? null;

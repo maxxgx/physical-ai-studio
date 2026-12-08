@@ -144,6 +144,13 @@ describe('Results', () => {
         expect(models.at(-1)).toHaveTextContent('1 success · 1 of 12 runFinished early');
     });
 
+    it('marks a trial whose recording was lost as stopped once, unscored', async () => {
+        renderResults(
+            evaluationOf([SCORED(0), PENDING(1, { status: 'stopped', ended_by: 'recording_lost', result: null })])
+        );
+        expect(within(await screen.findByTestId('trial-02')).getByText('Stopped once')).toBeInTheDocument();
+    });
+
     it('marks a trial stopped once, and one that ran again after a stop', async () => {
         renderResults(evaluationOf([SCORED(0, { aborts: 1 }), PENDING(1, { aborts: 1 }), PENDING(2)]));
 

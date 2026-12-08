@@ -16,6 +16,7 @@ import { ScoreDots } from '../score-dots';
 import { SlotSwatch } from '../slot-swatch';
 import {
     elapsedSeconds,
+    isInterrupted,
     latestScored,
     readyLine,
     sceneNumber,
@@ -364,7 +365,8 @@ export const isReadyToStart = (run: RunController, armReady: boolean) =>
     run.modelLoad.status === 'ready' &&
     run.sceneReady &&
     armReady &&
-    !run.followerStale;
+    !run.followerStale &&
+    !run.mustEndSession;
 
 export interface PanelProps {
     evaluation: SchemaEvaluation;
@@ -384,6 +386,8 @@ export interface PanelProps {
     startNote?: string | null;
     /** Shown while stopping (still stopping, ending the session, leaving once held). */
     stoppingBanner?: ReactNode;
+    /** End session… (a Start left its episode open: only ending the session clears it). */
+    onEndSession?: () => void;
     /** The run again path, for a finished run. */
     onRunAgain: () => void;
 }
@@ -574,14 +578,19 @@ export const RunPanel = (panel: PanelProps) => {
                             <SceneStep evaluation={evaluation} run={run} />
                         </div>
                     )}
-                    {(trial.aborts ?? 0) > 0 && (
+                    {isInterrupted(trial) && (
                         <div className={classes.banner} data-tone='info'>
                             Stopped once · not scored
                         </div>
                     )}
                     {run.startError !== null && (
                         <div className={classes.banner} data-tone='bad' role='alert'>
-                            Didn&apos;t start · {run.startError}
+                            <span className={classes.bannerText}>Didn&apos;t start · {run.startError}</span>
+                            {run.mustEndSession && panel.onEndSession && (
+                                <Button variant='negative' onPress={panel.onEndSession}>
+                                    End session…
+                                </Button>
+                            )}
                         </div>
                     )}
                 </>

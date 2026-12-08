@@ -93,6 +93,8 @@ export const useEvaluationDraft = (
                 setSaveError(null);
             } catch (error) {
                 if (isSubmittedError(error)) {
+                    // Start won the race: this draft is used, read only from now on (Duplicate makes a new one).
+                    setIsConsumed(true);
                     void refetch();
                     return;
                 }

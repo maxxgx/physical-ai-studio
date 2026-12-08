@@ -328,6 +328,20 @@ describe('SetupPage', () => {
         expect(puts).toHaveLength(0);
     });
 
+    it('turns read only with Duplicate when a save loses the race with Start (draft_submitted)', async () => {
+        saved['draft-raced'] = getMockedDraft({ id: 'draft-raced', body: getMockedDraftBody() });
+        server.use(
+            http.put('/api/projects/{project_id}/evaluation-drafts/{draft_id}', () =>
+                apiError(409, 'draft_submitted', 'Started meanwhile')
+            )
+        );
+        renderSetup(newEvaluationUrl(PROJECT, { draftId: 'draft-raced' }));
+        await pick(/Robot/, 'reBot desk twin (sim)');
+
+        expect(await screen.findByText('Already used', {}, { timeout: AUTOSAVE_MS + 2000 })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Duplicate' })).toBeInTheDocument();
+    });
+
     it('lets Run again use the scenes as run then or as the set is now', async () => {
         const snapshot = getMockedEvaluation({
             id: 'evaluation-old',
