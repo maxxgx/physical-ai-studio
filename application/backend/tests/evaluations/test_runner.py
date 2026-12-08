@@ -306,7 +306,7 @@ async def test_a_trial_refuses_to_start_where_it_would_lose_or_mix_work(
     assert runner.running_trial(evaluation.id) == 0  # a bad score does not stop the trial
 
 
-async def test_a_trial_left_running_by_a_restart_is_stopped_as_lost(
+async def test_a_trial_left_running_by_a_restart_is_stopped_once_and_runs_again(
     session: RuntimeSession, registry, runner: EvaluationRunner, db_factory, seeded: Seeded
 ) -> None:
     await session.load_environment(make_environment())
@@ -317,9 +317,10 @@ async def test_a_trial_left_running_by_a_restart_is_stopped_as_lost(
     with pytest.raises(EvaluationError) as refused:
         await restarted.stop_trial(seeded.project_id, evaluation.id, 0)
     assert refused.value.error_code == "trial_not_running"
-    trial = (await _read(db_factory, seeded, evaluation)).trials[0]
-    assert (trial.status, trial.ended_by, trial.episode_index) == ("stopped", "session_closed", None)
-    assert "not saved" in trial.error
+    read = await _read(db_factory, seeded, evaluation)
+    trial = read.trials[0]
+    assert (trial.status, trial.aborts, trial.result, trial.episode_index) == ("pending", 1, None, None)
+    assert read.next_trial == 0  # Resume runs it again
     await runner.close()
 
 
@@ -336,7 +337,7 @@ async def test_capture_takes_the_latest_frame_of_a_session_camera(
     assert refused.value.error_code == "camera_not_found"
 
 
-async def test_a_trial_whose_session_closes_is_stopped_as_interrupted_at_once(
+async def test_a_trial_whose_session_closes_is_stopped_once_and_pending_at_once(
     session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
 ) -> None:
     await session.load_environment(make_environment())
@@ -347,18 +348,16 @@ async def test_a_trial_whose_session_closes_is_stopped_as_interrupted_at_once(
     await _until(lambda: runner.running_trial(evaluation.id) is None)
     read = await runner.refresh(seeded.project_id, await _read(db_factory, seeded, evaluation))
     trial = read.trials[0]
-    assert (trial.status, trial.ended_by, trial.episode_index) == ("stopped", "session_closed", None)
-    assert "not saved" in trial.error
+    # Stopped once (counted apart, never scored) and pending again, so Resume runs it.
+    assert (trial.status, trial.aborts, trial.result, trial.episode_index) == ("pending", 1, None, None)
+    assert read.next_trial == 0
     async with db_factory() as db:
         interrupted = await EvaluationService(db).results(seeded.project_id, evaluation.id)
     assert (interrupted.models[0].n, interrupted.models[0].aborted) == (0, 1)
-    # An interrupted attempt is not a test: it cannot be scored, only run again.
+    # An interrupted attempt is not a test: it cannot be scored.
     with pytest.raises(EvaluationError) as refused:
         await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
-    assert refused.value.error_code == "trial_interrupted"
-    # Prepare retry: the trial runs again; the interrupted attempt counts as aborted.
-    retried = await runner.reset_trial(seeded.project_id, evaluation.id, 0, attempt=1)
-    assert (retried.status, retried.aborts) == ("pending", 1)
+    assert refused.value.error_code == "trial_not_run"
 
 
 async def test_a_trial_never_writes_the_start_pose_and_reset_scene_moves_the_arm_back(

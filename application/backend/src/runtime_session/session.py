@@ -27,7 +27,7 @@ import asyncio
 import contextlib
 import datetime
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID, uuid4
@@ -112,7 +112,7 @@ from settings import get_settings
 from workers import dataset_worker as dataset_rpc
 from workers.base import WorkerStartupError
 from workers.dataset_worker import RecordingStatus
-from workers.robot_worker import RobotWorker
+from workers.robot_worker import RobotWorker, hold_key
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -143,6 +143,9 @@ _RELEASE_S = 10.0
 
 _PARK_S = RobotWorker.stop_timeout_s + 5.0
 """How long a load waits for a closing session that holds one of its robots, which may park first."""
+
+_HOLD_ASK_S = 2.0
+"""How long one ask for the follower's hold waits before asking again."""
 
 _COMMAND_WAIT_S = 600.0
 """How long a command passed on to a worker may take: as long as the socket waits for any command."""
@@ -284,6 +287,7 @@ class RuntimeSession:
         self._takeover: TakeoverState | None = None
         self._takeover_task: asyncio.Task[None] | None = None
         self._forced: asyncio.Task[None] | None = None
+        self._model_loading = asyncio.Lock()  # model loads queue here, holding the session's lock only briefly
         """``end``'s teardown, which does not wait for the lock."""
 
     async def __aenter__(self) -> Self:
@@ -1131,12 +1135,31 @@ class RuntimeSession:
             ValueError: The model has no such export, or does not fit the environment.
             WorkerStartupError: The model could not be loaded.
         """
-        async with self._lock:
-            environment = self._environment.require("Load an environment first.")
-            with self._registry.reading_model_export(model.id, backend, variant):
-                candidate = self._process_model(model, backend, device, variant)
+        async with self._model_loading:  # one model load at a time
+            async with self._lock:
+                environment = self._environment.require("Load an environment first.")
+                generation = self._generation
+                with self._registry.reading_model_export(model.id, backend, variant):
+                    candidate = self._process_model(model, backend, device, variant)
                 await self._unload_model(environment.environment)
-                await self._model.load(self._leased_model(candidate))
+            self._emit(StateMessage(data=self.state()))
+            # The slow part (a model can take minutes to load) runs without the session's lock, so a hold, a stop,
+            # a takeover or End session never waits behind it.
+            stack = AsyncExitStack()
+            try:
+                await stack.enter_async_context(self._leased_model(candidate))
+                async with self._lock:
+                    if self.closed.is_set() or self._generation != generation or self._environment.value is None:
+                        raise RuntimeSessionCommandError(
+                            "The environment changed while the model loaded; load it again.",
+                            error_code="environment_changed",
+                        )
+                    await self._model.unload()  # nothing else loads one meanwhile; never two
+                    self._model.adopt(stack, candidate)
+            except BaseException:
+                with anyio.CancelScope(shield=True):
+                    await stack.aclose()
+                raise
             logger.info("Session {} loaded model {!r} ({}, {})", self.id, model.name, backend, device)
         self._emit(StateMessage(data=self.state()))
 
@@ -1390,9 +1413,32 @@ class RuntimeSession:
                     _hold(loaded.environment.store)
             finally:
                 self._emit(StateMessage(data=self.state()))
-            held = datetime.datetime.now(tz=datetime.UTC)
+            held = await self._robot_holds()
         logger.info("Session {} holds the follower before ending episode {}", self.id, episode_id)
-        return HeldReply(held_at=held)
+        return held
+
+    async def _robot_holds(self) -> HeldReply:
+        """Ask the follower's robot worker to hold, and wait for its answer: the only proof the arm holds.
+
+        A frozen or dead worker never answers: this keeps asking until it does or the session closes.
+
+        Raises:
+            RuntimeSessionCommandError: ``session_closed``; or what the worker refused.
+        """
+        key = hold_key(f"{ENVIRONMENT}/follower")
+        warned = False
+        while not self.closed.is_set():
+            try:
+                return await self.bus.request(key, CommandDone(), HeldReply, timeout=_HOLD_ASK_S)
+            except (TimeoutError, NoResponderError) as error:
+                if not warned:
+                    logger.warning("Session {}: the follower has not confirmed its hold yet ({})", self.id, error)
+                    warned = True
+                with contextlib.suppress(TimeoutError):  # nothing serves it (yet): ask again shortly
+                    await asyncio.wait_for(self.closed.wait(), 0.2)
+            except BusRequestError as error:
+                raise RuntimeSessionCommandError(error.message, error_code=error.error_code) from error
+        raise RuntimeSessionCommandError("The session closed.", error_code="session_closed")
 
     async def hold_and_end(
         self, dataset_id: UUID, episode_id: str, *, save: bool

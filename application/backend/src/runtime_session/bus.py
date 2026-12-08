@@ -374,7 +374,12 @@ def _answer[R](key: str, replies: list[zenoh.Reply], response: type[R] | Any, ti
         raise NoResponderError(f"Nothing serves {key}")
     reply = answered[0]
     if reply.ok is None:
-        error = json.loads(reply.err.payload.to_string()) if reply.err else {}
+        text = reply.err.payload.to_string() if reply.err else "{}"
+        try:
+            error = json.loads(text)
+        except ValueError:
+            # Not a handler's error but zenoh's own (a peer that stopped answering, say "Timeout"): no reply.
+            raise TimeoutError(f"No reply on {key} within {timeout}s ({text})") from None
         raise BusRequestError(error.get("message", ""), error.get("error_code", "command_failed"), error.get("data"))
     adapter: TypeAdapter[R] = TypeAdapter(response)
     return adapter.validate_json(reply.ok.payload.to_bytes())
