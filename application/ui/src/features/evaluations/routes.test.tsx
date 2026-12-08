@@ -1,5 +1,5 @@
 import { describe, expect, it, rs } from '@rstest/core';
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import { HttpResponse } from 'msw';
 import { Route, Routes } from 'react-router';
 
@@ -119,10 +119,8 @@ describe('Evaluations routes', () => {
 
         render(evaluationRoutes, { route: `/projects/${PROJECT}/evaluations`, path: '/projects/:project_id/*' });
 
+        // The tab redirects to the newest evaluation, whose card then reads as the current page.
         const card = await screen.findByRole('link', { name: /Newer/ });
-        expect(await within(card.parentElement ?? card).findByRole('link', { name: /Newer/ })).toHaveAttribute(
-            'aria-current',
-            'page'
-        );
+        await waitFor(() => expect(card).toHaveAttribute('aria-current', 'page'));
     });
 });
