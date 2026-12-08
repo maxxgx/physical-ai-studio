@@ -135,3 +135,34 @@ async def test_end_session_never_reports_success_while_a_robot_worker_is_still_e
     await asyncio.wait_for(closing, 30)
     assert session.finished.is_set()
     assert order == ["environment", "dataset"]  # the follower is secured before the copy-back
+
+
+async def test_a_closing_session_clears_the_trial_only_once_its_teardown_is_confirmed(
+    session, runner, db_factory, seeded, monkeypatch
+) -> None:
+    """Review #9 (runner): a closed session is not a stopped arm; live stays until its workers have exited."""
+    from runtime_session.environment import Environment
+
+    release = asyncio.Event()
+    environment_exit = Environment.__aexit__
+
+    async def slow_environment(self, *exc):
+        await release.wait()
+        await environment_exit(self, *exc)
+
+    monkeypatch.setattr(Environment, "__aexit__", slow_environment)
+    await session.load_environment(make_environment())
+    evaluation = await _evaluation(db_factory, seeded)
+    await _go(runner, seeded.project_id, evaluation.id, 0, session.id)
+    closing = asyncio.create_task(session.stop())  # the page went away
+    await _until(lambda: session.closed.is_set())
+    stopping = asyncio.create_task(runner.abort_trial(seeded.project_id, evaluation.id, 0, attempt=1))
+    await asyncio.sleep(1.0)
+    assert not stopping.done()
+    read = await runner.refresh(seeded.project_id, await _read(db_factory, seeded, evaluation))
+    assert read.live is not None and read.live.phase == "stopping"  # never cleared on "closed"
+    release.set()
+    trial = await asyncio.wait_for(stopping, 30)
+    await closing
+    assert (trial.status, trial.aborts) == ("pending", 1)
+    assert runner.live(evaluation.id) is None

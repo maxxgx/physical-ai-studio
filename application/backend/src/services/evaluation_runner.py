@@ -79,6 +79,9 @@ _COMMAND_S = 600.0
 
 _STOP_COMMAND_S = 60.0
 
+_TEARDOWN_WAIT_S = 25.0
+"""How long a stop waits for a closing session's teardown to be confirmed before it answers 409."""
+
 START_BUDGET_S = 30.0
 """How long a Start may take, lock wait and both halves included; past it nothing hands over."""
 
@@ -203,8 +206,9 @@ class EvaluationRunner:
         return False
 
     def _closed(self, session_id: str) -> bool:
+        """Whether the session is gone for good: its teardown confirmed, not merely begun."""
         session = self._registry.get(session_id)
-        return session is None or session.closed.is_set()
+        return session is None or session.finished.is_set()
 
     async def _read(self, project_id: UUID, evaluation_id: UUID, index: int) -> tuple[Evaluation, EvaluationTrial]:
         async with self._db() as db:
@@ -534,6 +538,8 @@ class EvaluationRunner:
         running.enter("stopping")
         session = self._registry.get(running.session_id)
         if session is None or session.closed.is_set():
+            if session is not None:
+                await self._until_torn_down(session, running)
             running.held_at = None
             return
         try:
@@ -542,7 +548,9 @@ class EvaluationRunner:
             )
             running.held_at = held.held_at
         except _SessionClosedError:
-            # Ended (End session) or lost while the hold waited: nothing to save; the caller writes it off.
+            # Ended (End session) or lost while the hold waited: nothing to save; the caller writes it off, but
+            # only once the teardown is confirmed (the follower's worker has exited).
+            await self._until_torn_down(session, running)
             running.held_at = None
             running.ending = None
             running.enter("saving")
@@ -558,6 +566,21 @@ class EvaluationRunner:
                 error_code="hold_unconfirmed",
             ) from error
         running.enter("saving")
+
+    async def _until_torn_down(self, session: RuntimeSession, running: _Running) -> None:
+        """Wait for a closing session's teardown to be confirmed; until then the trial stays Stopping….
+
+        Raises:
+            EvaluationError: ``teardown_unconfirmed`` (409): not within ``_TEARDOWN_WAIT_S``; nothing is written.
+        """
+        deadline = time.monotonic() + _TEARDOWN_WAIT_S
+        while not session.finished.is_set():
+            if time.monotonic() > deadline:
+                raise EvaluationError(
+                    "The session is still shutting down the arm; end it again.", error_code="teardown_unconfirmed"
+                )
+            await asyncio.sleep(0.05)
+        running.enter("stopping")
 
     async def _ended(self, running: _Running) -> tuple[int | None, str | None]:
         """Wait for the save after the hold: the episode's index in the recording, or why it has none."""
@@ -711,7 +734,8 @@ class EvaluationRunner:
 
     async def _watch_session(self, running: _Running, session: RuntimeSession) -> None:
         """Stop the trial as soon as its session closes (its page lost the connection), not at its time limit."""
-        await session.closed.wait()
+        while not session.finished.is_set():  # noqa: ASYNC110 - written off once its teardown is confirmed
+            await asyncio.sleep(0.2)
         try:
             async with self._locks[running.evaluation_id]:
                 if self._running.get(running.evaluation_id) is not running or running.phase != "running":
