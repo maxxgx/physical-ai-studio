@@ -157,4 +157,26 @@ describe('Leaving the run page', () => {
         expect(await screen.findByRole('button', { name: /Stop trial/ })).toBeInTheDocument();
         expect(screen.queryByRole('heading', { name: /Prepare trial/ })).not.toBeInTheDocument();
     });
+
+    it('stays on Stopping… when the arm does not confirm the hold (409 hold_unconfirmed), and offers End session', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(RUNNING, true),
+            state: state(),
+            simulated: true,
+            answers: { result: () => apiError(409, 'hold_unconfirmed', 'The arm did not confirm it holds') },
+        });
+        await screen.findByRole('button', { name: /Stop trial/ });
+        await userEvent.keyboard('s');
+        await waitFor(() => expect(view.requests.some(({ path }) => path === 'result 0')).toBe(true));
+
+        // The server puts the trial back to running; the page still says Stopping…, quietly.
+        await view.setEvaluation(evaluationWith(RUNNING, true));
+        expect(await screen.findByRole('button', { name: /Stopping…/ })).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /Stop trial/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        expect(
+            await screen.findByRole('button', { name: 'End session…' }, { timeout: STUCK_AFTER_MS + 2000 })
+        ).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /Stopping…/ })).toBeInTheDocument();
+    }, 15_000);
 });

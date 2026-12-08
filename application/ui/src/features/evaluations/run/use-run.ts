@@ -37,7 +37,7 @@ export const useRun = (evaluation: SchemaEvaluation) => {
     const evaluation_id = evaluation.id ?? '';
     const { state } = useRuntimeSession();
     const queryClient = useQueryClient();
-    const [inFlight, setInFlight] = useState<InFlight>({ starting: null, stopping: null });
+    const [inFlight, setInFlight] = useState<InFlight>({ starting: null, stopping: null, unheld: null });
     const [startError, setStartError] = useState<string | null>(null);
     /** When the Start answer said the trial started (its acknowledgement), before the evaluation is read again. */
     const [acked, setAcked] = useState<{ index: number; attempt: number; at: string } | null>(null);
@@ -172,14 +172,19 @@ export const useRun = (evaluation: SchemaEvaluation) => {
 
     /** The stop request in flight: every way out of the page waits for it (it answers once the arm is held). */
     const stopping = useRef<Promise<void> | null>(null);
-    const stop = (send: () => Promise<unknown>, index: number) => {
+    const stop = (send: () => Promise<unknown>, index: number, attempt: number) => {
         if (stopping.current !== null) {
             return stopping.current;
         }
         setInFlight((current) => ({ ...current, stopping: index }));
         const request = send()
             .then(() => undefined)
-            .catch(() => undefined)
+            // A hold the arm did not confirm is still Stopping… (no message: End session is offered after 5 s).
+            .catch((error: unknown) => {
+                if (errorCode(error) === 'hold_unconfirmed') {
+                    setInFlight((current) => ({ ...current, unheld: { index, attempt } }));
+                }
+            })
             .finally(() => {
                 stopping.current = null;
                 setInFlight((current) => ({ ...current, stopping: null }));
@@ -194,7 +199,8 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         }
         return stop(
             () => score.mutateAsync({ params: path(trial.index), body: { result, attempt: trial.attempt ?? 0 } }),
-            trial.index
+            trial.index,
+            trial.attempt ?? 0
         );
     };
     /** Esc, and Stop and leave: hold, discard, unscored (the trial runs again). */
@@ -204,7 +210,8 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         }
         return stop(
             () => abort.mutateAsync({ params: path(trial.index), body: { attempt: trial.attempt ?? 0 } }),
-            trial.index
+            trial.index,
+            trial.attempt ?? 0
         );
     };
 

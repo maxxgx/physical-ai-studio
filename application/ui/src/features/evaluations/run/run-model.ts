@@ -31,6 +31,11 @@ export interface InFlight {
     starting: number | null;
     /** The trial whose S, F or Esc request has not answered (it answers on the hold). */
     stopping: number | null;
+    /**
+     * The attempt whose stop the arm did not confirm (``409 hold_unconfirmed``): the server puts it back to running,
+     * but the model was told to stop, so it stays Stopping… here until the server moves on (or the session ends).
+     */
+    unheld?: { index: number; attempt: number } | null;
 }
 
 /** The next trial to run: the server's ``next_trial``, never a skipped one. */
@@ -48,6 +53,17 @@ export const derivePhase = (evaluation: SchemaEvaluation, inFlight: InFlight): R
     const live = evaluation.live ?? null;
     if (inFlight.stopping !== null && trials[inFlight.stopping]) {
         return { kind: 'stopping', trial: trials[inFlight.stopping], live };
+    }
+    const unheld = inFlight.unheld ?? null;
+    if (
+        unheld !== null &&
+        live !== null &&
+        live.index === unheld.index &&
+        live.attempt === unheld.attempt &&
+        (live.phase === 'running' || live.phase === 'stopping') &&
+        trials[live.index]
+    ) {
+        return { kind: 'stopping', trial: trials[live.index], live };
     }
     if (live !== null && trials[live.index]) {
         const trial = trials[live.index];
