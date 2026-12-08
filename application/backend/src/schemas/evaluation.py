@@ -273,7 +273,12 @@ TrialStatus = Literal["pending", "running", "stopped", "scored", "skipped"]
 """``pending``; ``running`` (the model drives, the episode records); ``stopped`` (the episode was saved or lost,
 waiting for its result); ``scored`` (it has a result); ``skipped`` (its model was skipped; it never runs)."""
 
-TrialEndedBy = Literal["operator", "time_limit", "session_closed", "reset"]
+TrialEndedBy = Literal["operator", "time_limit", "session_closed", "recording_lost", "reset"]
+"""``session_closed`` and ``recording_lost`` (the recorder lost the episode while the model drove) interrupt an
+attempt: it is not scored, and Prepare retry runs it again."""
+
+INTERRUPTED_BY = frozenset({"session_closed", "recording_lost"})
+"""How an attempt ends interrupted: not scored, run again by Prepare retry."""
 
 TrialResult = Literal["success", "fail"]
 """What the operator scores a trial. Aborting a trial is not a result: an aborted attempt is not scored."""

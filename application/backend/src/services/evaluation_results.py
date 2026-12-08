@@ -13,7 +13,7 @@ import math
 from collections import Counter
 from typing import TYPE_CHECKING
 
-from schemas.evaluation import EvaluationResults, ModelResult, ModelSceneResult, SuccessStats
+from schemas.evaluation import INTERRUPTED_BY, EvaluationResults, ModelResult, ModelSceneResult, SuccessStats
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -41,7 +41,7 @@ def wilson_interval(successes: int, n: int, z: float = Z_95) -> tuple[float, flo
 
 def _aborted(trial: EvaluationTrial) -> int:
     """Attempts of the trial aborted: run again after an abort, or stopped by a closed session and not scored."""
-    interrupted = trial.status == "stopped" and trial.ended_by == "session_closed" and trial.result is None
+    interrupted = trial.status == "stopped" and trial.ended_by in INTERRUPTED_BY and trial.result is None
     return trial.aborts + interrupted
 
 

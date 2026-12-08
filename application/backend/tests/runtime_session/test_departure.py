@@ -63,10 +63,16 @@ async def test_a_receipt_from_before_a_release_is_not_a_hold(new_session, fake_c
     """r3 #5: a receipt is for the current latch; a release (new control) meanwhile makes it worthless."""
     session = await _held(new_session)
 
-    async def stale_receipt(robot_id):
+    async def stale_receipt(robot_id, instance=None):
         await asyncio.sleep(0.3)  # answered after the hold took the lock and unloaded
         session._releases += 1  # a new control was granted after the worker's answer
-        return HoldReceipt(held_at=datetime.datetime.now(tz=datetime.UTC), robot_id=str(robot_id), latch=1)
+        return HoldReceipt(
+            held_at=datetime.datetime.now(tz=datetime.UTC),
+            robot_id=str(robot_id),
+            latch=1,
+            instance=instance or "",
+            releases=0,
+        )
 
     monkeypatch.setattr(session, "_robot_holds", stale_receipt)
     with pytest.raises(RuntimeSessionCommandError) as refused:
@@ -83,9 +89,9 @@ async def test_a_hold_that_waited_through_a_swap_latches_the_follower_loaded_now
     asked: list[int] = []
     robot_holds = session._robot_holds
 
-    async def counted(robot_id):
+    async def counted(robot_id, instance=None):
         asked.append(session._epoch)
-        return await robot_holds(robot_id)
+        return await robot_holds(robot_id, instance)
 
     monkeypatch.setattr(session, "_robot_holds", counted)
     taken, release = asyncio.Event(), asyncio.Event()
@@ -106,7 +112,7 @@ async def test_a_hold_that_waited_through_a_swap_latches_the_follower_loaded_now
     await asyncio.wait_for(swapping, 30)
     held = await asyncio.wait_for(holding, 30)
     assert held.held_at is not None
-    assert len(asked) == 2 and asked[1] > asked[0]  # asked again, of the follower now loaded
+    assert asked[-1] > asked[0]  # the proof came from the follower now loaded, asked after the swap
 
 
 async def test_the_worker_refuses_to_hold_for_another_robot(new_session, fake_cameras) -> None:
@@ -184,3 +190,79 @@ async def test_a_timed_out_release_and_hold_never_leaves_the_lock_taken(new_sess
     assert not session._lock.locked()
     session.resume()
     await asyncio.wait_for(session.set_control(None), 5)  # the session still takes commands
+
+
+def _write_action(session, shoulder_lift: float) -> None:
+    """What a late or stray writer would command: the arm must not follow it while held."""
+    from runtime_session.store import ACTION
+
+    target = list(FOLLOWER_START)
+    target[1] = shoulder_lift
+    session._store.write(ACTION, target, timestamp=time.monotonic())
+
+
+async def test_a_release_while_the_hold_waits_for_the_lock_never_returns_the_old_receipt(
+    new_session, fake_cameras
+) -> None:
+    """r4 #2: the early latch confirmed, then a Start released the worker while hold() waited for the lock; the
+    receipt must prove the latch in force when it returns."""
+    session = await _held(new_session)
+    taken, release = asyncio.Event(), asyncio.Event()
+
+    async def busy() -> None:
+        async with session._lock:
+            taken.set()
+            await release.wait()
+            await session.release_follower()  # a Start's release, under the lock
+
+    hog = asyncio.create_task(busy())
+    await taken.wait()
+    holding = asyncio.create_task(session.hold())
+    await asyncio.sleep(1.0)  # the early latch has long confirmed
+    release.set()
+    await hog
+    held = await asyncio.wait_for(holding, 30)
+    assert held.held_at is not None
+    before = session.follower_reading()[0]["shoulder_lift.pos"]
+    _write_action(session, FOLLOWER_START[1] + 20.0)
+    await asyncio.sleep(0.5)
+    assert session.follower_reading()[0]["shoulder_lift.pos"] == pytest.approx(before, abs=0.05)  # latched now
+
+
+async def test_a_hold_during_a_reconnect_proves_the_new_worker(new_session, fake_cameras) -> None:
+    """r4 #2: a stop while a reconnect replaces the follower's worker: the receipt names the worker installed."""
+    session = await _held(new_session)
+    old = session._environment.value.environment.follower_instance
+    reconnecting = asyncio.create_task(session.reload_environment())
+    await asyncio.sleep(0.05)
+    held = await asyncio.wait_for(session.hold(), 30)
+    await reconnecting
+    new = session._environment.value.environment.follower_instance
+    assert held.held_at is not None and new is not None and new != old
+    await _until(lambda: session.follower_reading()[0] is not None)
+    before = session.follower_reading()[0]["shoulder_lift.pos"]
+    _write_action(session, FOLLOWER_START[1] + 20.0)
+    await asyncio.sleep(0.5)
+    assert session.follower_reading()[0]["shoulder_lift.pos"] == pytest.approx(before, abs=0.05)
+
+
+async def test_a_closed_socket_stops_the_control_before_any_teardown_lock(new_session, fake_cameras) -> None:
+    """r4 (r3 #6): the socket closed while the session lock was taken: no control write after close."""
+    session = await _held(new_session)
+    await session.set_control(TeleopControlConfig())
+    control = session._control.value
+    taken, release = asyncio.Event(), asyncio.Event()
+
+    async def busy() -> None:
+        async with session._lock:
+            taken.set()
+            await release.wait()
+
+    hog = asyncio.create_task(busy())
+    await taken.wait()
+    closing = asyncio.create_task(session.__aexit__(None, None, None))
+    await asyncio.sleep(0.1)
+    assert control.gate.revoked  # before the teardown has the lock
+    release.set()
+    await hog
+    await asyncio.wait_for(closing, 30)

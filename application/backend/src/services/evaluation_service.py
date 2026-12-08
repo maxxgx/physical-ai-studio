@@ -20,6 +20,7 @@ from db.schema import DatasetDB, ModelDB, ProjectEnvironmentDB, SnapshotDB
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType
 from repositories.evaluation_repo import EvaluationRepository, SceneSetRepository, TrialWrite
 from schemas.evaluation import (
+    INTERRUPTED_BY,
     LABEL_COLORS,
     MAX_LABELS,
     TIMEOUT_LABEL,
@@ -617,7 +618,7 @@ class EvaluationService:
                 f"Trial {trial.index} has started again since (attempt {trial.attempt}, not {attempt}).",
                 error_code="stale_attempt",
             )
-        if trial.status == "stopped" and trial.ended_by == "session_closed" and trial.result is None:
+        if trial.status == "stopped" and trial.ended_by in INTERRUPTED_BY and trial.result is None:
             return EvaluationError(
                 f"Trial {trial.index} was interrupted: it is not scored; Prepare retry runs it again.",
                 error_code="trial_interrupted",

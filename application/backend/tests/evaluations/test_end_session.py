@@ -226,3 +226,36 @@ async def test_end_session_waits_for_an_old_follower_still_parking_in_a_reconnec
     await asyncio.wait_for(session._until_finished(None), 30)
     assert session._environment.value is None
     assert registry.get(session.id) is None
+
+
+async def test_end_session_joins_a_model_still_loading(session, registry, monkeypatch) -> None:
+    """Review r4 (r3 #1): a model candidate is acquired outside the slots; End cancels its load and waits for its
+    worker to exit."""
+    import contextlib
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from schemas.model import Model
+
+    await session.load_environment(make_environment())
+    entered, exited = asyncio.Event(), asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def slow_model(candidate):
+        try:
+            entered.set()
+            await asyncio.Event().wait()  # minutes of loading
+            yield candidate
+        finally:
+            await asyncio.sleep(0.5)  # the worker takes a while to exit
+            exited.set()
+
+    monkeypatch.setattr(session, "_process_model", lambda *_a, **_k: SimpleNamespace())
+    monkeypatch.setattr(session, "_leased_model", slow_model)
+    model = Model.model_construct(id=uuid4(), name="pi05")
+    loading = asyncio.create_task(session.load_model(model, "torch", "cpu"))
+    await asyncio.wait_for(entered.wait(), 10)
+    await end_runtime_session(session.id, registry)
+    assert exited.is_set()  # End confirmed only once the candidate's worker was gone
+    with pytest.raises(BaseException):
+        await loading

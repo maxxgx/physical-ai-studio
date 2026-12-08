@@ -115,7 +115,7 @@ from schemas.runtime_session import (
 from services.camera_claims import CameraClaim, settings_from_camera
 from settings import get_settings
 from workers import dataset_worker as dataset_rpc
-from workers.base import WorkerStartupError
+from workers.base import WorkerExitUnconfirmedError, WorkerStartupError
 from workers.dataset_worker import RecordingStatus
 from workers.robot_worker import RobotWorker, hold_key, release_key
 
@@ -167,6 +167,9 @@ _FIRST_WRITE_POLLS = 10
 
 _HANDOFF_WAIT_S = 0.1
 """A takeover that waited longer than this for the session's lock counts its dwell again."""
+
+_HOLD_TRIES = 3
+"""How many times a hold asks for fresh proof when the follower changed or was released while it confirmed."""
 
 _HOLD_COMMAND_S = 15.0
 """How long ``release_and_hold`` waits for the worker's receipt before it answers ``hold_unconfirmed``."""
@@ -331,16 +334,34 @@ class RuntimeSession:
         self._teardown_task: asyncio.Task[None] | None = None
         self._force = asyncio.Event()  # End session: the teardown stops waiting for the lock
         self._model_loading = asyncio.Lock()  # model loads queue here, holding the session's lock only briefly
-        # Every release of the follower's latch (a receipt from before one proves nothing now); a departure hold was
-        # asked (no takeover or Start is granted until ``resume``); Starts (episode ids) that took the follower from
-        # what drove it; a priority latch asked outside the locks.
-        # And Starts stopped before they handed over, by episode id.
-        self._releases, self._departing, self._start_touched, self._cancelled_starts, self._latching = (
+        # In order: every release of the follower's latch (a receipt from before one proves nothing now); a departure
+        # hold was asked (no takeover or Start is granted until ``resume``); Starts (episode ids) that took the
+        # follower from what drove it; Starts stopped before they handed over; a priority latch asked outside the
+        # locks; model loads in progress (no slot holds them yet) and their workers that did not exit; a Start's
+        # opened episode token, kept until it is discarded or handed over; the model control granted for an episode
+        # (its id, token and control) while it drives; episodes lost while a model drove, with why.
+        (
+            self._releases,
+            self._departing,
+            self._start_touched,
+            self._cancelled_starts,
+            self._latching,
+            self._model_loads,
+            self._candidates_unconfirmed,
+            self._opened_starts,
+            self._model_grant,
+            self._lost,
+        ) = (
             0,
             False,
             set[str](),
             set[str](),
             cast("asyncio.Future[HoldReceipt] | None", None),
+            set[asyncio.Task[Any]](),
+            list[Any](),
+            dict[str, str](),
+            cast("tuple[str, str, Control] | None", None),
+            dict[str, str](),
         )
 
     async def __aenter__(self) -> Self:
@@ -352,6 +373,7 @@ class RuntimeSession:
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
+        self._priority_stop()  # the socket closed: nothing drives the arm from now, before any teardown lock
         await self._teardown("socket closed", notify=False)
 
     async def stop(self) -> None:
@@ -372,6 +394,7 @@ class RuntimeSession:
         else:
             self._force.set()
         if self._teardown_task is None:
+            self._priority_stop()
             self.closed.set()
             self._teardown_task = asyncio.create_task(self._run_teardown("ended", notify=True), name=f"end-{self.id}")
         await self._until_finished(within)
@@ -415,6 +438,7 @@ class RuntimeSession:
         """Unload everything and unregister, once: every caller (the socket, a stop, End session) waits for the
         same teardown, which ends only when every worker has exited."""
         if self._teardown_task is None:
+            self._priority_stop()
             self.closed.set()
             self._teardown_task = asyncio.create_task(self._run_teardown(reason, notify=notify), name=f"end-{self.id}")
         await self._until_finished(None)
@@ -459,8 +483,15 @@ class RuntimeSession:
                         except Exception:
                             logger.exception("Session {}: closing, the {} did not unload cleanly", self.id, slot.name)
                     self._drop_store()
+                # A model still loading outside the slots: cancelled, and its worker joined (closed by its loader).
+                loads = [task for task in self._model_loads if task.get_loop() is asyncio.get_running_loop()]
+                for task in loads:
+                    task.cancel()
+                if loads:
+                    await asyncio.wait(loads)
                 # A killed worker that is still alive is not gone: the teardown is confirmed only once it is.
                 unconfirmed = [worker for slot in slots for worker in slot.unconfirmed]
+                unconfirmed += self._candidates_unconfirmed
                 while any(worker.is_alive() for worker in unconfirmed):  # noqa: ASYNC110 - no awaitable exit
                     await asyncio.sleep(0.2)
             finally:
@@ -1308,6 +1339,9 @@ class RuntimeSession:
             # The slow part (a model can take minutes to load) runs without the session's lock, so a hold, a stop,
             # a takeover or End session never waits behind it.
             stack = AsyncExitStack()
+            loading = asyncio.current_task()
+            if loading is not None:
+                self._model_loads.add(loading)  # End cancels it and waits for its worker, though no slot holds it
             try:
                 await stack.enter_async_context(self._leased_model(candidate))
                 async with self._lock:
@@ -1320,8 +1354,13 @@ class RuntimeSession:
                     self._model.adopt(stack, candidate)
             except BaseException:
                 with anyio.CancelScope(shield=True):
-                    await stack.aclose()
+                    try:
+                        await stack.aclose()
+                    except WorkerExitUnconfirmedError as error:
+                        self._candidates_unconfirmed.append(error.worker)
                 raise
+            finally:
+                self._model_loads.discard(loading)  # type: ignore[arg-type]
             logger.info("Session {} loaded model {!r} ({}, {})", self.id, model.name, backend, device)
         self._emit(StateMessage(data=self.state()))
 
@@ -1510,27 +1549,20 @@ class RuntimeSession:
                     await self._control.unload()
                     _hold(environment.store)
                     token = await self._open_model_episode(command)
+                    self._opened_starts[command.episode_id] = token  # kept until discarded or handed over
                     try:
-                        # Loaded with its gate shut: through release, observer start-up and worker entry, none of
-                        # its actions reaches the store. Only the grant below opens it.
-                        self._check_start_alive(command)
-                        control = await self._control.load(
-                            self._watched_control(command.control, environment, granted=False)
-                        )
-                        # The episode it records into must still be open (a lost camera discards it).
-                        await self._check_episode_open(token, command)
-                        # The grant: everything checked at the very moment the model may move the arm.
-                        self._check_start_alive(command)
-                        self._refuse_departing()
-                        self._check_still_ours(command, loaded)
-                        self._check_follower_reading()
-                        control.gate.grant()
+                        await self._load_and_grant(command, loaded, token)
+                    except asyncio.CancelledError:
+                        # Cancelled (the runner's Start budget ran out): nothing awaited here any more. The control's
+                        # writes stop and the arm latches now; the opened episode is kept by its token for the
+                        # runner to discard once the arm holds (``discard_opened``).
+                        self._model_grant = None
+                        if (started := self._control.value) is not None:
+                            started.gate.revoke()
+                        self.latch_now()
+                        raise
                     except Exception as error:
-                        await self._control.unload()
-                        _hold(environment.store)
-                        self.latch_now()  # released for the control: latched again at once; the runner asks the receipt
-                        start = StartEpisodeCommand(request_id="", task=command.task, dataset_id=command.dataset_id)
-                        await self._discard_started_episode(start, token)
+                        await self._roll_back_start(command, environment, token)
                         if isinstance(error, RuntimeSessionCommandError) and error.error_code in _START_ENDED:
                             raise
                         raise RuntimeSessionCommandError(
@@ -1541,6 +1573,32 @@ class RuntimeSession:
             acked = datetime.datetime.now(tz=datetime.UTC)
             logger.info("Session {} started model episode {}: {}", self.id, command.episode_id, command.task)
             return ModelEpisodeStarted(start_token=token, control_acked_at=acked, model=model.state())
+
+    async def _load_and_grant(self, command: StartModelEpisodeCommand, loaded: LoadedEnvironment, token: str) -> None:
+        """Hold the lock. Load the model control shut, then grant it, every check made at the grant itself."""
+        # Loaded with its gate shut: through release, observer start-up and worker entry, none of its actions reaches
+        # the store. Only the grant below opens it.
+        self._check_start_alive(command)
+        control = await self._control.load(self._watched_control(command.control, loaded.environment, granted=False))
+        # The episode it records into must still be open (a lost camera discards it).
+        await self._check_episode_open(token, command)
+        # The grant: everything checked at the very moment the model may move the arm.
+        self._check_start_alive(command)
+        self._refuse_departing()
+        self._check_still_ours(command, loaded)
+        self._check_follower_reading()
+        control.gate.grant()
+        self._model_grant = (command.episode_id, token, control)  # it drives only while that episode is open
+        self._opened_starts.pop(command.episode_id, None)
+
+    async def _roll_back_start(self, command: StartModelEpisodeCommand, environment: Environment, token: str) -> None:
+        """Hold the lock. Nothing drives, the arm latches again at once, and the opened episode is discarded."""
+        await self._control.unload()
+        _hold(environment.store)
+        self.latch_now()  # released for the control: latched again at once; the runner asks the receipt
+        start = StartEpisodeCommand(request_id="", task=command.task, dataset_id=command.dataset_id)
+        await self._discard_started_episode(start, token)
+        self._opened_starts.pop(command.episode_id, None)
 
     def _start_model(self, command: StartModelEpisodeCommand) -> ProcessModel:
         """The loaded model, if it and the recording are what the Start expects, with no episode open.
@@ -1567,6 +1625,35 @@ class RuntimeSession:
         if recording.status.is_recording:
             raise RuntimeSessionCommandError("An episode is already open.", error_code="episode_open")
         return model
+
+    async def discard_opened(self, episode_id: str, dataset_id: UUID) -> None:
+        """Discard the episode a cancelled Start opened, that exact one (by its start token, or its id if the token
+        never came back), once the arm holds. Nothing if it is not open.
+
+        Raises:
+            RuntimeSessionCommandError: The recorder refused, or the episode is still open after (``episode_open``).
+        """
+        token = self._opened_starts.get(episode_id)
+        async with self._locked_unless_closed():
+            status = await self.bus.request(dataset_rpc.STATUS, dataset_rpc.Empty(), RecordingStatus, timeout=5.0)
+            if status.is_recording and (status.episode_id == episode_id or status.start_token == token):
+                if token is not None:
+                    start = StartEpisodeCommand(request_id="", task="", dataset_id=dataset_id)
+                    await self._discard_started_episode(start, token)
+                else:
+                    discard = DiscardEpisodeCommand(request_id="", dataset_id=dataset_id, episode_id=episode_id)
+                    await self.bus.request(command_key("discard_episode"), discard, RecordingStatus, timeout=5.0)
+                status = await self.bus.request(dataset_rpc.STATUS, dataset_rpc.Empty(), RecordingStatus, timeout=5.0)
+                if status.is_recording and status.episode_id == episode_id:
+                    raise RuntimeSessionCommandError(
+                        "The episode of the cancelled Start is still open.", error_code="episode_open"
+                    )
+            self._opened_starts.pop(episode_id, None)
+        self._emit(StateMessage(data=self.state()))
+
+    def episode_lost(self, episode_id: str) -> str | None:
+        """Why the episode a model drove was lost (the recorder discarded it), or ``None``."""
+        return self._lost.get(episode_id)
 
     def start_touched(self, token: str) -> bool:
         """Whether the Start with this token (its episode id) took the follower from what drove it."""
@@ -1693,54 +1780,72 @@ class RuntimeSession:
     async def hold(self, episode_id: str = "") -> HeldReply:
         """Take the follower from whatever drives it and hold it, leaving the open episode open.
 
-        The receipt is for the follower loaded when this returns, from its current latch: if the environment was
-        swapped while the hold waited for the lock, the follower now loaded is latched and asked instead; a swap or
-        a release after that is reported (``hold_superseded``), never a success.
+        Latched at once, before any lock (the early latch). The receipt returned is fresh proof, asked after the
+        control is gone and under the lock, of the worker installed then (its instance id), and only if no
+        reconnect or release came after that request: otherwise it is asked again, and after ``_HOLD_TRIES`` it is
+        ``hold_superseded``, never a success.
 
         Raises:
             RuntimeSessionCommandError: No environment; ``session_closed`` (it closed while the hold waited);
                 ``hold_superseded``; ``follower_changed``.
         """
-        first = self._environment.require("Load an environment first.")
-        epoch, robot_id = self._epoch, first.state.robot_id
-        # First, before any lock, join or recorder work: no write of the running control lands any more, and the
-        # robot worker latches at its next tick (a trajectory already published stops there, not after the join).
-        if (control := self._control.value) is not None:
-            control.gate.revoke()
-        confirming = asyncio.ensure_future(self._robot_holds(robot_id))
-        try:
+        self._environment.require("Load an environment first.")
+        self._model_grant = None  # a deliberate end: the recording's end is not a loss
+        self.latch_now()  # revoked and latched before any lock, join or recorder work
+        for _ in range(_HOLD_TRIES):
             async with self._locked_unless_closed():
                 # Whatever the recorder's state: holding never waits for, or depends on, the episode. Which episode
                 # to save or discard is decided only afterwards (``_end_held_episode``).
                 loaded = self._environment.require("Load an environment first.")
-                if self._epoch != epoch:  # swapped while the hold waited: the follower now loaded is the one
-                    confirming.cancel()
-                    epoch, robot_id = self._epoch, loaded.state.robot_id
-                    confirming = asyncio.ensure_future(self._robot_holds(robot_id))
                 try:
                     with self._control_fence.changing():
                         await self._control.unload()
                         _hold(loaded.environment.store)
                 finally:
                     self._emit(StateMessage(data=self.state()))
-                releases = self._releases
-            held = await confirming
-            if self._epoch != epoch or self._releases != releases:
-                raise RuntimeSessionCommandError(
-                    "The follower was swapped or given a new control before it confirmed; it is not known to hold.",
-                    error_code="hold_superseded",
+                instance, releases, epoch = loaded.environment.follower_instance, self._releases, self._epoch
+                confirming = asyncio.ensure_future(self._robot_holds(loaded.state.robot_id, instance))
+            try:
+                held = await confirming
+            except BaseException:
+                confirming.cancel()
+                raise
+            current = self._environment.value
+            if (
+                instance is not None
+                and current is loaded
+                and self._epoch == epoch
+                and self._releases == releases
+                and current.environment.follower_instance == held.instance == instance
+            ):
+                logger.info(
+                    "Session {} holds follower worker {} (latch {}, release {}), episode {}",
+                    self.id,
+                    held.instance,
+                    held.latch,
+                    held.releases,
+                    episode_id,
                 )
-        except BaseException:
-            confirming.cancel()
-            raise
-        logger.info(
-            "Session {} holds follower {} (latch {}) before ending episode {}",
-            self.id,
-            robot_id,
-            held.latch,
-            episode_id,
+                return HeldReply(held_at=held.held_at)
+            logger.warning("Session {}: the follower changed or was released while it confirmed; asking again", self.id)
+        raise RuntimeSessionCommandError(
+            "The follower kept changing (a reconnect or a new control) before it confirmed; it is not known to hold.",
+            error_code="hold_superseded",
         )
-        return HeldReply(held_at=held.held_at)
+
+    def _priority_stop(self) -> None:
+        """As the session closes, before any teardown lock: no control write lands, and the follower is asked to
+        latch (once, unanswered; the teardown confirms by the worker's exit)."""
+        if (control := self._control.value) is not None:
+            control.gate.revoke()
+        if self._environment.value is None or self._bus is None:
+            return
+        asking = asyncio.ensure_future(
+            self.bus.request(
+                hold_key(f"{ENVIRONMENT}/follower"), self._hold_request(None), HoldReceipt, timeout=_HOLD_ASK_S
+            )
+        )
+        asking.add_done_callback(_ignore_result)
 
     def latch_now(self) -> None:
         """Priority stop, outside every lock: no write of the running control lands any more, and the follower's
@@ -1754,7 +1859,7 @@ class RuntimeSession:
             self._latching = asyncio.ensure_future(self._robot_holds(loaded.state.robot_id))
             self._latching.add_done_callback(_ignore_result)
 
-    async def _robot_holds(self, robot_id: UUID | None) -> HoldReceipt:
+    async def _robot_holds(self, robot_id: UUID | None, instance: str | None = None) -> HoldReceipt:
         """Ask the follower's robot worker to hold, and wait for its answer: the only proof the arm holds.
 
         A frozen or dead worker never answers: this keeps asking until it does or the session closes.
@@ -1764,6 +1869,7 @@ class RuntimeSession:
         """
         key = hold_key(f"{ENVIRONMENT}/follower")
         request = self._hold_request(robot_id)
+        request.instance = instance
         warned = False
         while not self.closed.is_set():
             try:
@@ -2267,7 +2373,22 @@ class RuntimeSession:
             await self._unload_dataset()  # it reported why itself
 
     def _on_recording(self, status: RecordingStatus) -> None:
-        """The dataset worker owns its recording state; show whatever it last announced."""
+        """The dataset worker owns its recording state; show whatever it last announced.
+
+        A model granted for an episode stops with it: if that episode is no longer the open one (a camera stopped, a
+        frame failed), the control is revoked and the arm latched at once.
+        """
+        grant = self._model_grant
+        if (
+            grant is not None
+            and (not status.is_recording or status.start_token != grant[1])
+            and self._control.value is grant[2]
+            and not grant[2].gate.revoked
+        ):
+            self._model_grant = None
+            self._lost[grant[0]] = status.error or "The recording stopped."
+            logger.error("Session {}: episode {} was lost while the model drove; holding", self.id, grant[0])
+            self.latch_now()
         if (recording := self._dataset.value) is not None:
             recording.status = status
             if status.error is not None:

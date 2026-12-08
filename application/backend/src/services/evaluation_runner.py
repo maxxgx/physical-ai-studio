@@ -549,6 +549,15 @@ class EvaluationRunner:
             # the trial (Stopping…) until the arm confirms it holds.
             session.cancel_start(running.episode_id)
             await self._secure_after_start(session, running)
+            # The arm holds: now the episode that Start opened, that exact one, before a retry is offered.
+            try:
+                await session.discard_opened(running.episode_id, running.dataset_id)
+            except Exception as discard_error:
+                raise EvaluationError(
+                    f"The trial did not start in time; the arm holds, but its episode could not be discarded "
+                    f"({discard_error}). End the session.",
+                    error_code="episode_open",
+                ) from error
             raise EvaluationError(
                 "The trial did not start in time; the arm holds. Start again.",
                 error_code="start_failed",
@@ -820,8 +829,15 @@ class EvaluationRunner:
         return stopped
 
     async def _time_limit(self, running: _Running, seconds: float) -> None:
-        """Hold, then save, then score Fail + Timeout; a failed save leaves the trial stopped and unscored."""
+        """Hold, then save, then score Fail + Timeout; a failed save leaves the trial stopped and unscored.
+
+        A motion deadline: at expiry the arm stops at once (revoked and latched, outside both locks, even while the
+        Start still writes the trial down); the receipted hold, the save and the score follow under the lock.
+        """
         await asyncio.sleep(seconds)
+        live = self._running.get(running.evaluation_id) is running and running.phase in {"starting", "running"}
+        if live and (session := self._registry.get(running.session_id)) is not None:
+            session.latch_now()
         try:
             async with self._locks[running.evaluation_id]:
                 if self._running.get(running.evaluation_id) is not running or running.phase != "running":
@@ -879,8 +895,12 @@ class EvaluationRunner:
             )
 
     async def _watch_session(self, running: _Running, session: RuntimeSession) -> None:
-        """Stop the trial as soon as its session closes (its page lost the connection), not at its time limit."""
-        while not session.finished.is_set():  # noqa: ASYNC110 - written off once its teardown is confirmed
+        """Stop the trial as soon as its session closes (its page lost the connection), not at its time limit, or as
+        soon as its recording is lost (the session already stopped the arm): interrupted, unscored."""
+        while not session.finished.is_set():
+            if (reason := session.episode_lost(running.episode_id)) is not None:
+                await self._stop_lost_recording(running, reason)
+                return
             await asyncio.sleep(0.2)
         try:
             async with self._locks[running.evaluation_id]:
@@ -890,6 +910,45 @@ class EvaluationRunner:
         except Exception:
             logger.exception(
                 "Evaluation {} trial {}: stopping after its session closed failed", running.evaluation_id, running.index
+            )
+
+    async def _stop_lost_recording(self, running: _Running, reason: str) -> None:
+        """The recorder lost the episode while the model drove: hold on a receipt, and stop the attempt as
+        interrupted (``recording_lost``), unscored; Prepare retry runs it again."""
+        async with self._locks[running.evaluation_id]:
+            if self._running.get(running.evaluation_id) is not running or running.phase != "running":
+                return
+            evaluation, trial = await self._read(running.project_id, running.evaluation_id, running.index)
+            if trial.status != "running" or trial.attempt != running.attempt:
+                return
+            try:
+                await self._hold(running, save=False, reason=None, owner="recording_lost")
+            except EvaluationError:
+                logger.exception(
+                    "Evaluation {} trial {}: its recording was lost and the arm did not confirm it holds",
+                    running.evaluation_id,
+                    running.index,
+                )
+                return  # Stopping…, unowned: the operator's stop or End session takes it over
+            if running.ending is not None:
+                with contextlib.suppress(Exception):
+                    await running.ending
+            async with self._db() as db:
+                await EvaluationService(db).trial_stopped(
+                    running.project_id,
+                    evaluation.id,
+                    trial,
+                    ended_by="recording_lost",
+                    episode_index=None,
+                    error=f"The recording was lost while the model drove: {reason}",
+                    held_at=running.held_at,
+                )
+            self._let_go(running)
+            logger.warning(
+                "Evaluation {} trial {}: its recording was lost ({}); interrupted",
+                running.evaluation_id,
+                running.index,
+                reason,
             )
 
     async def score_trial(
@@ -954,6 +1013,8 @@ class EvaluationRunner:
         Raises:
             EvaluationError: The attempt is not running (409); ``hold_unconfirmed`` / ``teardown_unconfirmed``.
         """
+        if request_id is not None:
+            await self._check_start_named(project_id, evaluation_id, index)
         early, during_start = self._stop_first(evaluation_id, index, attempt, request_id, session_id)
         async with self._locks[evaluation_id]:
             _evaluation, trial = await self._read(project_id, evaluation_id, index)
@@ -990,6 +1051,22 @@ class EvaluationRunner:
                     return (await EvaluationService(db).trial(project_id, evaluation_id, index))[1]
             async with self._db() as db:
                 return await EvaluationService(db).trial_reset(project_id, evaluation_id, trial)
+
+    async def _check_start_named(self, project_id: UUID, evaluation_id: UUID, index: int) -> None:
+        """Before anything is latched: a stop naming a Start of trial ``index`` while another trial runs, or for a
+        trial that is no longer waiting to run, names no Start that could be driving.
+
+        Raises:
+            EvaluationError: ``start_mismatch``.
+        """
+        live = self._running.get(evaluation_id)
+        if live is not None and live.index != index:
+            raise _start_mismatch(index)
+        if live is None:
+            async with self._db() as db:
+                _evaluation, trial = await EvaluationService(db).trial(project_id, evaluation_id, index)
+            if trial.status != "pending":
+                raise _start_mismatch(index)
 
     def _stop_first(
         self, evaluation_id: UUID, index: int, attempt: int | None, request_id: str | None, session_id: str | None
