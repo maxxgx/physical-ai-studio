@@ -456,6 +456,8 @@ async def test_trained_on_set_follows_the_recording_origin_and_survives_delete(c
         await session.commit()
     nodes = _named(_lineage(client, seeded, scene_set=spots["id"]))
     assert nodes["H"]["score"]["trained_on_set"] is True
+    results = client.get(f"/api/projects/{seeded.project_id}/evaluations/{run['id']}/results").json()
+    assert [m["trained_on_set"] for m in results["models"]] == [True]
 
 
 async def test_confirming_a_base_never_records_a_parent(client, db, seeded, family) -> None:

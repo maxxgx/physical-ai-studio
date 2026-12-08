@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from db.schema import ProjectEnvironmentDB
+from db.schema import DatasetDB, ModelDB, ProjectEnvironmentDB, SnapshotDB
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType
 from repositories.evaluation_repo import EvaluationRepository, SceneSetRepository, TrialWrite
 from schemas.evaluation import (
@@ -342,7 +342,43 @@ class EvaluationService:
         )
 
     async def results(self, project_id: UUID, evaluation_id: UUID) -> EvaluationResults:
-        return evaluation_results(await self.get_evaluation(project_id, evaluation_id))
+        evaluation = await self.get_evaluation(project_id, evaluation_id)
+        return evaluation_results(evaluation, await self.trained_on_set(evaluation))
+
+    async def trained_on_set(self, evaluation: Evaluation) -> set[UUID]:
+        """The evaluation's models trained on recordings of its scene set: the model's dataset, or its training
+        snapshot's, has this set as its origin (kept when that evaluation is deleted)."""
+        key = evaluation.scene_set_origin_id
+        if key is None:
+            return set()
+        ids = [str(model.model_id) for model in evaluation.models]
+        models = (await self.session.scalars(select(ModelDB).where(ModelDB.id.in_(ids)))).unique().all()
+        snapshot_ids = [model.snapshot_id for model in models if model.snapshot_id]
+        snapshots = (
+            {
+                row.id: row.dataset_id
+                for row in (await self.session.scalars(select(SnapshotDB).where(SnapshotDB.id.in_(snapshot_ids)))).all()
+            }
+            if snapshot_ids
+            else {}
+        )
+        dataset_ids = {model.dataset_id for model in models} | set(snapshots.values())
+        dataset_ids.discard(None)
+        origins = {
+            row.id: row.origin
+            for row in (await self.session.scalars(select(DatasetDB).where(DatasetDB.id.in_(dataset_ids))))
+            .unique()
+            .all()
+        }
+
+        def trained(model: ModelDB) -> bool:
+            for dataset_id in (model.dataset_id, snapshots.get(model.snapshot_id or "")):
+                origin = origins.get(dataset_id) if dataset_id else None
+                if isinstance(origin, dict) and origin.get("scene_set_id") == key:
+                    return True
+            return False
+
+        return {UUID(model.id) for model in models if trained(model)}
 
     # Trial transitions, as the runner drives them
 

@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING
 from schemas.evaluation import EvaluationResults, ModelResult, ModelSceneResult, SuccessStats
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
+    from uuid import UUID
 
     from schemas.evaluation import Evaluation, EvaluationTrial
 
@@ -45,7 +46,8 @@ def _aborted(trial: EvaluationTrial) -> int:
 
 
 def _stats(trials: Iterable[EvaluationTrial]) -> SuccessStats:
-    trials = list(trials)
+    """Over the trials planned to run: a skipped trial is never planned, scored or aborted."""
+    trials = [trial for trial in trials if trial.status != "skipped"]
     scored = [trial for trial in trials if trial.status == "scored" and trial.result is not None]
     successes = sum(trial.result == "success" for trial in scored)
     interval = wilson_interval(successes, len(scored))
@@ -61,15 +63,28 @@ def _stats(trials: Iterable[EvaluationTrial]) -> SuccessStats:
     )
 
 
-def evaluation_results(evaluation: Evaluation) -> EvaluationResults:
-    """Success per model and scene, and per model over every scene."""
+def _skipped(trials: Iterable[EvaluationTrial]) -> int:
+    return sum(trial.status == "skipped" for trial in trials)
+
+
+def _not_run(trials: Iterable[EvaluationTrial]) -> int:
+    """Trials neither scored nor skipped: pending, running, or stopped without a result."""
+    return sum(trial.status not in {"scored", "skipped"} for trial in trials)
+
+
+def evaluation_results(evaluation: Evaluation, trained_on_set: Collection[UUID] = ()) -> EvaluationResults:
+    """Success per model and scene, and per model over every scene; ``trained_on_set``: the models trained on
+    recordings of this evaluation's scene set."""
+
+    def trials_of(model_id: UUID, scene_id: str | None = None) -> list[EvaluationTrial]:
+        return [t for t in evaluation.trials if t.model_id == model_id and (scene_id is None or t.scene_id == scene_id)]
+
     cells = [
         ModelSceneResult(
             model_id=model.model_id,
             scene_id=scene.id,
-            **_stats(
-                t for t in evaluation.trials if t.model_id == model.model_id and t.scene_id == scene.id
-            ).model_dump(),
+            skipped=_skipped(trials_of(model.model_id, scene.id)),
+            **_stats(trials_of(model.model_id, scene.id)).model_dump(),
         )
         for model in evaluation.models
         for scene in evaluation.scenes
@@ -78,7 +93,10 @@ def evaluation_results(evaluation: Evaluation) -> EvaluationResults:
         ModelResult(
             model_id=model.model_id,
             name=model.name,
-            **_stats(t for t in evaluation.trials if t.model_id == model.model_id).model_dump(),
+            trained_on_set=model.model_id in trained_on_set,
+            skipped=_skipped(trials_of(model.model_id)),
+            not_run=_not_run(trials_of(model.model_id)),
+            **_stats(trials_of(model.model_id)).model_dump(),
         )
         for model in evaluation.models
     ]

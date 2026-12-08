@@ -467,7 +467,28 @@ class Evaluation(EvaluationSummary):
         editable = latest_editable(self.trials)
         for trial in self.trials:
             trial.editable = trial.index == editable
+        self.model_scores = model_scores(self.models, self.trials)
         return self
+
+
+def model_scores(models: list[EvaluationModel], trials: list[EvaluationTrial]) -> list[ModelScore]:
+    """Each model's score in pick order (its slot): scored trials, successes, trials planned to run, skipped."""
+    scores = []
+    for slot, model in enumerate(models):
+        mine = [trial for trial in trials if trial.model_id == model.model_id]
+        scored = [trial for trial in mine if trial.status == "scored" and trial.result is not None]
+        skipped = sum(trial.status == "skipped" for trial in mine)
+        scores.append(
+            ModelScore(
+                model_id=model.model_id,
+                slot=slot,
+                successes=sum(trial.result == "success" for trial in scored),
+                n=len(scored),
+                planned=len(mine) - skipped,
+                skipped=skipped,
+            )
+        )
+    return scores
 
 
 def latest_editable(trials: list[EvaluationTrial]) -> int | None:
