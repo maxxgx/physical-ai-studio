@@ -180,11 +180,25 @@ class EvaluationDraftService:
                 updated_at=stamp,
             )
             self.session.add(row)
-        else:
-            row.body = body.model_dump(mode="json")
-            row.updated_at = stamp
+            await self.session.commit()
+            return await self._draft(row)
+        # Conditional in the write itself: a Start that consumed the draft meanwhile wins, and this save changes
+        # nothing (the body it started stays the draft's body).
+        saved = await self.session.execute(
+            update(EvaluationDraftDB)
+            .where(EvaluationDraftDB.id == str(draft_id), EvaluationDraftDB.submitted_evaluation_id.is_(None))
+            .values(body=body.model_dump(mode="json"), updated_at=stamp)
+            .execution_options(synchronize_session=False)
+        )
         await self.session.commit()
-        return await self._draft(row)
+        fresh = await self._row(project_id, draft_id)
+        if saved.rowcount != 1 or fresh is None:  # type: ignore[attr-defined]
+            raise EvaluationError(
+                "This setup was started; duplicate it to change it.",
+                error_code="draft_submitted",
+                details={"submitted_evaluation_id": fresh.submitted_evaluation_id if fresh else None},
+            )
+        return await self._draft(fresh)
 
     # What Start checks
 
@@ -288,6 +302,24 @@ class EvaluationDraftService:
             return None
         return await EvaluationService(self.session).get_evaluation(project_id, UUID(evaluation_id))
 
+    async def _require_started_with(self, draft_id: UUID, row: EvaluationDraftDB, acknowledged: str | None) -> None:
+        """A repeated Start is the started evaluation only with the hash that evaluation was started from.
+
+        Raises:
+            EvaluationError: ``draft_changed`` (409).
+        """
+        consumed = await self.session.scalar(
+            select(EvaluationDB.draft_hash).where(EvaluationDB.draft_id == str(draft_id))
+        )
+        expected = consumed or body_hash(row.body)  # an evaluation from before the hash was kept: the read-only body
+        if acknowledged is not None and acknowledged != expected:
+            raise EvaluationError(
+                "This setup was started with other settings than the ones you saw (another tab?); open that run "
+                "or review the setup.",
+                error_code="draft_changed",
+                details={"body_hash": expected, "submitted_evaluation_id": row.submitted_evaluation_id},
+            )
+
     async def start(self, project_id: UUID, draft_id: UUID, acknowledged: str | None = None) -> tuple[Evaluation, bool]:
         """Make the draft's recording and evaluation, in one transaction; the evaluation already made if any.
 
@@ -303,9 +335,10 @@ class EvaluationDraftService:
             raise ResourceNotFoundError(ResourceType.EVALUATION_DRAFT, draft_id)
         # A consumed draft's body is the body it started (a submitted draft is read-only, and it is consumed only if
         # unchanged since it was checked): every success, the idempotent one too, is for the acknowledged body only.
-        _require_acknowledged(row, acknowledged)
         if (started := await self._started(project_id, draft_id)) is not None:
+            await self._require_started_with(draft_id, row, acknowledged)
             return started, False
+        _require_acknowledged(row, acknowledged)
         if row.submitted_evaluation_id:
             raise _consumed(row.submitted_evaluation_id)
         seen_at = row.updated_at
@@ -379,7 +412,9 @@ class EvaluationDraftService:
         try:
             self.session.add(DatasetMapper.to_schema(dataset))
             await self.session.flush()
-            self.session.add(EvaluationMapper.to_schema(evaluation))
+            evaluation_row = EvaluationMapper.to_schema(evaluation)
+            evaluation_row.draft_hash = body_hash(row.body)  # the body checked above, consumed below only if unchanged
+            self.session.add(evaluation_row)
             await self.session.flush()
             # Consumed once and for good: only a draft no Start has consumed takes this evaluation.
             consumed = await self.session.execute(
@@ -399,9 +434,8 @@ class EvaluationDraftService:
             # Another Start of this draft got there first.
             await self.session.rollback()
             fresh = await self._row(project_id, draft_id)
-            if fresh is not None:
-                _require_acknowledged(fresh, acknowledged)  # the winner may have started another body
-            if (started := await self._started(project_id, draft_id)) is not None:
+            if (started := await self._started(project_id, draft_id)) is not None and fresh is not None:
+                await self._require_started_with(draft_id, fresh, acknowledged)  # the winner may have another body
                 return started, False
             if fresh is not None and fresh.submitted_evaluation_id:
                 raise _consumed(fresh.submitted_evaluation_id) from None

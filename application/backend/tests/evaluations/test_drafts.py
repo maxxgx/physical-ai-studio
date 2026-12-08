@@ -338,3 +338,56 @@ def test_an_already_started_draft_is_returned_only_for_the_body_that_started(cli
     assert (refused.status_code, refused.json()["error_code"]) == (409, "draft_changed")
     again = _start(client, seeded, str(draft_id), b_hash)
     assert (again.status_code, again.json()["id"]) == (200, started.json()["id"])
+
+
+async def test_a_save_that_raced_a_start_changes_nothing(db, seeded, client, monkeypatch) -> None:
+    """Review r4 #6: an autosave read the draft before Start consumed it and wrote after; the started body stays."""
+    from services import evaluation_drafts
+
+    started_body = EvaluationDraftBody.model_validate(_body(seeded, _set(client, seeded), trials_per_scene=3))
+    late_body = EvaluationDraftBody.model_validate(_body(seeded, _set(client, seeded)))
+    draft_id = uuid4()
+    async with db() as session:
+        await EvaluationDraftService(session).save(seeded.project_id, draft_id, started_body)
+    started_hash = evaluation_drafts.body_hash(started_body.model_dump(mode="json"))
+    stamp, raced = evaluation_drafts.now, [False]
+
+    async def start_meanwhile() -> None:
+        async with db() as other:
+            await EvaluationDraftService(other).start(seeded.project_id, draft_id, started_hash)
+
+    pending: list[asyncio.Task[None]] = []
+
+    def now_after_start():  # the save has read the draft (not yet submitted); Start runs before it writes
+        if not raced[0]:
+            raced[0] = True
+            pending.append(asyncio.get_running_loop().create_task(start_meanwhile()))
+        return stamp()
+
+    async with db() as session:
+        service = EvaluationDraftService(session)
+        row = await session.get(EvaluationDraftDB, str(draft_id))
+        assert row is not None and row.submitted_evaluation_id is None
+        monkeypatch.setattr(evaluation_drafts, "now", now_after_start)
+        save = service.save(seeded.project_id, draft_id, late_body)
+        orig_execute = session.execute
+
+        async def execute_after_start(*args, **kwargs):
+            if pending:
+                await pending.pop()  # Start commits first
+            return await orig_execute(*args, **kwargs)
+
+        monkeypatch.setattr(session, "execute", execute_after_start)
+        with pytest.raises(EvaluationError) as refused:
+            await save
+        assert refused.value.error_code == "draft_submitted"
+    monkeypatch.setattr(evaluation_drafts, "now", stamp)
+    async with db() as session:
+        row = await session.get(EvaluationDraftDB, str(draft_id))
+        assert row is not None and evaluation_drafts.body_hash(row.body) == started_hash
+        stored = await session.scalar(select(EvaluationDB.draft_hash).where(EvaluationDB.draft_id == str(draft_id)))
+        assert stored == started_hash
+        late_hash = evaluation_drafts.body_hash(late_body.model_dump(mode="json"))
+        with pytest.raises(EvaluationError) as changed:
+            await EvaluationDraftService(session).start(seeded.project_id, draft_id, late_hash)
+        assert changed.value.error_code == "draft_changed"
