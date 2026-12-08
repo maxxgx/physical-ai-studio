@@ -75,6 +75,16 @@ def _consumed(evaluation_id: str) -> EvaluationError:
     )
 
 
+def _require_acknowledged(row: EvaluationDraftDB, acknowledged: str | None) -> None:
+    """Raises: EvaluationError: ``draft_changed`` (409): the draft's body is not the one the client acknowledged."""
+    if acknowledged is not None and acknowledged != body_hash(row.body):
+        raise EvaluationError(
+            "This setup was changed since you last saw it (another tab?); review it, then start.",
+            error_code="draft_changed",
+            details={"body_hash": body_hash(row.body), "submitted_evaluation_id": row.submitted_evaluation_id},
+        )
+
+
 def body_hash(body: object) -> str:
     """A stable hash of a stored draft body (keys sorted), as clients acknowledge it."""
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -291,16 +301,13 @@ class EvaluationDraftService:
         row = await self._row(project_id, draft_id)
         if row is None:
             raise ResourceNotFoundError(ResourceType.EVALUATION_DRAFT, draft_id)
+        # A consumed draft's body is the body it started (a submitted draft is read-only, and it is consumed only if
+        # unchanged since it was checked): every success, the idempotent one too, is for the acknowledged body only.
+        _require_acknowledged(row, acknowledged)
         if (started := await self._started(project_id, draft_id)) is not None:
             return started, False
         if row.submitted_evaluation_id:
             raise _consumed(row.submitted_evaluation_id)
-        if acknowledged is not None and acknowledged != body_hash(row.body):
-            raise EvaluationError(
-                "This setup was changed since you last saw it (another tab?); review it, then start.",
-                error_code="draft_changed",
-                details={"body_hash": body_hash(row.body)},
-            )
         seen_at = row.updated_at
         body = EvaluationDraftBody.model_validate(row.body)
         problems = await self.problems(project_id, body)
@@ -391,9 +398,11 @@ class EvaluationDraftService:
         except (IntegrityError, _DraftTakenError):
             # Another Start of this draft got there first.
             await self.session.rollback()
+            fresh = await self._row(project_id, draft_id)
+            if fresh is not None:
+                _require_acknowledged(fresh, acknowledged)  # the winner may have started another body
             if (started := await self._started(project_id, draft_id)) is not None:
                 return started, False
-            fresh = await self._row(project_id, draft_id)
             if fresh is not None and fresh.submitted_evaluation_id:
                 raise _consumed(fresh.submitted_evaluation_id) from None
             raise

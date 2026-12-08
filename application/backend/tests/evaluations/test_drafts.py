@@ -324,3 +324,17 @@ def test_start_refuses_a_body_the_client_never_saw(client, db, seeded) -> None:
     started = _start(client, seeded, str(draft_id), changed["body_hash"])
     assert (started.status_code, started.json()["trials_per_scene"]) == (201, 3)
     assert client.post(f"/api/projects/{seeded.project_id}/evaluation-drafts/{draft_id}/start").status_code == 400
+
+
+def test_an_already_started_draft_is_returned_only_for_the_body_that_started(client, db, seeded) -> None:
+    """Review r3 #13: tab A acknowledged one body; tab B saved another and started it; A's Start must not be routed
+    into B's run. The same hash again is the idempotent repeat."""
+    draft_id = uuid4()
+    seen_by_a = _put(client, seeded, _body(seeded, _set(client, seeded)), draft_id).json()["body_hash"]
+    b_hash = _put(client, seeded, _body(seeded, _set(client, seeded), trials_per_scene=3), draft_id).json()["body_hash"]
+    started = _start(client, seeded, str(draft_id), b_hash)
+    assert started.status_code == 201
+    refused = _start(client, seeded, str(draft_id), seen_by_a)
+    assert (refused.status_code, refused.json()["error_code"]) == (409, "draft_changed")
+    again = _start(client, seeded, str(draft_id), b_hash)
+    assert (again.status_code, again.json()["id"]) == (200, started.json()["id"])
