@@ -50,6 +50,9 @@ DEFAULT_ROBOT_HZ = 100.0
 HOLD_CONFIRM_SAMPLES = 3
 """Fresh, settled measurements near the target in a row before a hold counts as applied."""
 
+HOLD_GAP_PERIODS = 2.0
+"""A gap between two measurements longer than this many sample periods restarts the confirmation window."""
+
 HOLD_CONFIRM_S = 0.6
 """...and spanning at least this long. A driver may repeat cached states for a short while when its bus drops
 replies (OpenArm's SocketCAN transport, for up to 0.5 s, stamped at read time); a streak longer than that cannot be
@@ -67,42 +70,55 @@ def release_key(component: str) -> str:
 
 
 class _Hold:
-    """A latched hold, in the child: its target and how far it is confirmed."""
+    """A latched hold, in the child: its target and the window of measurements that may confirm it.
 
-    def __init__(self, request: HoldRequest) -> None:
+    The window holds consecutive fresh measurements, each stamped after the hold was sent, with no gap longer than
+    ``HOLD_GAP_PERIODS`` sample periods. Every one must be within ``near`` of the target, and over the whole window
+    no joint may move more than ``settle`` in total (which bounds the velocity too: ``settle`` over
+    ``HOLD_CONFIRM_S``). Any gap, stale sample or excess starts the window again from the next measurement.
+    """
+
+    def __init__(self, request: HoldRequest, hz: float) -> None:
         self.near = np.asarray(request.near, dtype=np.float64)
         self.settle = np.asarray(request.settle, dtype=np.float64)
+        self.max_gap = HOLD_GAP_PERIODS / hz
         self.target: np.ndarray | None = None
         self.sent_at = 0.0
-        self.streak = 0
-        self.previous: np.ndarray | None = None
-        self.previous_stamp: float | None = None
-        self.streak_from: float | None = None
+        self.window: list[tuple[float, np.ndarray]] = []
+        self.last_stamp: float | None = None
         self.confirmed: HeldReply | None = None
         self.waiting: list[asyncio.Future[HeldReply]] = []
 
+    def _fits(self, positions: np.ndarray) -> bool:
+        return (
+            bool(np.all(np.isfinite(positions)))
+            and len(self.near) == len(positions) == len(self.settle)
+            and self.target is not None
+            and bool(np.all(np.abs(positions - self.target) <= self.near))
+        )
+
     def observe(self, positions: np.ndarray, stamp: float) -> None:
-        """Count a measurement towards the confirmation; a stale or moving one starts it again."""
+        """Add a measurement to the window, or start the window again."""
         if self.confirmed is not None or self.target is None:
             return
-        fresh = stamp > self.sent_at and (self.previous_stamp is None or stamp > self.previous_stamp)
-        finite = bool(np.all(np.isfinite(positions)))
-        near = (
-            finite and len(self.near) == len(positions) and bool(np.all(np.abs(positions - self.target) <= self.near))
-        )
-        settled = (
-            finite
-            and self.previous is not None
-            and len(self.settle) == len(positions)
-            and bool(np.all(np.abs(positions - self.previous) <= self.settle))
-        )
-        if fresh:
-            self.streak = self.streak + 1 if near and settled else 0
-            if self.streak == 1:
-                self.streak_from = stamp
-            self.previous, self.previous_stamp = positions.copy(), stamp
-        lasted = self.streak_from is not None and stamp - self.streak_from >= HOLD_CONFIRM_S
-        if self.streak >= HOLD_CONFIRM_SAMPLES and lasted:
+        if stamp <= self.sent_at or (self.last_stamp is not None and stamp <= self.last_stamp):
+            # Not a new measurement since the hold or since the last one: never counted. A driver repeating its
+            # last sample (stamped as it was read) eventually opens a gap that restarts the window.
+            return
+        gap = self.last_stamp is not None and stamp - self.last_stamp > self.max_gap
+        self.last_stamp = stamp
+        if gap or not self._fits(positions):
+            # A gap in feedback, or a measurement away from the target: the window starts again.
+            self.window = [(stamp, positions.copy())] if self._fits(positions) else []
+            return
+        self.window.append((stamp, positions.copy()))
+        first = self.window[0][1]
+        if not bool(np.all(np.abs(positions - first) <= self.settle)):
+            # Moved too far over the window (still moving, or drifting): start again from here.
+            self.window = [(stamp, positions.copy())]
+            return
+        lasted = self.window[-1][0] - self.window[0][0] >= HOLD_CONFIRM_S
+        if len(self.window) >= HOLD_CONFIRM_SAMPLES and lasted:
             self.confirmed = HeldReply(held_at=datetime.datetime.now(tz=datetime.UTC))
             for request in self.waiting:
                 if not request.done():
@@ -248,7 +264,7 @@ class RobotWorker(ProcessWorker["Robot"]):
     async def _on_hold(self, request: HoldRequest) -> HeldReply:
         """Latch (once), and answer once the hold is applied; asking again waits for the same hold."""
         if self._hold is None:
-            self._hold = _Hold(request)
+            self._hold = _Hold(request, self.hz)
         if self._hold.confirmed is not None:
             return self._hold.confirmed
         waiting: asyncio.Future[HeldReply] = asyncio.get_running_loop().create_future()
