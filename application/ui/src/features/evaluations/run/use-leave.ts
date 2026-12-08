@@ -39,11 +39,13 @@ export type LeaveState = 'idle' | 'confirm' | 'leaving' | 'ending';
 export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
     const { project_id } = useProjectId();
     const navigate = useNavigate();
-    const { state } = useRuntimeSession();
+    const { state, send } = useRuntimeSession();
     const results = paths.project.evaluations.show({ project_id, evaluation_id: evaluation.id ?? '' });
     const [leave, setLeave] = useState<{ state: LeaveState; target: string | null }>({ state: 'idle', target: null });
     const end = $api.useMutation('post', '/api/runtime/sessions/{session_id}/end');
-    const held = isArmHeld(run.phase);
+    // Between trials the leader may be driving the follower (teleop): that's not a hold until the session says so.
+    const isFollowingLeader = state?.control?.type === 'teleop';
+    const held = isArmHeld(run.phase) && !(run.phase.kind === 'between' && isFollowingLeader);
     const isConnected = state?.environment != null;
     const isLive = evaluation.live != null || run.phase.kind !== 'between';
     /** The session is gone while the server still has a trial live: what the arm does is not known. */
@@ -79,9 +81,16 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
             setLeave({ state: 'confirm', target });
             return;
         }
+        // Leaving disarms a takeover waiting for the leader, and hands a follower the leader drives back to a hold.
+        if (state?.takeover != null) {
+            void send({ command: 'cancel_takeover' });
+        }
         if (held && !isUnknown) {
             go(target);
             return;
+        }
+        if (run.phase.kind === 'between' && isFollowingLeader) {
+            void send({ command: 'set_control', control: null });
         }
         setLeave({ state: 'leaving', target });
     };
@@ -127,7 +136,8 @@ export const useLeave = (evaluation: SchemaEvaluation, run: RunController) => {
         return () => window.clearTimeout(timer);
     }, [isStopping]);
 
-    const session_id = state?.session_id ?? null;
+    // End the session that drives the trial (it may be another tab's), not this page's own.
+    const session_id = evaluation.live?.session_id ?? state?.session_id ?? null;
     const endSession = useCallback(async () => {
         if (session_id === null) {
             return;

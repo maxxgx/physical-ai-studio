@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, rs } from '@rstest/core';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { HttpResponse } from 'msw';
 
 import { SchemaEvaluationTrial } from '../../../api/openapi-spec';
 import { apiError } from '../../../test-utils/mocks/mock-api-error';
@@ -179,4 +180,120 @@ describe('Leaving the run page', () => {
         ).toBeInTheDocument();
         expect(screen.getByRole('button', { name: /Stopping…/ })).toBeInTheDocument();
     }, 15_000);
+
+    it('binds Esc during Starting… to the Start in flight, and aborts the attempt it acknowledges (never 0)', async () => {
+        const held = gate();
+        const view = renderRunPage({
+            evaluation: evaluationWith({ status: 'pending', attempt: 0 }, false),
+            state: state(),
+            simulated: true,
+            answers: {
+                start: async (trial) => {
+                    await held.promise;
+                    return HttpResponse.json({ ...trial, attempt: 1 } as never);
+                },
+            },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await userEvent.click(await screen.findByRole('button', { name: /^Start trial 01/ }));
+        expect(await screen.findByText('Starting…')).toBeInTheDocument();
+
+        await userEvent.keyboard('{Escape}');
+        expect(await screen.findByRole('button', { name: /Stopping…/ })).toBeInTheDocument();
+        expect(view.requests.some(({ path }) => path.startsWith('abort'))).toBe(false);
+
+        await act(async () => held.release());
+        await waitFor(() => expect(view.requests.find(({ path }) => path === 'abort 0')?.body).toEqual({ attempt: 1 }));
+    });
+
+    it('stops nothing when the Start in flight is refused, and says nothing about it', async () => {
+        const held = gate();
+        const view = renderRunPage({
+            evaluation: evaluationWith({ status: 'pending', attempt: 0 }, false),
+            state: state(),
+            simulated: true,
+            answers: {
+                start: async () => {
+                    await held.promise;
+                    return apiError(409, 'start_failed', 'The control did not load', { half: 'control' });
+                },
+            },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Reset/ }));
+        await userEvent.click(await screen.findByRole('button', { name: /^Start trial 01/ }));
+        await userEvent.keyboard('{Escape}');
+        await act(async () => held.release());
+
+        expect(await screen.findByRole('heading', { name: 'Prepare trial 01' })).toBeInTheDocument();
+        expect(view.requests.some(({ path }) => path.startsWith('abort'))).toBe(false);
+    });
+
+    it('keeps Stopping… when the server refuses the stop while it still runs the trial', async () => {
+        const view = renderRunPage({
+            evaluation: evaluationWith(RUNNING, true),
+            state: state(),
+            simulated: true,
+            answers: { abort: () => apiError(409, 'stale_attempt', 'Started again') },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Stop trial/ }));
+        await waitFor(() => expect(view.requests.some(({ path }) => path === 'abort 0')).toBe(true));
+        await view.setEvaluation(evaluationWith(RUNNING, true));
+
+        expect(await screen.findByRole('button', { name: /Stopping…/ })).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /Stop trial/ })).not.toBeInTheDocument();
+    });
+
+    it("ends the session that drives the trial, not this tab's own", async () => {
+        const held = gate();
+        const evaluation = evaluationWith(RUNNING, true);
+        evaluation.live = getMockedLiveTrial({ index: 0, phase: 'running', session_id: 'session-driving' });
+        const view = renderRunPage({
+            evaluation,
+            state: state(),
+            simulated: true,
+            answers: {
+                abort: async () => {
+                    await held.promise;
+                    return undefined;
+                },
+            },
+        });
+        await userEvent.click(await screen.findByRole('button', { name: /Stop trial/ }));
+        await userEvent.click(
+            await screen.findByRole('button', { name: 'End session…' }, { timeout: STUCK_AFTER_MS + 2000 })
+        );
+        await userEvent.click(
+            within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'End session' })
+        );
+
+        await waitFor(() => expect(view.requests.some(({ path }) => path.startsWith('end'))).toBe(true));
+        expect(view.requests.filter(({ path }) => path.startsWith('end')).map(({ path }) => path)).toEqual([
+            'end session-driving',
+        ]);
+    }, 15_000);
+
+    it('between trials, holds a follower the leader drives before it leaves, and disarms a waiting takeover', async () => {
+        const teleop = getMockedSessionState({
+            environment: getMockedSessionEnvironment({ cameras: [] }),
+            model: {
+                model_id: 'model-a',
+                name: 'a',
+                backend: 'openvino',
+                device: 'auto',
+                variant: 'original',
+                tasks: [],
+            },
+            control: { type: 'teleop', hz: 30, grace_s: 3 } as never,
+            takeover: { within_deg: 3, since: new Date().toISOString() },
+        });
+        const view = renderRunPage({ evaluation: evaluationWith({}, false), state: teleop, simulated: true });
+        await userEvent.click(await screen.findByRole('button', { name: 'Back' }));
+
+        await waitFor(() => expect(view.session.sent).toContainEqual({ command: 'set_control', control: null }));
+        expect(view.session.sent).toContainEqual({ command: 'cancel_takeover' });
+        expect(location()).toBe(RUN_PATH);
+
+        act(() => view.session.setState({ ...teleop, control: null, takeover: null }));
+        await waitFor(() => expect(location()).not.toBe(RUN_PATH));
+    });
 });

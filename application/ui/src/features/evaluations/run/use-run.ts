@@ -151,39 +151,48 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         const index = trial.index;
         setInFlight((current) => ({ ...current, starting: index }));
         setStartError(null);
-        try {
-            const started: SchemaEvaluationTrial = await start.mutateAsync({
-                params: path(index),
-                body: { session_id, attempt: trial.attempt ?? 0 },
+        // The Start in flight, for a stop pressed meanwhile: it resolves to the acknowledged attempt, or null.
+        const request = start
+            .mutateAsync({ params: path(index), body: { session_id, attempt: trial.attempt ?? 0 } })
+            .then((started: SchemaEvaluationTrial) => {
+                if (started.started_at) {
+                    setAcked({ index, attempt: started.attempt ?? 0, at: started.started_at });
+                }
+                return started;
+            })
+            .catch((error: unknown) => {
+                if (errorCode(error) === 'session_busy') {
+                    setIsWaitingForSave(true);
+                } else if (stopping.current === null) {
+                    setStartError(errorMessage(error, 'The trial did not start'));
+                }
+                return null;
+            })
+            .finally(() => {
+                startRequest.current = null;
+                setInFlight((current) => ({ ...current, starting: null }));
             });
-            if (started.started_at) {
-                setAcked({ index, attempt: started.attempt ?? 0, at: started.started_at });
-            }
-        } catch (error) {
-            if (errorCode(error) === 'session_busy') {
-                setIsWaitingForSave(true);
-            } else {
-                setStartError(errorMessage(error, 'The trial did not start'));
-            }
-        } finally {
-            setInFlight((current) => ({ ...current, starting: null }));
-        }
+        startRequest.current = { index, request };
+        await request;
     };
 
     /** The stop request in flight: every way out of the page waits for it (it answers once the arm is held). */
     const stopping = useRef<Promise<void> | null>(null);
+    const startRequest = useRef<{ index: number; request: Promise<SchemaEvaluationTrial | null> } | null>(null);
+    /** The attempt a stop is about, once known (a stop during Starting… learns it from the Start's answer). */
+    const stopAttempt = useRef(0);
     const stop = (send: () => Promise<unknown>, index: number, attempt: number) => {
+        stopAttempt.current = attempt;
         if (stopping.current !== null) {
             return stopping.current;
         }
         setInFlight((current) => ({ ...current, stopping: index }));
         const request = send()
             .then(() => undefined)
-            // A hold the arm did not confirm is still Stopping… (no message: End session is offered after 5 s).
-            .catch((error: unknown) => {
-                if (errorCode(error) === 'hold_unconfirmed') {
-                    setInFlight((current) => ({ ...current, unheld: { index, attempt } }));
-                }
+            // A stop the server refused, or a hold the arm did not confirm, is still Stopping… for that attempt (no
+            // message: End session is offered after 5 s); it clears once the server moves the trial on.
+            .catch(() => {
+                setInFlight((current) => ({ ...current, unheld: { index, attempt: stopAttempt.current } }));
             })
             .finally(() => {
                 stopping.current = null;
@@ -197,22 +206,37 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         if (phase.kind !== 'running' || trial === null) {
             return null;
         }
+        const attempt = evaluation.live?.index === trial.index ? evaluation.live.attempt : (trial.attempt ?? 0);
         return stop(
-            () => score.mutateAsync({ params: path(trial.index), body: { result, attempt: trial.attempt ?? 0 } }),
+            () => score.mutateAsync({ params: path(trial.index), body: { result, attempt } }),
             trial.index,
             trial.attempt ?? 0
         );
     };
-    /** Esc, and Stop and leave: hold, discard, unscored (the trial runs again). */
+    /**
+     * Esc, and Stop and leave: hold, discard, unscored (the trial runs again). Pressed during Starting…, the stop waits
+     * for the Start in flight and aborts the attempt it acknowledges (a refused Start leaves nothing to stop); it
+     * never names an attempt the server did not give (never 0).
+     */
     const abortTrial = () => {
         if (!isLive || trial === null) {
             return stopping.current;
         }
-        return stop(
-            () => abort.mutateAsync({ params: path(trial.index), body: { attempt: trial.attempt ?? 0 } }),
-            trial.index,
-            trial.attempt ?? 0
-        );
+        const index = trial.index;
+        const live = evaluation.live?.index === index ? evaluation.live : null;
+        const pendingStart = startRequest.current?.index === index ? startRequest.current.request : null;
+        const send = async () => {
+            const attempt = pendingStart !== null ? (await pendingStart)?.attempt : (live?.attempt ?? trial.attempt);
+            if (pendingStart !== null && attempt === undefined) {
+                return;
+            }
+            stopAttempt.current = attempt ?? 0;
+            if (!attempt) {
+                throw new Error('No acknowledged attempt to stop');
+            }
+            await abort.mutateAsync({ params: path(index), body: { attempt } });
+        };
+        return stop(send, index, live?.attempt ?? trial.attempt ?? 0);
     };
 
     const toggleLabel = (label_id: string, on: boolean) => {
