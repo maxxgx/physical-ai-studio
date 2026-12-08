@@ -82,6 +82,7 @@ from schemas.runtime_session import (
     HeldReply,
     HoldAndDiscardCommand,
     HoldAndSaveCommand,
+    HoldRequest,
     LoadDatasetCommand,
     LoadEnvironmentCommand,
     LoadModelCommand,
@@ -112,7 +113,7 @@ from settings import get_settings
 from workers import dataset_worker as dataset_rpc
 from workers.base import WorkerStartupError
 from workers.dataset_worker import RecordingStatus
-from workers.robot_worker import RobotWorker, hold_key
+from workers.robot_worker import RobotWorker, hold_key, release_key
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -145,6 +146,21 @@ _PARK_S = RobotWorker.stop_timeout_s + 5.0
 """How long a load waits for a closing session that holds one of its robots, which may park first."""
 
 _HOLD_ASK_S = 2.0
+
+_RELEASE_ASK_S = 5.0
+"""How long the follower may take to accept a new control after a hold; it stays held otherwise."""
+
+_UNCHECKED = 1e12
+"""A tolerance no measurement exceeds: the joint is not checked (JSON has no infinity)."""
+
+_HOLD_TOLERANCE: dict[str, tuple[float, float]] = {
+    "deg": (3.0, 0.1),
+    "rad": (0.05, 0.002),
+    "m": (0.003, 0.0001),
+    "normalized": (3.0, 0.1),
+    "unknown": (3.0, 0.1),
+}
+"""Per unit: how near the held target a measurement must be, and how little it may move from the last one."""
 """How long one ask for the follower's hold waits before asking again."""
 
 _COMMAND_WAIT_S = 600.0
@@ -288,7 +304,6 @@ class RuntimeSession:
         self._takeover_task: asyncio.Task[None] | None = None
         self._forced: asyncio.Task[None] | None = None
         self._model_loading = asyncio.Lock()  # model loads queue here, holding the session's lock only briefly
-        """``end``'s teardown, which does not wait for the lock."""
 
     async def __aenter__(self) -> Self:
         self._bus = Bus.host(self.id)
@@ -747,6 +762,7 @@ class RuntimeSession:
                 "use Record automatically on the recording page"
             )
         try:
+            await self.release_follower()  # a latched hold ignores every action until a new control is granted
             if isinstance(config, ModelControlConfig):
                 await self._start_observer(environment.store, hz=config.hz)
             control = build_control(
@@ -776,6 +792,7 @@ class RuntimeSession:
 
     @asynccontextmanager
     async def _autopilot_control(self, control: AutopilotControl) -> AsyncIterator[Control]:
+        await self.release_follower()
         async with self._reported(_CONTROL, control):
             yield control
 
@@ -1395,18 +1412,16 @@ class RuntimeSession:
             ) from error
         return status.start_token or ""
 
-    async def hold(self, dataset_id: UUID, episode_id: str) -> HeldReply:
+    async def hold(self, episode_id: str = "") -> HeldReply:
         """Take the follower from whatever drives it and hold it, leaving the open episode open.
 
         Raises:
-            RuntimeSessionCommandError: No environment, ``dataset_mismatch``, or ``session_closed`` (it closed while
-                the hold waited).
+            RuntimeSessionCommandError: No environment, or ``session_closed`` (it closed while the hold waited).
         """
         async with self._locked_unless_closed():
+            # Whatever the recorder's state: holding never waits for, or depends on, the episode. Which episode to
+            # save or discard is decided only afterwards (``_end_held_episode``).
             loaded = self._environment.require("Load an environment first.")
-            recording = self._dataset.value
-            if recording is None or recording.dataset.id != dataset_id:
-                raise RuntimeSessionCommandError("Another dataset is loaded.", error_code="dataset_mismatch")
             try:
                 with self._control_fence.changing():
                     await self._control.unload()
@@ -1426,10 +1441,11 @@ class RuntimeSession:
             RuntimeSessionCommandError: ``session_closed``; or what the worker refused.
         """
         key = hold_key(f"{ENVIRONMENT}/follower")
+        request = self._hold_request()
         warned = False
         while not self.closed.is_set():
             try:
-                return await self.bus.request(key, CommandDone(), HeldReply, timeout=_HOLD_ASK_S)
+                return await self.bus.request(key, request, HeldReply, timeout=_HOLD_ASK_S)
             except (TimeoutError, NoResponderError) as error:
                 if not warned:
                     logger.warning("Session {}: the follower has not confirmed its hold yet ({})", self.id, error)
@@ -1440,6 +1456,38 @@ class RuntimeSession:
                 raise RuntimeSessionCommandError(error.message, error_code=error.error_code) from error
         raise RuntimeSessionCommandError("The session closed.", error_code="session_closed")
 
+    def _hold_request(self) -> HoldRequest:
+        """How the follower proves a hold is applied, per joint, from each joint's unit; the gripper unchecked."""
+        loaded = self._environment.value
+        joints = loaded.environment.description.joints if loaded is not None else ()
+        names = loaded.environment.description.spec.joint_names if loaded is not None else ()
+        by_name = {joint.name: joint for joint in joints}
+        near, settle = [], []
+        for name in names:
+            joint = by_name.get(name)
+            if joint is not None and joint.role == "gripper":
+                tolerance = (_UNCHECKED, _UNCHECKED)
+            else:
+                tolerance = _HOLD_TOLERANCE.get(joint.unit if joint is not None else "unknown", _HOLD_TOLERANCE["deg"])
+            near.append(tolerance[0])
+            settle.append(tolerance[1])
+        return HoldRequest(near=near, settle=settle)
+
+    async def release_follower(self) -> None:
+        """Let the follower's robot worker follow ``action`` again after a hold: a new control (or a move) drives.
+
+        Raises:
+            RuntimeSessionCommandError: ``release_failed``: the worker did not take it, so it stays held.
+        """
+        try:
+            await self.bus.request(
+                release_key(f"{ENVIRONMENT}/follower"), CommandDone(), CommandDone, timeout=_RELEASE_ASK_S
+            )
+        except (TimeoutError, NoResponderError, BusRequestError) as error:
+            raise RuntimeSessionCommandError(
+                f"The arm did not take the new control and stays held: {error}", error_code="release_failed"
+            ) from error
+
     async def hold_and_end(
         self, dataset_id: UUID, episode_id: str, *, save: bool
     ) -> tuple[HeldReply, asyncio.Task[EpisodeEnded]]:
@@ -1447,7 +1495,7 @@ class RuntimeSession:
 
         The ending is also published on ``evt/episode_ended``. Teleoperation is never engaged.
         """
-        held = await self.hold(dataset_id, episode_id)
+        held = await self.hold(episode_id)
         task = asyncio.create_task(self._end_held_episode(dataset_id, episode_id, save=save))
         return held, task
 

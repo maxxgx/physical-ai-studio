@@ -897,6 +897,10 @@ class EvaluationRunner:
                 store = session.store
                 if store is None:
                     raise EvaluationError("The session has no follower.", error_code="no_environment")
+                try:
+                    await session.release_follower()  # a latched hold ignores the move otherwise
+                except RuntimeSessionCommandError as error:
+                    raise EvaluationError(error.message, error_code=error.error_code) from error
                 moved_s = await move_follower(store, start.joints)
                 arm = "moved"
             objects: ObjectsReset = "skipped"

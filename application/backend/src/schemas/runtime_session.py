@@ -593,6 +593,17 @@ class HoldAndDiscardCommand(BaseModel):
     episode_id: str = Field(max_length=64)
 
 
+class HoldRequest(BaseModel):
+    """Internal: hold the follower, and answer once that is applied.
+
+    Per joint, in ``joint_names`` order: how close to the held target a measurement must be (``near``) and how
+    little it may move from the one before (``settle``). Infinite for a joint that is not checked (the gripper).
+    """
+
+    near: list[float]
+    settle: list[float]
+
+
 class HeldReply(BaseModel):
     """The follower holds: nothing drives it."""
 
