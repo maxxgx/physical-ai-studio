@@ -32,9 +32,18 @@ from loguru import logger
 
 from db.engine import get_async_db_session_ctx
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType, RuntimeSessionCommandError
+from runtime_session.alignment import FRESH_S
 from runtime_session.bus import BusRequestError, NoResponderError, command_key
 from runtime_session.dataset import dataset_episodes
-from schemas.evaluation import LiveTrial, PreparedTrial, SceneResetDone, SceneStart, TrialRuntime, TrialScore
+from schemas.evaluation import (
+    LiveTrial,
+    PoseOffset,
+    PreparedTrial,
+    SceneResetDone,
+    SceneStart,
+    TrialRuntime,
+    TrialScore,
+)
 from schemas.runtime_session import (
     ExpectedModel,
     LoadDatasetCommand,
@@ -48,7 +57,7 @@ from services.evaluation_service import EvaluationService, check_label_ids, chec
 from services.scene_reset import capture_start, move_follower, reset_simulation_objects
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
     from uuid import UUID
 
@@ -64,11 +73,12 @@ if TYPE_CHECKING:
         EvaluationTrial,
         LivePhase,
         ObjectsReset,
+        Scene,
         SceneReset,
         StopReason,
         TrialEndedBy,
     )
-    from schemas.runtime_session import EpisodeEnded, SessionModel
+    from schemas.runtime_session import EpisodeEnded, SessionJoint, SessionModel
 
 _COMMAND_S = 600.0
 """How long one command may take: loading a model or a big dataset takes a while; the socket waits as long."""
@@ -387,6 +397,10 @@ class EvaluationRunner:
             raise EvaluationError(f"Prepare the trial first: {model.name} is not loaded.", error_code="model_not_ready")
         loaded = state.model
         assert loaded is not None  # noqa: S101 - checked by _is_loaded
+        # Measured as Start is pressed: how far the arm is from the scene's start pose (never a gate).
+        scene = next((s for s in evaluation.scenes if s.id == trial.scene_id), None)
+        reading, age = session.follower_reading()
+        offset = pose_offset(scene, state.environment.joints if state.environment else [], reading, age)
         attempt = trial.attempt + 1
         running = _Running(
             project_id=project_id,
@@ -399,7 +413,7 @@ class EvaluationRunner:
         )
         self._running[evaluation.id] = running
         try:
-            started = await self._start_episode(project_id, evaluation, trial, session, running, loaded)
+            started = await self._start_episode(project_id, evaluation, trial, session, running, loaded, offset)
         except BaseException:
             self._let_go(running)
             raise
@@ -427,6 +441,7 @@ class EvaluationRunner:
         session: RuntimeSession,
         running: _Running,
         loaded: SessionModel,
+        offset: PoseOffset | None,
     ) -> EvaluationTrial:
         command = StartModelEpisodeCommand(
             dataset_id=running.dataset_id,
@@ -453,12 +468,7 @@ class EvaluationRunner:
                     f"Prepare the trial again: {error.message}", error_code="model_not_ready"
                 ) from error
             raise EvaluationError(error.message, error_code=error.error_code) from error
-        runtime = TrialRuntime(
-            backend=reply.model.backend,
-            variant=reply.model.variant,
-            device_requested=reply.model.device,
-            device_resolved=reply.model.resolved_device,
-        )
+        runtime = trial_runtime(reply.model)
         try:
             async with self._db() as db:
                 return await EvaluationService(db).trial_started(
@@ -467,7 +477,7 @@ class EvaluationRunner:
                     trial,
                     started_at=reply.control_acked_at,
                     runtime=runtime,
-                    start_pose_offset=None,
+                    start_pose_offset=offset,
                 )
         except BaseException:
             # The model drives and records, but the trial could not say so: hold and drop the episode.
@@ -910,6 +920,40 @@ class EvaluationRunner:
         if frame is None:
             raise EvaluationError(f"Camera {camera_key!r} has no frame yet.", error_code="no_frame")
         return frame.value.copy()
+
+
+def pose_offset(
+    scene: Scene | None,
+    joints: Sequence[SessionJoint],
+    reading: Mapping[str, float] | None,
+    age_s: float | None,
+) -> PoseOffset | None:
+    """The follower against the scene's start pose, over the arm joints both have; ``None`` = not measured.
+
+    Not measured: the scene has no start pose, or there is no fresh follower reading, or no arm joint in common.
+    """
+    pose = scene.start.joints if scene is not None and scene.start is not None else None
+    if not pose or reading is None or age_s is None or age_s > FRESH_S:
+        return None
+    arm = [joint for joint in joints if joint.role == "arm" and joint.name in pose and joint.name in reading]
+    if not arm:
+        return None
+    offsets = {joint.name: round(float(reading[joint.name]) - float(pose[joint.name]), 3) for joint in arm}
+    worst = max(offsets, key=lambda name: abs(offsets[name]))
+    units = {joint.unit for joint in arm}
+    return PoseOffset(
+        unit=units.pop() if len(units) == 1 else "unknown", max=abs(offsets[worst]), worst=worst, joints=offsets
+    )
+
+
+def trial_runtime(model: SessionModel) -> TrialRuntime:
+    """How the model ran, as the session acknowledged it; the resolved device only if the worker reported one."""
+    return TrialRuntime(
+        backend=model.backend,
+        variant=model.variant,
+        device_requested=model.device,
+        device_resolved=model.resolved_device,
+    )
 
 
 def _is_loaded(loaded: SessionModel | None, wanted: EvaluationModel) -> bool:
