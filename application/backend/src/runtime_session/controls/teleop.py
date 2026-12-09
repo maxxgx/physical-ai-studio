@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from robots.features import feature_names
 from runtime_session.controls.base import Control
-from runtime_session.store import ACTION
+from runtime_session.store import ACTION, STATE
 
 if TYPE_CHECKING:
     from physicalai.robot import Robot
@@ -23,6 +24,11 @@ class TeleopControl(Control):
     its first command reaches the arm, each command is stamped due at the end of the grace period: the robot worker
     closes the gap over it rather than jumping. It tracks the leader the whole
     time, so the follower is on it when the grace period ends.
+
+    A leader that computes its pose from where the follower is (a VR headset
+    leader solving the follower's joints) has an ``observe_follower`` method:
+    before every reading it gets the follower's latest measured joints (see
+    :func:`pass_follower`).
     """
 
     def __init__(self, store: Store, leader: Robot, config: TeleopControlConfig, bus: Bus | None = None) -> None:
@@ -36,6 +42,8 @@ class TeleopControl(Control):
         self.grace_s = config.grace_s
 
     def on_start(self) -> None:
+        # A leader that solves from the follower's joints needs them before its first reading too.
+        self._observe_follower()
         # A leader that reads over a connection idle since it connected (a simulation's virtual
         # leader keeps an HTTP connection, which the simulation closes after a few idle seconds)
         # fails its first read, and connects again for the next one.
@@ -45,7 +53,11 @@ class TeleopControl(Control):
             logger.info("The leader's first reading failed ({}); reading it again", error)
             self.leader.get_observation()
 
+    def _observe_follower(self) -> None:
+        pass_follower(self.leader, self.store)
+
     def on_tick(self) -> None:
+        self._observe_follower()
         observation = self.leader.get_observation()
         # Stamped with the leader's capture time, so a guard can tell how old the command's evidence is.
         self.gate.write(
@@ -55,3 +67,31 @@ class TeleopControl(Control):
             observed_at=observation.timestamp,
             ease_s=self.grace_s,
         )
+
+
+def pass_follower(leader: object, store: Store | None) -> None:
+    """Give a leader that solves from the follower's joints (``observe_follower``) the follower's latest ones.
+
+    Call it right before each of the leader's readings, on the thread that reads it. A leader whose
+    ``observe_follower`` also takes ``commanded`` gets the action last sent to the follower too, so a takeover
+    starts a gripper from what it was told (a squeeze), not from where it measures. Other leaders are left alone,
+    and so is every leader before the follower's first reading.
+    """
+    observe = getattr(leader, "observe_follower", None)
+    if not callable(observe) or store is None:
+        return
+    state = store.read(STATE)
+    if state is None:
+        return
+    if _takes_commanded(observe):
+        action = store.read(ACTION)
+        observe(state.value, commanded=None if action is None else action.value)
+    else:
+        observe(state.value)
+
+
+def _takes_commanded(observe: object) -> bool:
+    try:
+        return "commanded" in inspect.signature(observe).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False

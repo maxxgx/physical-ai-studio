@@ -2054,7 +2054,7 @@ class RuntimeSession:
                 if usable and free and not self._control_fence.active and self._autopilot is None:
                     if self._leader_monitor.running and self._leader_monitor_leader is not leader:
                         await self._leader_monitor.stop()
-                    self._leader_monitor.start(cast("Robot", leader))
+                    self._leader_monitor.start(cast("Robot", leader), store=lambda: self._store)
                     self._leader_monitor_leader = leader
                 elif self._leader_monitor.running and not (usable and free):
                     await self._leader_monitor.stop()
