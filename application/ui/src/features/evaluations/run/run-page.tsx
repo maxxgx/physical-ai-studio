@@ -95,27 +95,27 @@ const Stage = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunCont
 
     return (
         <div className={classes.stage} style={{ '--side-tiles': others.length + 1 } as CSSProperties}>
-            <div className={clsx(classes.camera, classes.main)}>
-                {main ? (
-                    <CameraCell camera_id={main.camera_id} reference={reference} />
-                ) : (
-                    <span className={classes.noFeed}>No camera</span>
-                )}
-                {main && reference && (
-                    <span className={classes.align}>
+            <div className={classes.mainColumn}>
+                {/* Above the image, as on the Cameras page: the camera's name and Align, never over the feed. */}
+                <div className={classes.mainBar}>
+                    <span className={classes.mainName}>{main ? main.name || main.key : 'No camera'}</span>
+                    {main && reference && (
                         <CameraAlignmentButton projectId={project_id} camera={main.key} reference={reference} />
-                    </span>
-                )}
-                {isRecording && (
-                    <span className={classes.rec} data-testid='recording'>
-                        <b aria-hidden />
-                        Recording
-                    </span>
-                )}
-                <span className={classes.camName}>
-                    <span className={classes.camDot} aria-hidden />
-                    {main ? main.name || main.key : 'camera'}
-                </span>
+                    )}
+                </div>
+                <div className={clsx(classes.camera, classes.main)} data-testid='stage-main'>
+                    {main ? (
+                        <CameraCell camera_id={main.camera_id} reference={reference} />
+                    ) : (
+                        <span className={classes.noFeed}>No camera</span>
+                    )}
+                    {isRecording && (
+                        <span className={classes.rec} data-testid='recording'>
+                            <b aria-hidden />
+                            Recording
+                        </span>
+                    )}
+                </div>
             </div>
             <div className={classes.side}>
                 {others.map(camera)}

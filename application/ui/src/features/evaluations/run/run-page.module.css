@@ -16,8 +16,13 @@
 
 /* Cameras */
 .stage {
+    /* The large camera's header bar above it; the side tiles line up with its image, not the bar. */
+    --main-bar: var(--spectrum-global-dimension-size-400);
+    --main-gap: var(--spectrum-global-dimension-size-75);
+    /* Used by the children, so the cq units are this container's. */
+    --tile-height: min(calc(100cqh - var(--main-bar) - var(--main-gap)), calc((100cqw - 12px) / 2));
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     justify-content: center;
     gap: var(--spectrum-global-dimension-size-150);
     min-height: 0;
@@ -43,10 +48,35 @@
     object-fit: cover;
 }
 
-/* The photo's camera 4:3 at the height the column allows; the side column is the other cameras and the photo, 4:3
-   tiles one over the other (--side-tiles of them, set by the page). */
+/* The photo's camera 4:3 under its header bar, at the height the column allows; the side column is the other cameras
+   and the photo, 4:3 tiles one over the other (--side-tiles of them, set by the page), as tall as the camera image. */
+.mainColumn {
+    display: flex;
+    flex-direction: column;
+    gap: var(--main-gap);
+    flex: none;
+}
+
+.mainBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spectrum-global-dimension-size-100);
+    height: var(--main-bar);
+    min-width: 0;
+}
+
+.mainName {
+    font-weight: 600;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-900);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 .main {
-    height: min(100cqh, calc((100cqw - 12px) / 2));
+    height: var(--tile-height);
     aspect-ratio: 4 / 3;
 }
 
@@ -54,13 +84,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--spectrum-global-dimension-size-150);
-    height: min(100cqh, calc((100cqw - 12px) / 2));
+    height: var(--tile-height);
     /* The tiles stacked at 4:3: as wide as one tile, whatever (if anything) each shows. */
     width: calc(
-        (
-                min(100cqh, calc((100cqw - 12px) / 2)) - (var(--side-tiles, 2) - 1) *
-                    var(--spectrum-global-dimension-size-150)
-            ) /
+        (var(--tile-height) - (var(--side-tiles, 2) - 1) * var(--spectrum-global-dimension-size-150)) /
             var(--side-tiles, 2) * 4 / 3
     );
     flex: none;
@@ -70,10 +97,6 @@
     flex: 1;
     width: 100%;
     min-height: 0;
-}
-
-.main {
-    flex: none;
 }
 
 .noPhoto {
@@ -109,15 +132,6 @@
     height: 6px;
     border-radius: 50%;
     background: var(--spectrum-global-color-gray-500);
-}
-
-/* The large camera's Align button, light on any image, in the corner away from Recording and the camera's name. */
-.align {
-    position: absolute;
-    right: 8px;
-    top: 8px;
-    border-radius: var(--spectrum-alias-border-radius-regular);
-    background: rgb(255 255 255 / 85%);
 }
 
 .rec {
