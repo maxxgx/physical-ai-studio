@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
-import { Button, Icon, Text } from '@geti-ui/ui';
+import { Button, Icon, ProgressCircle, Text } from '@geti-ui/ui';
 import { Checkmark, Refresh } from '@geti-ui/ui/icons';
 
 import { SchemaAlignment, SchemaObservationMessage, SchemaScene } from '../../../api/openapi-spec';
@@ -198,6 +198,12 @@ export interface ArmStepsProps {
     onReconnect: () => void;
     /** Why the last Take over now… failed (the arm was not released), on the step. */
     error?: string | null;
+    /** Auto-move the real follower to the scene's saved start pose (opens confirmation first). */
+    onResetArm?: () => void;
+    /** Whether the follower is currently moving to the start pose. */
+    isResettingArm?: boolean;
+    /** Why the last automatic arm reset failed, shown on the pose step. */
+    resetArmError?: string | null;
     alignment: SchemaAlignment | null;
     observation: SchemaObservationMessage | null;
     /** A fresh follower reading. */
@@ -208,8 +214,8 @@ export interface ArmStepsProps {
 }
 
 /**
- * The real arm between trials, one step at a time: match the leader to the arm (it takes over by itself within 3°),
- * then the start pose, which warns and never gates. Without fresh readings nothing is measured or offered.
+ * The real arm between trials: offers automatic reset to the scene's saved start pose (with confirmation, no leader
+ * takeover needed), alongside optional leader takeover when desired. Without fresh readings nothing is measured.
  */
 export const ArmSteps = ({
     scene,
@@ -218,6 +224,9 @@ export const ArmSteps = ({
     canTakeOver = true,
     onReconnect,
     error = null,
+    onResetArm,
+    isResettingArm = false,
+    resetArmError = null,
     alignment,
     observation,
     fresh,
@@ -225,10 +234,10 @@ export const ArmSteps = ({
     armJoints,
 }: ArmStepsProps) => {
     const isLeaderStale = fresh && hasLeader && !isLeaderInControl && alignment?.fresh !== true;
-    if (!fresh || isLeaderStale) {
+    if (!fresh) {
         return (
             <div className={classes.armCard} data-tone='bad' data-testid='arm-card'>
-                <div className={classes.armHead}>{fresh ? 'No leader reading' : 'No joint readings'}</div>
+                <div className={classes.armHead}>No joint readings</div>
                 <BigNumber value={null} label='' />
                 <div className={classes.armFoot}>
                     <Button variant='secondary' onPress={onReconnect}>
@@ -243,20 +252,49 @@ export const ArmSteps = ({
     }
     const pose = poseOffsets(observation, scene, armJoints);
     const poseMax = pose === null || pose.length === 0 ? null : Math.abs(pose[0].delta);
+    const hasStartPose = scene?.start?.joints != null && Object.keys(scene.start.joints).length > 0;
     const leaderJoints: Offset[] = (alignment?.joints ?? [])
         .filter(({ role }) => role === 'arm')
         .map(({ name, delta, move }) => ({ name, delta, move }));
+    const resetArmButton =
+        hasStartPose && onResetArm && canTakeOver ? (
+            <div className={classes.armFoot}>
+                <Button variant='secondary' isDisabled={isResettingArm} onPress={onResetArm}>
+                    {isResettingArm ? (
+                        <ProgressCircle size='S' isIndeterminate aria-hidden />
+                    ) : (
+                        <Icon>
+                            <Refresh />
+                        </Icon>
+                    )}
+                    <Text>{isResettingArm ? 'Resetting arm…' : 'Reset arm to start pose…'}</Text>
+                </Button>
+            </div>
+        ) : null;
     const poseStep =
         pose === null ? (
             <div className={classes.step} data-state='todo' data-testid='pose-step'>
                 <span className={classes.stepIcon}>–</span>
                 <span className={classes.stepText}>Start pose · Not measured</span>
             </div>
+        ) : isResettingArm ? (
+            <div className={classes.step} data-state='run' data-testid='pose-step'>
+                <span className={classes.stepIcon} aria-hidden>
+                    <ProgressCircle size='S' isIndeterminate aria-label='Resetting arm' />
+                </span>
+                <span className={classes.stepText}>Moving arm to start pose…</span>
+            </div>
         ) : poseMax !== null && poseMax > WITHIN_DEG ? (
             <div className={classes.armCard} data-tone='warn' data-testid='pose-step'>
                 <div className={classes.armHead}>Move to start pose</div>
+                {resetArmError && (
+                    <span className={classes.sub} role='alert'>
+                        {resetArmError}
+                    </span>
+                )}
                 <BigNumber value={poseMax} label='from start pose' />
                 <Joints joints={pose} />
+                {resetArmButton}
             </div>
         ) : (
             <div className={classes.step} data-state='ok' data-testid='pose-step'>
@@ -281,10 +319,30 @@ export const ArmSteps = ({
             </>
         );
     }
+    if (isLeaderStale) {
+        return (
+            <>
+                {poseStep}
+                <div className={classes.armCard} data-tone='bad' data-testid='arm-card'>
+                    <div className={classes.armHead}>No leader reading</div>
+                    <BigNumber value={null} label='' />
+                    <div className={classes.armFoot}>
+                        <Button variant='secondary' onPress={onReconnect}>
+                            <Icon>
+                                <Refresh />
+                            </Icon>
+                            <Text>Reconnect</Text>
+                        </Button>
+                    </div>
+                </div>
+            </>
+        );
+    }
     // The leader and the arm can't be compared (other joints, or units that aren't degrees): said, never skipped.
     if (!isLeaderInControl && (alignment?.comparable === false || (alignment !== null && alignment.unit !== 'deg'))) {
         return (
             <>
+                {poseStep}
                 <div className={classes.armCard} data-tone='warn' data-testid='arm-card'>
                     <div className={classes.armHead}>Can’t compare positions</div>
                     {error && (
@@ -301,7 +359,6 @@ export const ArmSteps = ({
                         </div>
                     )}
                 </div>
-                {pose === null && poseStep}
             </>
         );
     }
@@ -309,6 +366,7 @@ export const ArmSteps = ({
         const max = alignment?.max_arm ?? null;
         return (
             <>
+                {poseStep}
                 <div className={classes.armCard} data-tone='warn' data-testid='arm-card'>
                     <div className={classes.armHead}>Match the leader to the arm</div>
                     {error && (
@@ -331,7 +389,6 @@ export const ArmSteps = ({
                         </div>
                     )}
                 </div>
-                {pose === null && poseStep}
             </>
         );
     }

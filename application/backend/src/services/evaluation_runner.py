@@ -1262,10 +1262,11 @@ class EvaluationRunner:
         index: int,
         request: SceneReset,
         *,
-        sim_url: str,
+        sim_url: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> SceneResetDone:
-        """Reset a simulated scene for a pending trial: the follower to the scene's start pose, then its objects.
+        """Reset a scene for a pending trial: smoothly move the follower to the scene's start pose, and (when
+        ``request.objects`` is set on a simulated follower) reset the simulation's objects.
 
         The follower moves only while it holds (no control drives it) and nothing records.
 
@@ -1310,6 +1311,11 @@ class EvaluationRunner:
                 arm = "moved"
             objects: ObjectsReset = "skipped"
             if request.objects:
+                if sim_url is None:
+                    raise EvaluationError(
+                        "The follower is a real arm: only the arm pose can be reset automatically.",
+                        error_code="not_simulated",
+                    )
                 objects = await reset_simulation_objects(sim_url, start, transport=transport)
             logger.info(
                 "Evaluation {} trial {}: scene {} reset (arm {}, objects {})",

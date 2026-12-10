@@ -409,6 +409,18 @@ async def test_a_trial_never_writes_the_start_pose_and_reset_scene_moves_the_arm
     assert follower_joints(session.store) == pytest.approx(start, abs=0.05)
     assert calls == [("POST", "/reset", None)]
 
+    # Real-arm arm-only reset (sim_url=None, objects=False) also moves the held follower cleanly.
+    done_real = await runner.reset_scene(
+        seeded.project_id,
+        evaluation.id,
+        1,
+        SceneReset(session_id=session.id, arm=True, objects=False),
+        sim_url=None,
+    )
+    assert (done_real.arm, done_real.objects) == ("moved", "skipped")
+    assert done_real.moved_s >= 1.5
+    assert follower_joints(session.store) == pytest.approx(start, abs=0.05)
+
 
 async def test_reset_scene_puts_the_objects_back_by_seed_and_pose_and_refuses_while_something_drives(
     session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded

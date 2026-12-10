@@ -23,7 +23,7 @@ import { AlignmentControls, CameraAlignment } from '../../camera-alignment';
 import { useProjectId } from '../../projects/use-project';
 import { CameraCell } from '../../runtime-session/cells/camera-cell';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
-import { scenePhotoUrl, useEvaluation } from '../api';
+import { errorMessage, scenePhotoUrl, useEvaluation } from '../api';
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { EvaluationNotFound } from '../list/evaluations-layout';
 import { cameraPhoto, frameReference, sceneCameras, useSceneAlignment } from '../scene-camera';
@@ -49,6 +49,7 @@ import classes from './run-page.module.css';
 const ASK_AGAIN = new Set(['takeover_bound_exceeded', 'readings_stale', 'environment_mismatch']);
 
 const RUN_AGAIN = '/api/projects/{project_id}/evaluations/{evaluation_id}/run-again';
+const RESET_SCENE = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/reset-scene';
 
 /** While the model drives or a start, stop or save is unresolved, the page is guarded: no Results, no ⋮ exits. */
 export const isGuarded = (phase: RunPhase) => phase.kind !== 'between' && phase.kind !== 'finished';
@@ -380,6 +381,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                 ? 'leader'
                 : 'held';
     const runAgain = $api.useMutation('post', RUN_AGAIN);
+    const resetArm = $api.useMutation('post', RESET_SCENE);
     const guarded = isGuarded(run.phase);
     const trials = evaluation.trials ?? [];
     const notRun = trials.filter((trial) => trial.status === 'pending').length;
@@ -406,12 +408,20 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         state?.environment?.robot_id,
         state?.environment_generation,
     ].join(':');
-    // A real arm starts only on a fresh robot reading: a missing reference pose warns, a missing reading blocks.
-    // A leave or Finish early under way starts nothing.
-    const armReady = state?.environment != null && (!isRealArm || fresh) && !leave.isInhibited;
+    // A real arm starts on a fresh follower reading (no leader takeover required), and not while resetting the arm.
+    const armReady =
+        state?.environment != null &&
+        (!isRealArm || readings.isFollowerFresh) &&
+        !resetArm.isPending &&
+        !leave.isInhibited;
     const [takeoverError, setTakeoverError] = useState<string | null>(null);
     const [isTakingOver, setIsTakingOver] = useState(false);
+    const [isConfirmingResetArm, setIsConfirmingResetArm] = useState(false);
+    const [resetArmError, setResetArmError] = useState<{ trial: string; message: string } | null>(null);
     const between = run.phase.kind === 'between';
+    const trialKey = run.trial ? `${run.trial.index}:${run.trial.attempt ?? 0}` : '';
+    const activeResetArmError =
+        resetArmError !== null && resetArmError.trial === trialKey ? resetArmError.message : null;
     // Armed once per trial in hand: the server hands the arm to the leader within 3° on fresh readings, by itself.
     const armKey =
         isRealArm &&
@@ -431,8 +441,39 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         }
     }, [armKey, send]);
     const poseOffset =
-        isRealArm && fresh ? poseOffsets(readings.observation, trialScene(evaluation, run.trial), armJoints) : null;
+        isRealArm && readings.isFollowerFresh
+            ? poseOffsets(readings.observation, trialScene(evaluation, run.trial), armJoints)
+            : null;
     const startOffset = poseOffset && poseOffset.length > 0 ? Math.round(Math.abs(poseOffset[0].delta)) : null;
+    const onConfirmResetArm = async () => {
+        if (!run.trial || !state?.session_id) {
+            return;
+        }
+        setIsConfirmingResetArm(false);
+        setResetArmError(null);
+        try {
+            // If teleop happens to be driving the arm, hold first so reset-scene can move the follower smoothly.
+            if (isLeaderInControl) {
+                const held = await send({ command: 'set_control', control: null });
+                if (!held.ok) {
+                    setResetArmError({
+                        trial: trialKey,
+                        message: held.error?.message ?? 'Could not hold the arm before resetting',
+                    });
+                    return;
+                }
+            }
+            await resetArm.mutateAsync({
+                params: { path: { project_id, evaluation_id: evaluation.id ?? '', index: run.trial.index } },
+                body: { session_id: state.session_id, arm: true, objects: false },
+            });
+        } catch (error) {
+            setResetArmError({
+                trial: trialKey,
+                message: errorMessage(error, 'Could not move the arm to start pose'),
+            });
+        }
+    };
     const isReady = isReadyToStart(run, armReady);
     const latest = latestScored(evaluation);
     const editable =
@@ -541,6 +582,9 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                                 scene={trialScene(evaluation, run.trial)}
                                 isLeaderInControl={isLeaderInControl}
                                 onTakeOverNow={() => setIsTakingOver(true)}
+                                onResetArm={() => setIsConfirmingResetArm(true)}
+                                isResettingArm={resetArm.isPending}
+                                resetArmError={activeResetArmError}
                                 onReconnect={() => void send({ command: 'reload_environment' })}
                                 alignment={readings.alignment}
                                 observation={readings.observation}
@@ -588,6 +632,24 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                         onCancel={leave.keepRunning}
                     >
                         {trialModel(evaluation, run.trial)?.name}
+                    </AlertDialog>
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={() => setIsConfirmingResetArm(false)}>
+                {isConfirmingResetArm && !leave.isInhibited && (
+                    <AlertDialog
+                        title='Reset arm to start pose?'
+                        variant='confirmation'
+                        primaryActionLabel='Move arm'
+                        cancelLabel='Cancel'
+                        onPrimaryAction={() => void onConfirmResetArm()}
+                    >
+                        {startOffset !== null
+                            ? `The arm will move smoothly to Scene ${
+                                  run.trial ? sceneNumber(evaluation, run.trial.scene_id) : ''
+                              }’s start pose (up to ${startOffset}°). Make sure the workspace is clear.`
+                            : 'The arm will move smoothly to the scene’s saved start pose. ' +
+                              'Make sure the workspace is clear.'}
                     </AlertDialog>
                 )}
             </DialogContainer>

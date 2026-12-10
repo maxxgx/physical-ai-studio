@@ -275,15 +275,16 @@ describe('Real arm between trials', () => {
         expect(view.session.sent.some(({ command }) => command === 'take_over_when_aligned')).toBe(false);
     });
 
-    it('tells a configured leader that went stale apart from a stale follower', async () => {
+    it('tells a configured leader that went stale apart from a stale follower, without blocking auto-reset or Start', async () => {
         const view = render();
         view.publish({ alignment: { ...getMockedObservation().alignment, fresh: false } as never });
 
         const card = await screen.findByTestId('arm-card');
         expect(card).toHaveTextContent('No leader reading');
         expect(within(card).getByRole('button', { name: /Reconnect/ })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Reset arm to start pose…' })).toBeEnabled();
         await userEvent.click(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ }));
-        expect(await startButton()).toBeDisabled();
+        await waitFor(async () => expect(await startButton()).toBeEnabled());
     });
 
     it("reads the store's joint names (shoulder_pan.pos, …) by the names an operator knows", async () => {
@@ -407,7 +408,6 @@ describe('Real arm between trials', () => {
     it.each([
         ['no follower state', { state: null }, 'No joint readings'],
         ['no age for the reading', { state_age_s: null }, 'No joint readings'],
-        ['no alignment from the configured leader', { alignment: null }, 'No leader reading'],
         ['a reading that is not a number', { state: { shoulder_pan: Number.NaN } }, 'No joint readings'],
     ])('blocks Start on a real arm with %s, and offers Reconnect', async (_, overrides, head) => {
         const view = render();
@@ -418,6 +418,27 @@ describe('Real arm between trials', () => {
         expect(within(card).getByText(head)).toBeInTheDocument();
         expect(within(card).getByRole('button', { name: /Reconnect/ })).toBeInTheDocument();
         expect(await startButton()).toBeDisabled();
+    });
+
+    it('asks confirmation and automatically resets a real arm to the scene start pose without leader takeover', async () => {
+        const view = render();
+        view.publish();
+
+        const pose = await screen.findByTestId('pose-step');
+        expect(pose).toHaveTextContent('Move to start pose');
+        await userEvent.click(within(pose).getByRole('button', { name: 'Reset arm to start pose…' }));
+
+        const dialog = await screen.findByRole('alertdialog');
+        expect(dialog).toHaveTextContent('Reset arm to start pose?');
+        expect(dialog).toHaveTextContent('up to 6°');
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Move arm' }));
+
+        await waitFor(() => expect(view.requests.find(({ path }) => path === 'reset 0')).toBeDefined());
+        expect(view.requests.find(({ path }) => path === 'reset 0')?.body).toEqual({
+            session_id: 'session-1',
+            arm: true,
+            objects: false,
+        });
     });
 
     it.each([

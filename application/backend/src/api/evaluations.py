@@ -431,14 +431,16 @@ async def reset_scene(
     runner: EvaluationRunnerDep,
     simulations: RobotSimulationServiceDep,
 ) -> SceneResetDone:
-    """Reset a simulated follower's scene for the pending trial: the arm to the scene's start pose, then the objects.
+    """Reset a trial's scene: move the follower smoothly to the scene's start pose, and (for simulations) reset objects.
 
-    Only for a simulated follower, while nothing drives it: a real arm is reset by hand or with its leader arm.
+    Works on both real arms (arm move only; ``objects=True`` is refused) and simulated followers, while nothing drives
+    the arm.
     """
     sim_url = await _follower_simulation(project_id, request.session_id, runner, simulations)
-    if sim_url is None:
+    if sim_url is None and request.objects:
         raise EvaluationError(
-            "The follower is a real arm: reset the scene by hand or with the leader arm.", error_code="not_simulated"
+            "The follower is a real arm: only the arm pose can be reset automatically (put objects back by hand).",
+            error_code="not_simulated",
         )
     return await runner.reset_scene(project_id, evaluation_id, index, request, sim_url=sim_url)
 
