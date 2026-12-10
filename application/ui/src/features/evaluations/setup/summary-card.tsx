@@ -3,13 +3,30 @@ import { ReactNode, useState } from 'react';
 import { Button, Item, Picker, Tooltip, TooltipTrigger } from '@geti-ui/ui';
 import { Add, Remove } from '@geti-ui/ui/icons';
 
-import { SchemaDraftProblem, SchemaEnvironmentOutput, SchemaModel } from '../../../api/openapi-spec';
+import {
+    SchemaDraftProblem,
+    SchemaEnvironmentOutput,
+    SchemaExecutionConfig,
+    SchemaModel,
+} from '../../../api/openapi-spec';
 import { countSceneChanges, countSwaps, distinctOrders, ORDER_LABELS, planSchedule, ScheduleOrder } from '../schedule';
 import { SlotSwatch } from '../slot-swatch';
 import { problemsFor } from './models-card';
 import { DraftBody } from './use-evaluation-draft';
 
 import classes from './setup-page.module.css';
+
+const EXECUTION_MODES: { id: SchemaExecutionConfig['mode']; label: string }[] = [
+    { id: 'sync', label: 'Synchronous' },
+    { id: 'async', label: 'Asynchronous' },
+    { id: 'rtc', label: 'Real-time chunking (RTC)' },
+];
+
+const DEFAULT_CONTROL: NonNullable<DraftBody['control']> = {
+    hz: 30,
+    execution: { mode: 'sync', request_threshold: 0.5 },
+    grace_s: 3,
+};
 
 /** The schedule shows this many scenes before "N more". */
 export const SCHEDULE_ROWS = 3;
@@ -170,6 +187,22 @@ export const SummaryCard = ({
     const plan = planSchedule(sceneCount, picked.length, perScene, order);
     const total = plan.length;
     const device = deviceSelection(body);
+    const control = body.control ?? DEFAULT_CONTROL;
+    const execution = control.execution ?? DEFAULT_CONTROL.execution;
+    const mode: SchemaExecutionConfig['mode'] = execution.mode ?? 'sync';
+    const horizon = execution.execution_horizon ?? 25;
+    const guidance = execution.max_guidance_weight ?? 5;
+    const updateExecution = (change: Partial<SchemaExecutionConfig>) =>
+        update((current) => {
+            const base = current.control ?? DEFAULT_CONTROL;
+            return {
+                ...current,
+                control: {
+                    ...base,
+                    execution: { ...(base.execution ?? DEFAULT_CONTROL.execution), ...change },
+                },
+            };
+        });
     const robotProblem = problemsFor(problems, 'environment_id').find((item) => item.code !== 'no_environment');
     const planFor = (candidate: ScheduleOrder) => planSchedule(sceneCount, picked.length, perScene, candidate);
     const swapsOf = (candidate: ScheduleOrder) => countSwaps(planFor(candidate).map((run) => run.modelIndex));
@@ -257,6 +290,47 @@ export const SummaryCard = ({
                 >
                     {(item) => <Item key={item.id}>{item.label}</Item>}
                 </Picker>
+                <Picker
+                    label='Execution'
+                    width='100%'
+                    items={EXECUTION_MODES}
+                    selectedKey={mode}
+                    onSelectionChange={(key) =>
+                        key !== null &&
+                        updateExecution({
+                            mode: key as SchemaExecutionConfig['mode'],
+                            ...(key === 'rtc'
+                                ? {
+                                      execution_horizon: execution.execution_horizon ?? 25,
+                                      max_guidance_weight: execution.max_guidance_weight ?? 5,
+                                  }
+                                : {}),
+                        })
+                    }
+                >
+                    {(item) => <Item key={item.id}>{item.label}</Item>}
+                </Picker>
+                {mode === 'rtc' && (
+                    <div className={classes.two}>
+                        <Stepper
+                            label='RTC horizon'
+                            value={horizon}
+                            text={String(horizon)}
+                            min={1}
+                            max={100}
+                            onChange={(value) => updateExecution({ execution_horizon: value })}
+                        />
+                        <Stepper
+                            label='Guidance weight'
+                            value={guidance}
+                            text={String(guidance)}
+                            min={0}
+                            max={10}
+                            step={0.5}
+                            onChange={(value) => updateExecution({ max_guidance_weight: value })}
+                        />
+                    </div>
+                )}
                 {runSettings}
             </div>
             <div className={classes.footer}>

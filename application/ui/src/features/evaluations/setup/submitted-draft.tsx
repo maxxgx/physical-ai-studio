@@ -91,6 +91,16 @@ export const SubmittedDraft = ({
                     <dd>{ORDER_LABELS[body.order ?? 'blocked']}</dd>
                     <dt>Device</dt>
                     <dd>{device === 'mixed' ? 'Mixed' : device === 'auto' ? 'Auto' : device}</dd>
+                    <dt>Execution</dt>
+                    <dd>
+                        {body.control?.execution?.mode === 'rtc'
+                            ? `RTC (horizon ${body.control.execution.execution_horizon ?? 25}, weight ${
+                                  body.control.execution.max_guidance_weight ?? 5
+                              })`
+                            : body.control?.execution?.mode === 'async'
+                              ? 'Asynchronous'
+                              : 'Synchronous'}
+                    </dd>
                     <dt>Labels</dt>
                     <dd>
                         {(body.labels ?? []).length

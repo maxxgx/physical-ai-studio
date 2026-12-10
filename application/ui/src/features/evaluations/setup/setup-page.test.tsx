@@ -433,4 +433,20 @@ describe('SetupPage', () => {
         expect(puts.at(-1)?.body.environment_id).toBe('env-sim');
         expect(saved['draft-robot'].body.environment_id).toBe('env-sim');
     });
+
+    it('lets the operator pick RTC execution and sets horizon and guidance weight on the draft', async () => {
+        renderSetup(newEvaluationUrl(PROJECT, { modelIds: ['model-a'] }));
+        await screen.findByTestId('model-row-model-a');
+
+        await pick(/Execution/, /Real-time chunking/);
+        expect(screen.getByRole('status', { name: 'RTC horizon' })).toHaveTextContent('25');
+        expect(screen.getByRole('status', { name: 'Guidance weight' })).toHaveTextContent('5');
+        await waitFor(() =>
+            expect(lastPut()?.body.control?.execution).toMatchObject({
+                mode: 'rtc',
+                execution_horizon: 25,
+                max_guidance_weight: 5,
+            })
+        );
+    });
 });

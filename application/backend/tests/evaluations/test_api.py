@@ -159,7 +159,13 @@ def test_create_an_evaluation_with_its_schedule_and_read_it_back(client: TestCli
     assert [(label["name"], label["builtin"], label["key"]) for label in evaluation["labels"]] == [
         ("Timeout", "timeout", None)
     ]
-    execution = {"mode": "sync", "request_threshold": 0.5}
+    execution = {
+        "mode": "sync",
+        "request_threshold": 0.5,
+        "execution_horizon": None,
+        "max_guidance_weight": 5.0,
+        "initial_latency_s": None,
+    }
     assert evaluation["control"] == {"hz": 30.0, "execution": execution, "grace_s": 3.0}
     assert evaluation["time_limit_s"] == 60
     trials = evaluation["trials"]

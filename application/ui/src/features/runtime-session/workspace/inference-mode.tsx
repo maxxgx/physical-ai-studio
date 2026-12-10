@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-import { Button, Flex, Item, Picker, Slider, TextArea, toast } from '@geti-ui/ui';
+import { Button, Flex, Item, Picker, Slider, Text, TextArea, toast } from '@geti-ui/ui';
 
 import { SchemaExecutionConfig, SchemaModelControlConfig } from '../../../api/openapi-spec';
 import { ERROR_TOAST, failureOf, useRuntimeSession } from '../runtime-session-provider';
@@ -9,14 +9,27 @@ import { HZ_RANGE, THRESHOLD_RANGE, useInferenceSettings } from './inference-set
 const EXECUTION_MODES: { key: SchemaExecutionConfig['mode']; label: string }[] = [
     { key: 'sync', label: 'Synchronous' },
     { key: 'async', label: 'Asynchronous' },
+    { key: 'rtc', label: 'Real-time chunking (RTC)' },
 ];
+
+// The settings the RTC trials ran with: guide 25 of a 50-action chunk, weight 5.
+const RTC_HORIZON = 25;
+const RTC_GUIDANCE = 5;
+const API_MAX_HORIZON = 100;
 
 /** Inference mode's side bar: the task, the action rate and how chunks are requested, then play / stop. */
 export const InferenceMode = () => {
     const { state, statuses, send } = useRuntimeSession();
     // Held above this panel, which unmounts on every mode switch.
     const { task, setTask, offerTask, mode, setMode, threshold, setThreshold, hz, setHz } = useInferenceSettings();
+    const maxHorizon = Math.min(state?.model?.rtc_max_horizon ?? RTC_HORIZON, API_MAX_HORIZON);
+    const [horizon, setHorizon] = useState(Math.min(RTC_HORIZON, maxHorizon));
+    const [guidance, setGuidance] = useState(RTC_GUIDANCE);
+    const [latencyMs, setLatencyMs] = useState(0);
+    const modelTakesRtc = state?.model?.rtc === true;
     const [isPending, setIsPending] = useState(false);
+
+    useEffect(() => setHorizon(Math.min(RTC_HORIZON, maxHorizon)), [maxHorizon]);
 
     // A model trained on a fixed set of tasks only takes one of them.
     const tasks = state?.model?.tasks ?? [];
@@ -53,7 +66,13 @@ export const InferenceMode = () => {
             type: 'model',
             task: selectedTask,
             hz,
-            execution: { mode, request_threshold: threshold },
+            execution: {
+                mode,
+                request_threshold: threshold,
+                execution_horizon: Math.min(horizon, maxHorizon),
+                max_guidance_weight: guidance,
+                initial_latency_s: latencyMs > 0 ? latencyMs / 1000 : null,
+            },
             // The follower eases onto the model's actions, which may start far from where it is.
             grace_s: 3,
         });
@@ -84,6 +103,9 @@ export const InferenceMode = () => {
             >
                 {(item) => <Item key={item.key}>{item.label}</Item>}
             </Picker>
+            {mode === 'rtc' && state?.model != null && !modelTakesRtc && (
+                <Text>This model was exported without RTC inputs. Load an RTC export, or choose another mode.</Text>
+            )}
             <Slider
                 label='Action rate'
                 width='100%'
@@ -95,23 +117,63 @@ export const InferenceMode = () => {
                 getValueLabel={(value) => `${value} Hz`}
                 isDisabled={isRunning}
             />
-            <Slider
-                label='Request the next chunk at'
-                width='100%'
-                minValue={THRESHOLD_RANGE.min}
-                maxValue={THRESHOLD_RANGE.max}
-                step={THRESHOLD_RANGE.step}
-                value={threshold}
-                onChange={setThreshold}
-                formatOptions={{ style: 'percent' }}
-                isDisabled={isRunning}
-            />
+            {mode === 'rtc' ? (
+                <>
+                    {maxHorizon > 1 ? (
+                        <Slider
+                            label='Guided actions (horizon)'
+                            width='100%'
+                            minValue={1}
+                            maxValue={maxHorizon}
+                            step={1}
+                            value={horizon}
+                            onChange={setHorizon}
+                            isDisabled={isRunning}
+                        />
+                    ) : (
+                        <Text>Guided actions (horizon): 1</Text>
+                    )}
+                    <Slider
+                        label='Guidance weight'
+                        width='100%'
+                        minValue={0}
+                        maxValue={10}
+                        step={0.5}
+                        value={guidance}
+                        onChange={setGuidance}
+                        isDisabled={isRunning}
+                    />
+                    <Slider
+                        label='Expected inference latency'
+                        width='100%'
+                        minValue={0}
+                        maxValue={1000}
+                        step={10}
+                        value={latencyMs}
+                        onChange={setLatencyMs}
+                        getValueLabel={(value) => (value > 0 ? `${value} ms` : 'Measure')}
+                        isDisabled={isRunning}
+                    />
+                </>
+            ) : (
+                <Slider
+                    label='Request the next chunk at'
+                    width='100%'
+                    minValue={THRESHOLD_RANGE.min}
+                    maxValue={THRESHOLD_RANGE.max}
+                    step={THRESHOLD_RANGE.step}
+                    value={threshold}
+                    onChange={setThreshold}
+                    formatOptions={{ style: 'percent' }}
+                    isDisabled={isRunning}
+                />
+            )}
             {isRunning ? (
                 <Button variant='secondary' isPending={isPending} onPress={() => void setControl(null)}>
                     Stop
                 </Button>
             ) : (
-                <Button isPending={isPending} isDisabled={!canRun} onPress={play}>
+                <Button isPending={isPending} isDisabled={!canRun || (mode === 'rtc' && !modelTakesRtc)} onPress={play}>
                     Play
                 </Button>
             )}

@@ -40,6 +40,7 @@ from schemas.evaluation_draft import (
     SceneSetSource,
     SnapshotSource,
 )
+from runtime_session.model import export_supports_rtc
 from services.evaluation_schedule import build_schedule
 from services.evaluation_service import EvaluationService, evaluation_labels, now
 from services.model_service import ModelService
@@ -233,13 +234,15 @@ class EvaluationDraftService:
     async def problems(self, project_id: UUID, body: EvaluationDraftBody) -> list[DraftProblem]:
         """What Start would refuse, beside the field it is about."""
         return [
-            *await self._model_problems(project_id, body.models),
+            *await self._model_problems(project_id, body.models, rtc=body.control.execution.mode == "rtc"),
             *await self._scene_problems(project_id, body),
             *await self._environment_problems(project_id, body.environment_id),
             *_label_problems(body.labels),
         ]
 
-    async def _model_problems(self, project_id: UUID, models: list[DraftModel]) -> list[DraftProblem]:
+    async def _model_problems(
+        self, project_id: UUID, models: list[DraftModel], *, rtc: bool = False
+    ) -> list[DraftProblem]:
         problems: list[DraftProblem] = []
         if not models:
             problems.append(_problem("models", "no_models", "Pick a model to evaluate."))
@@ -263,6 +266,15 @@ class EvaluationDraftService:
                         "model_export_missing",
                         f"{model.name} has no {entry.backend} export "
                         f"(it has: {', '.join(model.available_backends) or 'none'}).",
+                    )
+                )
+            elif rtc and not export_supports_rtc(ModelService.resolve_export(model, entry.backend, entry.variant)):
+                problems.append(
+                    _problem(
+                        field,
+                        "model_not_rtc",
+                        f"{model.name} ({entry.backend}) was exported without RTC inputs; choose Synchronous or "
+                        "Asynchronous, or pick an RTC export.",
                     )
                 )
             seen.add(entry.model_id)

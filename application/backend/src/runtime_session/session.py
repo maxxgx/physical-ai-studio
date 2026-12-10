@@ -61,6 +61,7 @@ from runtime_session.bus import (
 )
 from runtime_session.controls import build_control
 from runtime_session.controls.base import CHANGED as CONTROL_CHANGED
+from runtime_session.controls.model import check_execution
 from runtime_session.dataset import COMPONENT as DATASET
 from runtime_session.dataset import Recording, dataset_spec
 from runtime_session.environment import COMPONENT as ENVIRONMENT
@@ -847,6 +848,11 @@ class RuntimeSession:
             if config is not None:
                 self._refuse_departing()
             loaded = self._environment.require("Load an environment first.")
+            if isinstance(config, ModelControlConfig) and config.execution.mode == "rtc":
+                # Before the running control and an open episode are stopped for a request that cannot run.
+                if self._model.value is None:
+                    raise ValueError("Load a model first")
+                check_execution(self._model.value, config)
             try:
                 if isinstance(config, TeleopControlConfig) and within_deg is not None:
                     await self._confirmed_takeover(loaded, config, within_deg, environment_generation)
@@ -1541,6 +1547,8 @@ class RuntimeSession:
             self._check_follower_reading()
             self._disarm_takeover(None)
             model = self._start_model(command)
+            if command.control.execution.mode == "rtc":
+                check_execution(model, command.control)
             try:
                 with self._control_fence.changing():
                     # From here on the Start has taken the follower from what drove it: whatever fails later, only
@@ -2407,7 +2415,14 @@ class RuntimeSession:
 def _describe_control(config: ControlConfig) -> str:
     """The control's settings as one line: ``task='pick', hz=30.0, grace_s=3.0, mode='sync', request_threshold=0.5``."""
     fields = config.model_dump(exclude={"type"})
-    fields.update(fields.pop("execution", {}))
+    if (execution := fields.pop("execution", None)) is not None:
+        if execution.get("mode") == "rtc":
+            fields.update(
+                {k: v for k, v in execution.items() if k != "request_threshold" and v is not None}
+            )
+        else:
+            fields["mode"] = execution["mode"]
+            fields["request_threshold"] = execution["request_threshold"]
     return ", ".join(f"{name}={value!r}" for name, value in fields.items())
 
 
