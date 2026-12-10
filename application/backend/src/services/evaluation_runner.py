@@ -49,6 +49,7 @@ from schemas.evaluation import (
 from schemas.runtime_session import ExpectedModel, LoadDatasetCommand, LoadModelCommand, StartModelEpisodeCommand
 from services.dataset_service import DatasetService
 from services.evaluation_service import EvaluationService, check_label_ids, check_timeout_not_added
+from services.model_service import ModelService
 from services.scene_reset import capture_start, move_follower, reset_simulation_objects
 
 if TYPE_CHECKING:
@@ -393,7 +394,33 @@ class EvaluationRunner:
                 model=(loaded.model_id, loaded.backend, loaded.variant, loaded.device),
                 dataset_id=dataset_id,
             )
+            await self._prefetch_next_model(session, evaluation, index)
             return PreparedTrial(trial=trial, model=loaded, prepare_token=token)
+
+    async def _prefetch_next_model(self, session: RuntimeSession, evaluation: Evaluation, current_index: int) -> None:
+        """Kick off a best-effort background preload of the next distinct model in the schedule, if RAM allows."""
+        current = next((t for t in evaluation.trials if t.index == current_index), None)
+        if current is None:
+            return
+        next_trial = next(
+            (
+                t
+                for t in evaluation.trials
+                if t.index > current_index and t.status == "pending" and t.model_id != current.model_id
+            ),
+            None,
+        )
+        if next_trial is None:
+            return
+        entry = next((m for m in evaluation.models if m.model_id == next_trial.model_id), None)
+        if entry is None:
+            return
+        try:
+            async with self._db() as db:
+                next_model = await ModelService(db).get_model_by_id(entry.model_id)
+            session.schedule_prefetch(next_model, entry.backend, entry.device, entry.variant)
+        except Exception:
+            logger.debug("Evaluation {}: could not schedule prefetch of next model {}", evaluation.id, entry.name)
 
     # Start
 

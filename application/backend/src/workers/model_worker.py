@@ -39,6 +39,14 @@ INFER = "rpc/model/infer"
 RESET = "rpc/model/reset"
 READY = "rpc/model/ready"
 
+
+def rpc_keys(worker_id: str | None = None) -> tuple[str, str, str]:
+    """Per-worker RPC keys (``infer``, ``reset``, ``ready``) so cached workers never collide on the bus."""
+    if not worker_id:
+        return INFER, RESET, READY
+    prefix = f"rpc/model/{worker_id}"
+    return f"{prefix}/infer", f"{prefix}/reset", f"{prefix}/ready"
+
 # The model input names physicalai.inference expects.
 STATE = "state"
 TASK = "task"
@@ -191,6 +199,7 @@ class ModelWorker(ProcessWorker[Inference]):
         rtc_chunk: tuple[int, int] | None = None,
         rtc_dtypes: Mapping[str, str] | None = None,
         relative_rtc: bool = False,
+        worker_id: str | None = None,
     ) -> None:
         identity = (
             f"{export_dir.parents[3].name}-{export_dir.name}"
@@ -208,6 +217,7 @@ class ModelWorker(ProcessWorker[Inference]):
         self.rtc_chunk = rtc_chunk
         self.rtc_dtypes = dict(rtc_dtypes or RTC_DTYPES)
         self.relative_rtc = relative_rtc
+        self.worker_id = worker_id
 
     def open_model(self) -> Predictor:
         """Runs in the child. Tests replace this to infer without a real export."""
@@ -218,14 +228,15 @@ class ModelWorker(ProcessWorker[Inference]):
     @asynccontextmanager
     async def lifecycle(self) -> AsyncIterator[Inference]:
         store = Store.attach(self.spec, self.store_name)
+        infer_key, reset_key, ready_key = rpc_keys(self.worker_id)
         try:
             with Bus.join(self.session_id) as bus:
                 model = self.open_model()
                 rtc_chunk = self.rtc_chunk if check_graph(model, self.rtc_chunk) else None
                 inference = Inference(model, store, self.images, rtc_chunk, self.rtc_dtypes, self.relative_rtc)
-                bus.serve(INFER, InferRequest, inference.infer)
-                bus.serve(RESET, Empty, inference.reset)
-                bus.serve(READY, Empty, lambda _request: ModelReady(rtc=rtc_chunk is not None))
+                bus.serve(infer_key, InferRequest, inference.infer)
+                bus.serve(reset_key, Empty, inference.reset)
+                bus.serve(ready_key, Empty, lambda _request: ModelReady(rtc=rtc_chunk is not None))
                 yield inference
         finally:
             store.close()

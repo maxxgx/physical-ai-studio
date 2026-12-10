@@ -93,6 +93,17 @@ class Slot[T]:
             )
         self._stack, self.value = stack, value
 
+    def detach(self) -> tuple[AsyncExitStack, T] | None:
+        """Hand back ``(stack, value)`` without closing ``stack``, leaving the slot empty.
+
+        Used to park a warm model worker in the session's LRU cache instead of terminating it.
+        """
+        if self._stack is None or self.value is None or self._transition.locked():
+            return None
+        stack, value = self._stack, self.value
+        self._stack, self.value = None, None
+        return stack, value
+
     async def unload(self) -> None:
         """Release what is loaded (or still being acquired), and return once it has exited. A no-op when empty.
 

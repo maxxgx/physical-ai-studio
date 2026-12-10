@@ -293,3 +293,53 @@ async def test_environment_reload_keeps_selected_variant(
     await session.reload_environment()
     assert session.state().model.variant == "int8"
     assert session._model.value._worker.export_dir.name == "int8"
+
+
+async def test_switching_models_reuses_warm_cache_and_respects_memory_headroom(
+    new_session, fake_cameras, fake_model_worker, tmp_path: Path
+) -> None:
+    session = await new_session()
+    await session.load_environment(make_environment())
+    model_a = _model(tmp_path / "a")
+    model_b = _model(tmp_path / "b")
+
+    # With ample available memory, switching A -> B -> A reuses A's exact worker process (instant hit).
+    with patch("runtime_session.session._available_memory_bytes", return_value=64 * 1024**3):
+        await session.load_model(model_a, "torch", "cpu")
+        worker_a_pid = session._model.value._worker.pid
+        assert worker_a_pid is not None
+
+        await session.load_model(model_b, "torch", "cpu")
+        worker_b_pid = session._model.value._worker.pid
+        assert worker_b_pid != worker_a_pid
+
+        await session.load_model(model_a, "torch", "cpu")
+        assert session._model.value._worker.pid == worker_a_pid
+        assert len(session._model_cache) == 1
+
+    # When memory is below headroom, switching evicts the cache instead of keeping extra workers resident.
+    with patch("runtime_session.session._available_memory_bytes", return_value=4 * 1024**3):
+        await session.load_model(model_b, "torch", "cpu")
+        assert len(session._model_cache) == 0
+
+
+async def test_background_prefetch_warms_next_model_for_instant_switch(
+    new_session, fake_cameras, fake_model_worker, tmp_path: Path
+) -> None:
+    session = await new_session()
+    await session.load_environment(make_environment())
+    model_a = _model(tmp_path / "pa")
+    model_b = _model(tmp_path / "pb")
+
+    with patch("runtime_session.session._available_memory_bytes", return_value=64 * 1024**3):
+        await session.load_model(model_a, "torch", "cpu")
+        session.schedule_prefetch(model_b, "torch", "cpu")
+        assert session._prefetch_task is not None
+        await asyncio.wait_for(session._prefetch_task, 15)
+        cached_key = (model_b.id, "torch", "cpu", "original")
+        assert cached_key in session._model_cache
+        prefetched_pid = session._model_cache[cached_key][1]._worker.pid
+
+        # Switching to B now adopts the prefetched worker directly without respawning.
+        await session.load_model(model_b, "torch", "cpu")
+        assert session._model.value._worker.pid == prefetched_pid

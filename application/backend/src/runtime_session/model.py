@@ -16,6 +16,7 @@ import json
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Self
+from uuid import uuid4
 
 import numpy as np
 from loguru import logger
@@ -183,7 +184,15 @@ class ProcessModel:
     """
 
     def __init__(
-        self, model: Model, session_id: str, store: Store, *, backend: str, device: str, variant: VariantId = "original"
+        self,
+        model: Model,
+        session_id: str,
+        store: Store,
+        *,
+        backend: str,
+        device: str,
+        variant: VariantId = "original",
+        report_status: bool = True,
     ) -> None:
         if backend not in model.available_backends:
             raise ValueError(f"Model {model.name!r} has no {backend} export; it has {model.available_backends}")
@@ -194,6 +203,9 @@ class ProcessModel:
         self.backend = backend
         self.device = device
         self.inputs = model_inputs(export_dir, store.spec)
+        self.worker_id = uuid4().hex[:12]
+        self._infer_key, self._reset_key, self._ready_key = model_rpc.rpc_keys(self.worker_id)
+        self._report_status = report_status
         self._worker = ModelWorker(
             export_dir,
             backend=backend,
@@ -205,6 +217,7 @@ class ProcessModel:
             rtc_chunk=self.inputs.rtc_chunk,
             rtc_dtypes=self.inputs.rtc_dtypes or None,
             relative_rtc=self.inputs.relative_rtc_mask is not None,
+            worker_id=self.worker_id,
         )
         self._session_id = session_id
         self._bus: Bus | None = None
@@ -213,6 +226,17 @@ class ProcessModel:
         self.last_error: Exception | None = None
         """Why the last inference failed, or ``None`` once one succeeds. ``RTCExecution`` reports a failed warmup
         or too many failed refills in its own words; ``ModelControl`` reports this instead, as Sync and Async do."""
+
+    @property
+    def is_alive(self) -> bool:
+        """Whether this model's worker process is still running and ready."""
+        return self._started and self._bus is not None and self._worker.is_alive() and self._worker.failure is None
+
+    def set_active(self, *, active: bool) -> None:
+        """Toggle whether this worker publishes ``model`` status events (active vs parked in cache)."""
+        self._report_status = active
+        if active and self._bus is not None and self.is_alive:
+            publish_status(self._bus, COMPONENT, "running")
 
     def state(self) -> SessionModel:
         return SessionModel(
@@ -233,7 +257,7 @@ class ProcessModel:
 
     @property
     def preprocessors(self) -> tuple[Any, ...]:
-        """Expose ``RelativeRTCPrefixPreprocessor`` to ``RTCExecution`` so first-chunk weight is 0.0 for relative models."""
+        """Expose ``RelativeRTCPrefixPreprocessor`` to ``RTCExecution`` so first-chunk weight is 0.0."""
         if self.inputs.relative_rtc_mask is None:
             return ()
         try:
@@ -250,13 +274,15 @@ class ProcessModel:
         """
         async with AsyncExitStack() as stack:
             bus = stack.enter_context(Bus.join(self._session_id))
-            publish_status(bus, COMPONENT, "starting")
+            if self._report_status:
+                publish_status(bus, COMPONENT, "starting")
             stack.callback(self._report_stopped, bus)
             try:
                 await stack.enter_async_context(self._worker)
-                ready = await until_serving(bus, model_rpc.READY, model_rpc.Empty(), ModelReady, within=_READY_S)
+                ready = await until_serving(bus, self._ready_key, model_rpc.Empty(), ModelReady, within=_READY_S)
             except Exception as error:
-                publish_status(bus, COMPONENT, "failed", str(error))
+                if self._report_status:
+                    publish_status(bus, COMPONENT, "failed", str(error))
                 raise
             if not ready.rtc and self.inputs.rtc_chunk is not None:
                 # A plain graph under a manifest that lists RTC inputs: offer it as the plain export it is.
@@ -264,7 +290,8 @@ class ProcessModel:
                 self.inputs = replace(self.inputs, rtc_chunk=None, rtc_dtypes={})
             watch = asyncio.create_task(self._report_death(bus))
             stack.callback(watch.cancel)
-            publish_status(bus, COMPONENT, "running")
+            if self._report_status:
+                publish_status(bus, COMPONENT, "running")
             self._started = True
             self._bus = bus
             self._stack = stack.pop_all()
@@ -297,7 +324,7 @@ class ProcessModel:
             state=np.asarray(observation[model_rpc.STATE])[0].tolist(), task=task[0] if task else None, rtc=rtc
         )
         try:
-            chunk = self._loaded_bus().request_sync(model_rpc.INFER, request, ActionChunk, timeout=_INFER_S)
+            chunk = self._loaded_bus().request_sync(self._infer_key, request, ActionChunk, timeout=_INFER_S)
         except Exception as error:
             self.last_error = error
             raise
@@ -314,7 +341,7 @@ class ProcessModel:
         return {"action": self.predict_action_chunk(inputs)}
 
     def reset(self) -> None:
-        self._loaded_bus().request_sync(model_rpc.RESET, model_rpc.Empty(), CommandDone, timeout=_INFER_S)
+        self._loaded_bus().request_sync(self._reset_key, model_rpc.Empty(), CommandDone, timeout=_INFER_S)
 
     def _loaded_bus(self) -> Bus:
         if self._bus is None:
@@ -323,9 +350,10 @@ class ProcessModel:
 
     async def _report_death(self, bus: Bus) -> None:
         await self._worker.wait_stopped()
-        publish_status(bus, COMPONENT, "failed", self._worker.failure or "stopped unexpectedly")
+        if self._report_status:
+            publish_status(bus, COMPONENT, "failed", self._worker.failure or "stopped unexpectedly")
 
     def _report_stopped(self, bus: Bus) -> None:
         # A worker that failed stays reported failed.
-        if self._started and self._worker.failure is None:
+        if self._report_status and self._started and self._worker.failure is None:
             publish_status(bus, COMPONENT, "stopped")

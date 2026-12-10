@@ -28,12 +28,14 @@ import contextlib
 import datetime
 import math
 import time
+from collections import OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID, uuid4
 
 import anyio
+import psutil
 from loguru import logger
 from pydantic import BaseModel
 
@@ -146,6 +148,26 @@ _RELOAD_S = 120.0
 
 _RELEASE_S = 10.0
 """How long a load waits for a closing session to disconnect the devices it held."""
+
+# Warm model worker cache: keep recently loaded models alive in RAM/GPU so switching models during an evaluation
+# is instant, while always leaving generous system memory headroom.
+_MODEL_CACHE_MAX_PARKED = 3
+"""Maximum number of idle (parked) model workers kept alongside the active model."""
+_MODEL_CACHE_HEADROOM_BYTES = 16 * 1024**3
+"""Leave at least 16 GiB of MemAvailable after keeping/loading an extra model worker."""
+_ESTIMATED_MODEL_BYTES = 8 * 1024**3
+"""Conservative per-model RAM+GPU footprint (~7.1 GiB measured for Pi0.5 OpenVINO GPU)."""
+
+type _ModelKey = tuple[UUID, str, str, VariantId]
+
+
+def _available_memory_bytes() -> int:
+    """Current system available memory in bytes (Linux MemAvailable / macOS available)."""
+    return int(psutil.virtual_memory().available)
+
+
+def _model_key(model_id: UUID, backend: str, device: str, variant: VariantId) -> _ModelKey:
+    return (model_id, backend, device, variant)
 
 _PARK_S = RobotWorker.stop_timeout_s + 5.0
 """How long a load waits for a closing session that holds one of its robots, which may park first."""
@@ -340,7 +362,8 @@ class RuntimeSession:
         # follower from what drove it; Starts stopped before they handed over; a priority latch asked outside the
         # locks; model loads in progress (no slot holds them yet) and their workers that did not exit; a Start's
         # opened episode token, kept until it is discarded or handed over; the model control granted for an episode
-        # (its id, token and control) while it drives; episodes lost while a model drove, with why.
+        # (its id, token and control) while it drives; episodes lost while a model drove, with why; LRU cache of
+        # parked warm model workers and any background prefetch task/key.
         (
             self._releases,
             self._departing,
@@ -352,6 +375,9 @@ class RuntimeSession:
             self._opened_starts,
             self._model_grant,
             self._lost,
+            self._model_cache,
+            self._prefetch_task,
+            self._prefetch_key,
         ) = (
             0,
             False,
@@ -363,6 +389,9 @@ class RuntimeSession:
             dict[str, str](),
             cast("tuple[str, str, Control] | None", None),
             dict[str, str](),
+            OrderedDict[_ModelKey, tuple[AsyncExitStack, ProcessModel]](),
+            cast("asyncio.Task[None] | None", None),
+            cast("_ModelKey | None", None),
         )
 
     async def __aenter__(self) -> Self:
@@ -478,6 +507,8 @@ class RuntimeSession:
                     if locked:
                         with contextlib.suppress(Exception):
                             await self._stop_autopilot("The session closed.")
+                    self._cancel_prefetch()
+                    await self._clear_model_cache()
                     for slot in slots:
                         try:
                             await slot.unload()  # waits for a part still being acquired, then releases it
@@ -490,6 +521,7 @@ class RuntimeSession:
                     task.cancel()
                 if loads:
                     await asyncio.wait(loads)
+                await self._clear_model_cache()
                 # A killed worker that is still alive is not gone: the teardown is confirmed only once it is.
                 unconfirmed = [worker for slot in slots for worker in slot.unconfirmed]
                 unconfirmed += self._candidates_unconfirmed
@@ -696,6 +728,8 @@ class RuntimeSession:
             await self._control.unload()
             await self._environment.unload()
             if not reuse_store:
+                self._cancel_prefetch()
+                await self._clear_model_cache()
                 await self._model.unload()
                 await self._dataset.unload()
                 self._drop_store()  # first: the new one takes the same name
@@ -1326,21 +1360,134 @@ class RuntimeSession:
         # The store is there with any environment, even one that failed to connect.
         return Recording(dataset, self.id, cast("Store", self._store), robot_type, fps)
 
+    def _can_keep_extra_model(self) -> bool:
+        """Whether available memory leaves enough headroom to keep another model worker resident."""
+        return _available_memory_bytes() >= _MODEL_CACHE_HEADROOM_BYTES + _ESTIMATED_MODEL_BYTES
+
+    def _cancel_prefetch(self) -> None:
+        task, self._prefetch_task, self._prefetch_key = self._prefetch_task, None, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _close_cached_entry(self, stack: AsyncExitStack) -> None:
+        with anyio.CancelScope(shield=True):
+            try:
+                await stack.aclose()
+            except WorkerExitUnconfirmedError as error:
+                self._candidates_unconfirmed.append(error.worker)
+            except Exception:
+                logger.exception("Session {}: closing a cached model worker failed", self.id)
+
+    async def _clear_model_cache(self) -> None:
+        """Close every parked model worker in the cache."""
+        entries = list(self._model_cache.values())
+        self._model_cache.clear()
+        for stack, _model in entries:
+            await self._close_cached_entry(stack)
+
+    async def _trim_model_cache(self, *, reserve_for_load: bool) -> None:
+        """Evict dead or LRU parked workers until cache size and memory headroom constraints hold."""
+        for key in list(self._model_cache):
+            stack, cached = self._model_cache[key]
+            if not cached.is_alive:
+                del self._model_cache[key]
+                await self._close_cached_entry(stack)
+        threshold = _MODEL_CACHE_HEADROOM_BYTES + (_ESTIMATED_MODEL_BYTES if reserve_for_load else 0)
+        while self._model_cache and (
+            len(self._model_cache) > _MODEL_CACHE_MAX_PARKED or _available_memory_bytes() < threshold
+        ):
+            evicted_key, (stack, evicted) = self._model_cache.popitem(last=False)
+            logger.info(
+                "Session {} evicted cached model {!r} ({}, {}) to keep memory headroom",
+                self.id,
+                evicted.model.name,
+                evicted_key[1],
+                evicted_key[2],
+            )
+            await self._close_cached_entry(stack)
+
+    async def _park_active_model(self, environment: Environment) -> None:
+        """Hold the lock. Stop any model control, then park the active worker in cache if memory allows, else close."""
+        if (control := self._control.value) is not None and isinstance(control.config, ModelControlConfig):
+            await self._switch_control(environment, None)
+        active = self._model.value
+        if active is None:
+            return
+        if active.is_alive and _MODEL_CACHE_MAX_PARKED > 0 and self._can_keep_extra_model():
+            detached = self._model.detach()
+            if detached is not None:
+                stack, model = detached
+                model.set_active(active=False)
+                key = _model_key(model.model.id, model.backend, model.device, model.variant)
+                if (old := self._model_cache.pop(key, None)) is not None:
+                    await self._close_cached_entry(old[0])
+                self._model_cache[key] = (stack, model)
+                logger.info(
+                    "Session {} parked model {!r} ({}, {}) in warm cache ({} parked)",
+                    self.id,
+                    model.model.name,
+                    model.backend,
+                    model.device,
+                    len(self._model_cache),
+                )
+                return
+        await self._model.unload()
+
+    async def _pop_cached_model(self, key: _ModelKey) -> tuple[AsyncExitStack, ProcessModel] | None:
+        entry = self._model_cache.pop(key, None)
+        if entry is None:
+            return None
+        stack, model = entry
+        if not model.is_alive:
+            await self._close_cached_entry(stack)
+            return None
+        return stack, model
+
     async def load_model(self, model: Model, backend: str, device: str, variant: VariantId = "original") -> None:
         """Load one of ``model``'s exports in its own process, replacing a loaded model.
+
+        Reuses a warm cached worker instantly when present; otherwise parks the outgoing worker in cache if
+        sufficient memory headroom remains, and loads the new export outside the session lock.
 
         Raises:
             RuntimeSessionCommandError: No environment is loaded.
             ValueError: The model has no such export, or does not fit the environment.
             WorkerStartupError: The model could not be loaded.
         """
+        key = _model_key(model.id, backend, device, variant)
+        if self._prefetch_key == key and (prefetch := self._prefetch_task) is not None and not prefetch.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(prefetch)
+        elif self._prefetch_task is not None and not self._prefetch_task.done():
+            self._cancel_prefetch()
+
         async with self._model_loading:  # one model load at a time
             async with self._lock:
                 environment = self._environment.require("Load an environment first.")
+                current = self._model.value
+                if (
+                    current is not None
+                    and current.is_alive
+                    and _model_key(current.model.id, current.backend, current.device, current.variant) == key
+                ):
+                    return
+                if (cached := await self._pop_cached_model(key)) is not None:
+                    stack, warm = cached
+                    await self._park_active_model(environment.environment)
+                    warm.set_active(active=True)
+                    self._model.adopt(stack, warm)
+                    await self._trim_model_cache(reserve_for_load=False)
+                    logger.info(
+                        "Session {} switched to cached model {!r} ({}, {})", self.id, model.name, backend, device
+                    )
+                    self._emit(StateMessage(data=self.state()))
+                    return
+
                 generation = self._generation
                 with self._registry.reading_model_export(model.id, backend, variant):
                     candidate = self._process_model(model, backend, device, variant)
-                await self._unload_model(environment.environment)
+                await self._park_active_model(environment.environment)
+                await self._trim_model_cache(reserve_for_load=True)
             self._emit(StateMessage(data=self.state()))
             # The slow part (a model can take minutes to load) runs without the session's lock, so a hold, a stop,
             # a takeover or End session never waits behind it.
@@ -1370,9 +1517,137 @@ class RuntimeSession:
             logger.info("Session {} loaded model {!r} ({}, {})", self.id, model.name, backend, device)
         self._emit(StateMessage(data=self.state()))
 
-    def _process_model(self, model: Model, backend: str, device: str, variant: VariantId = "original") -> ProcessModel:
+    def schedule_prefetch(self, model: Model, backend: str, device: str, variant: VariantId = "original") -> None:
+        """Best-effort background preload of ``model`` into the warm cache while another model runs.
+
+        Only runs when enough memory headroom is available; failures are logged and ignored so the active
+        trial is never disturbed.
+        """
+        key = _model_key(model.id, backend, device, variant)
+        if self.closed.is_set() or self._environment.value is None or self._store is None:
+            return
+        current = self._model.value
+        if (
+            current is not None
+            and current.is_alive
+            and _model_key(current.model.id, current.backend, current.device, current.variant) == key
+        ):
+            return
+        if key in self._model_cache and self._model_cache[key][1].is_alive:
+            return
+        if self._prefetch_key == key and self._prefetch_task is not None and not self._prefetch_task.done():
+            return
+        if not self._can_keep_extra_model():
+            logger.info(
+                "Session {}: skipping background prefetch of {!r} (available memory {:.1f} GiB)",
+                self.id,
+                model.name,
+                _available_memory_bytes() / 1024**3,
+            )
+            return
+        self._cancel_prefetch()
+        self._prefetch_key = key
+        self._prefetch_task = asyncio.create_task(
+            self._prefetch_model(model, backend, device, variant),
+            name=f"prefetch-{self.id}-{model.id}",
+        )
+
+    def _is_model_warm(self, key: _ModelKey) -> bool:
+        """Whether ``key`` is already alive as the active model or parked in the warm cache."""
+        current = self._model.value
+        if (
+            current is not None
+            and current.is_alive
+            and _model_key(current.model.id, current.backend, current.device, current.variant) == key
+        ):
+            return True
+        return key in self._model_cache and self._model_cache[key][1].is_alive
+
+    async def _prepare_prefetch(
+        self, model: Model, backend: str, device: str, variant: VariantId
+    ) -> tuple[int, ProcessModel] | None:
+        key = _model_key(model.id, backend, device, variant)
+        async with self._lock:
+            if self.closed.is_set() or self._environment.value is None or self._store is None:
+                return None
+            if self._is_model_warm(key):
+                return None
+            await self._trim_model_cache(reserve_for_load=True)
+            if not self._can_keep_extra_model():
+                return None
+            with self._registry.reading_model_export(model.id, backend, variant):
+                candidate = self._process_model(model, backend, device, variant, report_status=False)
+            return self._generation, candidate
+
+    async def _prefetch_model(self, model: Model, backend: str, device: str, variant: VariantId) -> None:
+        key = _model_key(model.id, backend, device, variant)
+        try:
+            async with self._model_loading:
+                prepared = await self._prepare_prefetch(model, backend, device, variant)
+                if prepared is None:
+                    return
+                generation, candidate = prepared
+                stack = AsyncExitStack()
+                loading = asyncio.current_task()
+                if loading is not None:
+                    self._model_loads.add(loading)
+                try:
+                    logger.info(
+                        "Session {} prefetching next model {!r} ({}, {}) in background",
+                        self.id,
+                        model.name,
+                        backend,
+                        device,
+                    )
+                    await stack.enter_async_context(self._leased_model(candidate))
+                    async with self._lock:
+                        if self.closed.is_set() or self._generation != generation or self._environment.value is None:
+                            await self._close_cached_entry(stack)
+                            return
+                        if (old := self._model_cache.pop(key, None)) is not None:
+                            await self._close_cached_entry(old[0])
+                        self._model_cache[key] = (stack, candidate)
+                        await self._trim_model_cache(reserve_for_load=False)
+                        logger.info(
+                            "Session {} prefetched model {!r} ({}, {}) into warm cache",
+                            self.id,
+                            model.name,
+                            backend,
+                            device,
+                        )
+                except BaseException:
+                    await self._close_cached_entry(stack)
+                    raise
+                finally:
+                    self._model_loads.discard(loading)  # type: ignore[arg-type]
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("Session {}: background prefetch of {!r} failed: {}", self.id, model.name, error)
+        finally:
+            if self._prefetch_key == key:
+                self._prefetch_key = None
+                self._prefetch_task = None
+
+    def _process_model(
+        self,
+        model: Model,
+        backend: str,
+        device: str,
+        variant: VariantId = "original",
+        *,
+        report_status: bool = True,
+    ) -> ProcessModel:
         # The store is there with any environment, even one that failed to connect.
-        return ProcessModel(model, self.id, cast("Store", self._store), backend=backend, device=device, variant=variant)
+        return ProcessModel(
+            model,
+            self.id,
+            cast("Store", self._store),
+            backend=backend,
+            device=device,
+            variant=variant,
+            report_status=report_status,
+        )
 
     @asynccontextmanager
     async def _leased_model(self, model: ProcessModel) -> AsyncIterator[ProcessModel]:
@@ -1381,12 +1656,14 @@ class RuntimeSession:
                 yield model
 
     async def unload_model(self) -> None:
-        """Stop a model control, then the model. A no-op when none is loaded."""
+        """Stop a model control, then unload the active model and clear the warm cache."""
+        self._cancel_prefetch()
         async with self._lock:
             if (loaded := self._environment.value) is not None:
                 await self._unload_model(loaded.environment)
             else:
                 await self._model.unload()
+            await self._clear_model_cache()
         self._emit(StateMessage(data=self.state()))
 
     async def _unload_model(self, environment: Environment) -> None:
