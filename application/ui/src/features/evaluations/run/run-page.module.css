@@ -43,7 +43,8 @@
     object-fit: cover;
 }
 
-/* Overview 4:3 at the height the column allows; the side column is two 4:3 tiles, one over the other. */
+/* The photo's camera 4:3 at the height the column allows; the side column is the other cameras and the photo, 4:3
+   tiles one over the other (--side-tiles of them, set by the page). */
 .main {
     height: min(100cqh, calc((100cqw - 12px) / 2));
     aspect-ratio: 4 / 3;
@@ -54,8 +55,14 @@
     flex-direction: column;
     gap: var(--spectrum-global-dimension-size-150);
     height: min(100cqh, calc((100cqw - 12px) / 2));
-    /* Two 4:3 tiles stacked: as wide as one tile, whatever (if anything) each shows. */
-    width: calc((min(100cqh, calc((100cqw - 12px) / 2)) - var(--spectrum-global-dimension-size-150)) / 2 * 4 / 3);
+    /* The tiles stacked at 4:3: as wide as one tile, whatever (if anything) each shows. */
+    width: calc(
+        (
+                min(100cqh, calc((100cqw - 12px) / 2)) - (var(--side-tiles, 2) - 1) *
+                    var(--spectrum-global-dimension-size-150)
+            ) /
+            var(--side-tiles, 2) * 4 / 3
+    );
     flex: none;
 }
 
@@ -102,6 +109,15 @@
     height: 6px;
     border-radius: 50%;
     background: var(--spectrum-global-color-gray-500);
+}
+
+/* The large camera's Align button, light on any image, in the corner away from Recording and the camera's name. */
+.align {
+    position: absolute;
+    right: 8px;
+    top: 8px;
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    background: rgb(255 255 255 / 85%);
 }
 
 .rec {

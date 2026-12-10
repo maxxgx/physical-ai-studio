@@ -138,9 +138,17 @@ class EvaluationService:
     # Scene photos
 
     async def set_scene_photo(
-        self, project_id: UUID, scene_set_id: UUID, scene_id: str, image: bytes, start: SceneStart | None = None
+        self,
+        project_id: UUID,
+        scene_set_id: UUID,
+        scene_id: str,
+        image: bytes,
+        start: SceneStart | None = None,
+        camera: str | None = None,
     ) -> SceneSet:
         """Store ``image`` (JPEG or PNG) as the scene's photo, replacing the one it had, and ``start`` if given.
+
+        ``camera`` is the session camera it was taken with (``None`` for an upload): the photo's ``photo_camera``.
 
         Raises:
             EvaluationError: Not a JPEG or PNG image, or too big (400).
@@ -148,7 +156,9 @@ class EvaluationService:
         scene_set = await self.get_scene_set(project_id, scene_set_id)
         scene = _scene(scene_set, scene_id)
         photo = _store_photo(project_id, image)
-        update: dict[str, object] = {"photo": photo} if start is None else {"photo": photo, "start": start}
+        update: dict[str, object] = {"photo": photo, "photo_camera": camera}
+        if start is not None:
+            update["start"] = start
         scenes = [s.model_copy(update=update) if s.id == scene.id else s for s in scene_set.scenes]
         await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
         await self._collect_photos(project_id, released=_photos(scene_set.scenes))
@@ -165,7 +175,10 @@ class EvaluationService:
     async def clear_scene_photo(self, project_id: UUID, scene_set_id: UUID, scene_id: str) -> SceneSet:
         scene_set = await self.get_scene_set(project_id, scene_set_id)
         scene = _scene(scene_set, scene_id)
-        scenes = [s.model_copy(update={"photo": None}) if s.id == scene.id else s for s in scene_set.scenes]
+        scenes = [
+            s.model_copy(update={"photo": None, "photo_camera": None}) if s.id == scene.id else s
+            for s in scene_set.scenes
+        ]
         await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
         await self._collect_photos(project_id, released=_photos(scene_set.scenes))
         return await self.get_scene_set(project_id, scene_set_id)
@@ -916,12 +929,13 @@ def _photos(scenes: list[Scene]) -> set[str]:
 
 
 def _with_stored_photo(project_id: UUID, scene: Scene, stored: Scene | None) -> Scene:
-    """``scene`` with the photo and start it was sent with, else the stored scene's.
+    """``scene`` with the photo and start it was sent with, else the stored scene's; the photo's camera goes with it.
 
     Raises:
         EvaluationError: The photo sent is not one the project stores (400).
     """
     photo = scene.photo if scene.photo is not None else (stored.photo if stored is not None else None)
+    camera = scene.photo_camera if scene.photo is not None else (stored.photo_camera if stored is not None else None)
     start = scene.start if scene.start is not None else (stored.start if stored is not None else None)
     if scene.photo is not None and not (scene_photo_dir(project_id) / scene.photo).is_file():
         raise EvaluationError(
@@ -929,7 +943,7 @@ def _with_stored_photo(project_id: UUID, scene: Scene, stored: Scene | None) -> 
             error_code="photo_not_found",
             http_status=400,
         )
-    return scene.model_copy(update={"photo": photo, "start": start})
+    return scene.model_copy(update={"photo": photo, "start": start, "photo_camera": camera})
 
 
 def _named(scenes: list[Scene]) -> list[Scene]:

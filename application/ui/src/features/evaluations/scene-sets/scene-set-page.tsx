@@ -23,10 +23,12 @@ import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { $api } from '../../../api/client';
 import { SchemaSceneSet } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
+import { CameraAlignmentButton } from '../../camera-alignment';
 import { useProjectId } from '../../projects/use-project';
 import { CameraCell } from '../../runtime-session/cells/camera-cell';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { errorMessage, scenePhotoUrl, sceneSetInvalidates } from '../api';
+import { photoReference, sceneCameras } from '../scene-camera';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
 import {
     emptyScene,
@@ -141,7 +143,7 @@ const SceneList = ({
     </aside>
 );
 
-/** The scene's photo, or the live camera: two plain views, never one over the other. */
+/** The scene's photo, or the live camera; live, Align lays the photo over the camera to retake it from its view. */
 const PhotoView = ({
     project_id,
     scene,
@@ -166,6 +168,7 @@ const PhotoView = ({
     const camera = cameras.find(({ key }) => key === cameraKey) ?? cameras[0];
     const [mode, setMode] = useState<'photo' | 'live'>('photo');
     const isLive = mode === 'live' && camera !== undefined;
+    const reference = photoReference(project_id, scene?.photo, `${sceneLabel(scene ?? { name: '' }, index)} photo`);
 
     return (
         <section className={clsx(classes.card, classes.center)} aria-label='Photo'>
@@ -193,6 +196,9 @@ const PhotoView = ({
                 >
                     {(item) => <Item key={item.key}>{item.name || item.key}</Item>}
                 </Picker>
+                {isLive && reference && (
+                    <CameraAlignmentButton projectId={project_id} camera={camera.key} reference={reference} />
+                )}
                 <span className={classes.spacer} />
                 {scene && (
                     <Button variant='secondary' isDisabled={!canCapture} isPending={isCapturing} onPress={onCapture}>
@@ -205,7 +211,7 @@ const PhotoView = ({
             </div>
             <div className={classes.frame}>
                 {isLive && camera.camera_id ? (
-                    <CameraCell camera_id={camera.camera_id} />
+                    <CameraCell camera_id={camera.camera_id} reference={reference} />
                 ) : scene?.photo ? (
                     <img src={scenePhotoUrl(project_id, scene.photo)} alt={`Scene ${index + 1}`} />
                 ) : (
@@ -324,6 +330,8 @@ const SceneSetEditor = ({ initial }: { initial: SchemaSceneSet | null }) => {
     const [isRenaming, setIsRenaming] = useState(false);
     const [isLeaving, setIsLeaving] = useState(false);
     const [cameraKey, setCameraKey] = useState<string | null>(null);
+    // Another scene opens on its own photo's camera, not the one picked for the last.
+    useEffect(() => setCameraKey(null), [selected]);
     const promptRef = useRef<HTMLElement | null>(null);
     const focusPrompt = () => promptRef.current?.querySelector('textarea')?.focus();
     const meta = { invalidates: sceneSetInvalidates(project_id) };
@@ -332,9 +340,10 @@ const SceneSetEditor = ({ initial }: { initial: SchemaSceneSet | null }) => {
     const capture = $api.useMutation('post', CAPTURE);
     const cameras = state?.environment?.cameras ?? [];
     const hasCamera = state?.environment == null || cameras.length > 0;
-    const camera = cameras.find(({ key }) => key === cameraKey) ?? cameras[0];
     const canCapture = state?.session_id != null && state.environment != null;
     const scene = draft.scenes[selected] as SceneDraft | undefined;
+    // The camera picked here, else the one the scene's photo was taken with (a retake keeps its view), else overview.
+    const camera = cameras.find(({ key }) => key === cameraKey) ?? sceneCameras(cameras, scene?.photo_camera).main;
     const why = whyNotSavable(draft, isDirty);
 
     // A new set opens on its first scene's prompt.
@@ -366,7 +375,12 @@ const SceneSetEditor = ({ initial }: { initial: SchemaSceneSet | null }) => {
                 ...current,
                 scenes: current.scenes.map((other, at) =>
                     at === index
-                        ? { ...other, start: captured.start, photo: photo ? captured.photo : other.photo }
+                        ? {
+                              ...other,
+                              start: captured.start,
+                              photo: photo ? captured.photo : other.photo,
+                              photo_camera: photo ? (captured.camera_key ?? camera?.key ?? null) : other.photo_camera,
+                          }
                         : other
                 ),
             }));

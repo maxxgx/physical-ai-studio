@@ -24,7 +24,7 @@ const RETURN = newEvaluationUrl(PROJECT, { draftId: 'draft-1' });
 
 let sets: Record<string, SchemaSceneSet> = {};
 let writes: { method: string; body: SchemaSceneSetWrite }[] = [];
-let captures: { photo?: boolean }[] = [];
+let captures: { photo?: boolean; camera_key?: string }[] = [];
 
 /** The server's copy of a written set: an unnamed scene gets "Scene N". */
 const stored = (id: string, body: SchemaSceneSetWrite): SchemaSceneSet =>
@@ -95,11 +95,12 @@ beforeEach(() => {
             return HttpResponse.json(sets[String(params.scene_set_id)]);
         }),
         http.post('/api/projects/{project_id}/scene-photos/capture', async ({ request }) => {
-            const body = (await request.json()) as { photo?: boolean };
+            const body = (await request.json()) as { photo?: boolean; camera_key?: string };
             captures.push(body);
             return HttpResponse.json({
                 photo: body.photo === false ? null : `p-new-${captures.length}`,
                 start: { joints: { shoulder_pan: captures.length } },
+                camera_key: body.photo === false ? null : body.camera_key,
             });
         }),
         http.get('/api/projects/{project_id}/models', () => HttpResponse.json([])),
@@ -143,6 +144,30 @@ describe('SceneSetPage', () => {
         await waitFor(() => expect(scenes.querySelector('img')?.getAttribute('src')).toContain('p-new-1'));
     });
 
+    it('retakes from the camera the photo was taken with, and saves which camera took the new one', async () => {
+        const WRIST = { camera_id: 'cam-0', key: 'useful_right', name: 'useful_right', width: 640, height: 480 };
+        const OVERHEAD = { camera_id: 'cam-2', key: 'overhead', name: 'overhead', width: 640, height: 480 };
+        sets['set-1'] = { ...sets['set-1'], scenes: [{ ...sets['set-1'].scenes[0], photo_camera: 'overhead' }] };
+        renderEditor('set-1', [WRIST, OVERHEAD]);
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Retake' }));
+        await waitFor(() =>
+            expect(captures).toEqual([{ session_id: 'session-1', camera_key: 'overhead', photo: true }])
+        );
+        await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+        await waitFor(() =>
+            expect(writes[0]?.body.scenes?.[0]).toMatchObject({ photo: 'p-new-1', photo_camera: 'overhead' })
+        );
+    });
+
+    it('lines the live camera up with the scene photo', async () => {
+        renderEditor('set-1');
+
+        await userEvent.click(await screen.findByRole('button', { name: 'Live' }));
+        await userEvent.click(await screen.findByRole('button', { name: 'Align overview' }));
+        expect(await screen.findByText('Reference: Bracket photo')).toBeInTheDocument();
+    });
+
     it('replaces the start pose without a photo', async () => {
         renderEditor('set-1');
 
@@ -175,6 +200,7 @@ describe('sameAs', () => {
         objects: [],
         photo: null,
         start: null,
+        photo_camera: null,
         ...overrides,
     });
 

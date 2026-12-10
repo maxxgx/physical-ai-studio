@@ -29,7 +29,7 @@ import {
 
 import { $api, fetchClient } from '../../api/client';
 import { IMAGE_KEY_PREFIX } from '../datasets/use-dataset-cameras';
-import { AlignmentMode, CameraAlignment, ReferenceSource } from './alignment-settings';
+import { AlignmentMode, CameraAlignment, FixedReference, ReferenceSource } from './alignment-settings';
 import { captureVideoFrame, readImageFile } from './reference-image';
 
 const MODES: { mode: AlignmentMode; label: string; tooltip: string }[] = [
@@ -176,6 +176,7 @@ export const AlignmentControls = ({
     camera,
     cameraKey,
     alignment,
+    reference,
 }: {
     projectId: string;
     /** As shown to the user. */
@@ -183,12 +184,15 @@ export const AlignmentControls = ({
     /** The backend's key for `camera`, to find it in datasets. */
     cameraKey: string;
     alignment: CameraAlignment;
+    /** The page's reference (a scene's photo): no other can be chosen while it is given. */
+    reference?: FixedReference;
 }) => {
     const { settings, update, visible, setVisible } = alignment;
+    const hasReference = reference !== undefined || settings.reference !== null;
     const [fileError, setFileError] = useState<string | null>(null);
 
-    const picked = (reference: string, source: ReferenceSource) => {
-        update({ reference, source });
+    const picked = (image: string, source: ReferenceSource) => {
+        update({ reference: image, source });
         setVisible(true);
     };
 
@@ -218,12 +222,7 @@ export const AlignmentControls = ({
                 <Divider />
                 <Content>
                     <Flex direction='column' gap='size-150'>
-                        <Switch
-                            isSelected={visible}
-                            onChange={setVisible}
-                            isDisabled={settings.reference === null}
-                            isEmphasized
-                        >
+                        <Switch isSelected={visible} onChange={setVisible} isDisabled={!hasReference} isEmphasized>
                             Show overlay
                         </Switch>
                         <div role='group' aria-label='Mode' style={{ display: 'flex', gap: 4 }}>
@@ -253,27 +252,35 @@ export const AlignmentControls = ({
                         <Switch isSelected={settings.guides} onChange={(guides) => update({ guides })}>
                             Centre cross and grid
                         </Switch>
-                        <Disclosure isQuiet defaultExpanded={settings.reference === null}>
-                            <DisclosureTitle>
-                                {settings.source === null ? 'Reference' : describeReference(settings.source)}
-                            </DisclosureTitle>
-                            <DisclosurePanel>
-                                <Flex direction='column' gap='size-100'>
-                                    <DatasetFramePicker projectId={projectId} cameraKey={cameraKey} onPicked={picked} />
-                                    <FileTrigger
-                                        acceptedFileTypes={['image/*']}
-                                        onSelect={(files) => void upload(files)}
-                                    >
-                                        <Button variant='secondary'>Upload image</Button>
-                                    </FileTrigger>
-                                    {fileError && (
-                                        <Text UNSAFE_style={{ color: 'var(--spectrum-negative-visual-color)' }}>
-                                            {fileError}
-                                        </Text>
-                                    )}
-                                </Flex>
-                            </DisclosurePanel>
-                        </Disclosure>
+                        {reference !== undefined ? (
+                            <Text>Reference: {reference.label}</Text>
+                        ) : (
+                            <Disclosure isQuiet defaultExpanded={settings.reference === null}>
+                                <DisclosureTitle>
+                                    {settings.source === null ? 'Reference' : describeReference(settings.source)}
+                                </DisclosureTitle>
+                                <DisclosurePanel>
+                                    <Flex direction='column' gap='size-100'>
+                                        <DatasetFramePicker
+                                            projectId={projectId}
+                                            cameraKey={cameraKey}
+                                            onPicked={picked}
+                                        />
+                                        <FileTrigger
+                                            acceptedFileTypes={['image/*']}
+                                            onSelect={(files) => void upload(files)}
+                                        >
+                                            <Button variant='secondary'>Upload image</Button>
+                                        </FileTrigger>
+                                        {fileError && (
+                                            <Text UNSAFE_style={{ color: 'var(--spectrum-negative-visual-color)' }}>
+                                                {fileError}
+                                            </Text>
+                                        )}
+                                    </Flex>
+                                </DisclosurePanel>
+                            </Disclosure>
+                        )}
                     </Flex>
                 </Content>
             </Dialog>

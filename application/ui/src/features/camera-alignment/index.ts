@@ -3,4 +3,4 @@
 
 export { CameraAlignmentButton, CameraAlignmentView } from './camera-alignment-view';
 export { useCameraAlignment } from './alignment-settings';
-export type { AlignmentMode, AlignmentSettings, ReferenceSource } from './alignment-settings';
+export type { AlignmentMode, AlignmentSettings, FixedReference, ReferenceSource } from './alignment-settings';

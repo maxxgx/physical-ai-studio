@@ -163,7 +163,7 @@ async def capture_scene_photo(
     image, start = await _capture(project_id, capture, runner, simulations)
     if image is None:
         return await service.set_scene_start(project_id, scene_set_id, scene_id, start)
-    return await service.set_scene_photo(project_id, scene_set_id, scene_id, image, start)
+    return await service.set_scene_photo(project_id, scene_set_id, scene_id, image, start, camera=capture.camera_key)
 
 
 @scene_sets.delete("/{scene_set_id}/scenes/{scene_id}/photo")
@@ -185,7 +185,7 @@ async def capture_draft_photo(
     """
     image, start = await _capture(project_id, capture, runner, simulations)
     photo = EvaluationService.store_draft_photo(project_id, image) if image is not None else None
-    return CapturedPhoto(photo=photo, start=start)
+    return CapturedPhoto(photo=photo, start=start, camera_key=capture.camera_key if photo is not None else None)
 
 
 @photos.get("/{photo}", response_class=FileResponse)

@@ -11,6 +11,8 @@ export interface SceneDraft {
     photo: string | null;
     /** How the scene starts (the arm's pose, a simulation's objects), taken with a photo or on its own. */
     start: SchemaSceneStart | null;
+    /** The session camera the photo was taken with; ``null`` for an uploaded or older photo. Goes with ``photo``. */
+    photo_camera: string | null;
 }
 
 export interface SceneSetDraft {
@@ -28,6 +30,7 @@ export const emptyScene = (): SceneDraft => ({
     objects: [],
     photo: null,
     start: null,
+    photo_camera: null,
 });
 
 export const toDraft = (sceneSet: SchemaSceneSet | null): SceneSetDraft =>
@@ -43,6 +46,7 @@ export const toDraft = (sceneSet: SchemaSceneSet | null): SceneSetDraft =>
                   objects: scene.objects ?? [],
                   photo: scene.photo ?? null,
                   start: scene.start ?? null,
+                  photo_camera: scene.photo_camera ?? null,
               })),
           };
 
@@ -55,6 +59,7 @@ export const toWrite = (draft: SceneSetDraft): SchemaSceneSetWrite => ({
         objects: scene.objects,
         photo: scene.photo,
         start: scene.start,
+        photo_camera: scene.photo_camera,
     })),
 });
 

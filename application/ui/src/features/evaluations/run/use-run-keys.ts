@@ -13,6 +13,8 @@ export interface RunKeyHandlers {
     note?: () => void;
     /** R: the operator's word that the scene matches its photo. */
     ready?: () => void;
+    /** C: show or hide the scene's photo over the camera it was taken with. */
+    compare?: () => void;
     /** By letter or digit, lowercase: the evaluation's label keys. */
     labels: Record<string, (() => void) | undefined>;
 }
@@ -65,7 +67,9 @@ export const useRunKeys = (handlers: RunKeyHandlers) => {
                               ? current.note
                               : key === RUN_KEYS.ready
                                 ? current.ready
-                                : current.labels[key];
+                                : key === RUN_KEYS.compare
+                                  ? current.compare
+                                  : current.labels[key];
             if (handler !== undefined || key === RUN_KEYS.start) {
                 event.preventDefault();
                 event.stopPropagation();

@@ -436,6 +436,39 @@ def test_a_draft_photo_and_start_are_saved_with_the_scene_set_and_kept_until_the
     assert (kept["scenes"][0]["photo"], kept["scenes"][0]["start"]["sim_seed"]) == (draft, 900004)
 
 
+def test_a_photo_keeps_the_camera_it_was_taken_with(client: TestClient, seeded: Seeded) -> None:
+    base = f"/api/projects/{seeded.project_id}/scene-sets"
+    draft = EvaluationService.store_draft_photo(seeded.project_id, _png())
+    scene = {**SCENES[0], "photo": draft, "photo_camera": "overhead"}
+    created = client.post(base, json={"name": "Cams", "scenes": [scene, SCENES[1]]})
+    assert created.status_code == 201, created.text
+    scene_set = created.json()
+    assert [s["photo_camera"] for s in scene_set["scenes"]] == ["overhead", None]
+
+    # Left out with the photo, the stored camera stays; a new photo brings its own (none here).
+    sets = f"{base}/{scene_set['id']}"
+    kept = client.put(sets, json={"name": "Cams", "scenes": SCENES}).json()
+    assert kept["scenes"][0]["photo_camera"] == "overhead"
+    evaluation = _evaluation(client, seeded, kept)
+    assert evaluation.status_code == 201, evaluation.text
+    assert evaluation.json()["scenes"][0]["photo_camera"] == "overhead"  # the evaluation's copy has it too
+
+    other = EvaluationService.store_draft_photo(seeded.project_id, _png((1, 2, 3)))
+    retaken = client.put(sets, json={"name": "Cams", "scenes": [{**SCENES[0], "photo": other}, SCENES[1]]}).json()
+    assert (retaken["scenes"][0]["photo"], retaken["scenes"][0]["photo_camera"]) == (other, None)
+
+    # An uploaded photo has no camera; removing the photo removes its camera.
+    with_camera = client.put(
+        sets, json={"name": "Cams", "scenes": [{**SCENES[0], "photo": draft, "photo_camera": "overhead"}, SCENES[1]]}
+    ).json()
+    assert with_camera["scenes"][0]["photo_camera"] == "overhead"
+    uploaded = client.put(f"{sets}/scenes/S1/photo", files={"photo": ("a.png", _png(), "image/png")}).json()
+    assert uploaded["scenes"][0]["photo_camera"] is None
+    client.put(sets, json={"name": "Cams", "scenes": [{**SCENES[0], "photo": draft, "photo_camera": "overhead"}]})
+    cleared = client.delete(f"{sets}/scenes/S1/photo").json()
+    assert (cleared["scenes"][0]["photo"], cleared["scenes"][0]["photo_camera"]) == (None, None)
+
+
 def test_label_writes_check_limits_hotkeys_and_change_only_what_is_sent(client: TestClient, seeded: Seeded) -> None:
     scene_set = _scene_set(client, seeded)
     base = f"/api/projects/{seeded.project_id}/evaluations"

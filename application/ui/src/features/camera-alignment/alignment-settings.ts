@@ -13,6 +13,17 @@ export type ReferenceSource =
     | { kind: 'dataset'; datasetId: string; datasetName: string; camera: string; episode: number; frame: number }
     | { kind: 'file'; name: string };
 
+/**
+ * A reference the page gives, in place of the one chosen in the settings: the scene photo an evaluation lines a camera
+ * up with. The mode, opacity and guides stay the camera's own.
+ */
+export interface FixedReference {
+    /** A same-origin image URL or a data URL. */
+    url: string;
+    /** What it is, as the Align panel names it ("Scene 2 photo"). */
+    label: string;
+}
+
 export interface AlignmentSettings {
     /** The reference image as a data URL, or null before one was chosen. */
     reference: string | null;

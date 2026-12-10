@@ -1,12 +1,20 @@
 import { Flex, ProgressCircle } from '@geti-ui/ui';
 import { IDockviewHeaderActionsProps } from 'dockview-react';
 
+import type { FixedReference } from '../../camera-alignment/alignment-settings';
 import { CameraAlignmentButton, CameraAlignmentView } from '../../camera-alignment/camera-alignment-view';
 import { CameraView } from '../../cameras/camera-view';
 import { useOptionalProjectId } from '../../projects/use-project';
 import { useRuntimeSession } from '../runtime-session-provider';
 
-export const CameraCell = ({ camera_id }: { camera_id: string }) => {
+export const CameraCell = ({
+    camera_id,
+    reference,
+}: {
+    camera_id: string;
+    /** The alignment overlay's reference in place of the camera's chosen one (a scene's photo). */
+    reference?: FixedReference;
+}) => {
     const { state, statuses, frame } = useRuntimeSession();
     const { project_id } = useOptionalProjectId();
     const camera = state?.environment?.cameras.find((candidate) => candidate.camera_id === camera_id);
@@ -32,7 +40,7 @@ export const CameraCell = ({ camera_id }: { camera_id: string }) => {
     return project_id === undefined ? (
         <CameraView {...view} />
     ) : (
-        <CameraAlignmentView projectId={project_id} camera={camera.key} {...view} />
+        <CameraAlignmentView projectId={project_id} camera={camera.key} reference={reference} {...view} />
     );
 };
 

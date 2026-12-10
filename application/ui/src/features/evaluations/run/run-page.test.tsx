@@ -15,6 +15,7 @@ import {
 } from '../../../test-utils/mocks/mock-evaluation';
 import { getMockedSessionEnvironment, getMockedSessionState } from '../../../test-utils/mocks/mock-observation';
 import { gate, renderRunPage } from '../../../test-utils/run-page-harness';
+import { resetAlignmentMemory } from '../../camera-alignment/alignment-settings';
 
 const MODELS = [
     { model_id: 'model-a', backend: 'openvino', device: 'auto', variant: 'original' as const, name: 'pi05 SPS (s26c)' },
@@ -280,6 +281,55 @@ describe('Run page', () => {
         await userEvent.keyboard('s');
         await waitFor(() => expect(view.requests.some(({ path }) => path === 'result 0')).toBe(true));
         expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    describe('the scene photo camera', () => {
+        const PHOTO = 'c'.repeat(32) + '.jpg';
+        // As on the OpenArm: both wrist cameras listed before the overhead one.
+        const CAMERAS = ['useful_right', 'useful_left', 'overhead'].map((key, n) => ({
+            camera_id: `00000000-0000-0000-0000-00000000000${n}`,
+            name: key,
+            key,
+            width: 640,
+            height: 480,
+        }));
+        const withPhoto = (photo_camera: string | null) =>
+            getMockedEvaluation({
+                models: MODELS,
+                scenes: [{ ...SCENES[0], photo: PHOTO, photo_camera }, SCENES[1], SCENES[2]],
+                trials: trials(),
+            });
+        const cameraState = () =>
+            getMockedSessionState({
+                environment: getMockedSessionEnvironment({ name: 'OpenArm (real)', cameras: CAMERAS }),
+            });
+
+        it('shows the camera the photo was taken with large, with Align on the scene photo; C shows it over', async () => {
+            resetAlignmentMemory();
+            renderRunPage({ evaluation: withPhoto('useful_left'), state: cameraState() });
+
+            expect(await screen.findByRole('button', { name: 'Align useful_left' })).toBeInTheDocument();
+            expect(screen.queryByRole('button', { name: 'Align useful_right' })).not.toBeInTheDocument();
+            expect(screen.queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument();
+
+            await userEvent.keyboard('c');
+            const overlay = await screen.findByTestId('camera-alignment-overlay');
+            expect(within(overlay).getByAltText('Alignment reference')).toHaveAttribute(
+                'src',
+                expect.stringContaining(`/scene-photos/${PHOTO}`)
+            );
+            await userEvent.keyboard('c');
+            await waitFor(() => expect(screen.queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument());
+        });
+
+        it('falls back to the overhead camera, not the first wrist camera, for a photo without its camera', async () => {
+            resetAlignmentMemory();
+            renderRunPage({ evaluation: withPhoto(null), state: cameraState() });
+
+            expect(await screen.findByRole('button', { name: 'Align overhead' })).toBeInTheDocument();
+            await userEvent.click(screen.getByRole('button', { name: 'Align overhead' }));
+            expect(await screen.findByText('Reference: Scene 1 photo')).toBeInTheDocument();
+        });
     });
 
     it('shows a quiet placeholder for a scene without a photo, with no photo label', async () => {

@@ -163,6 +163,15 @@ class Scene(BaseModel):
         ),
     )
     start: SceneStart | None = Field(None, description="Taken with the photo; left out, a stored scene keeps its own")
+    photo_camera: Annotated[str, Field(min_length=1, max_length=255)] | None = Field(
+        None,
+        description=(
+            "The session camera (``SessionCamera.key``) the photo was taken with, so the run screen shows that camera "
+            "and lines it up with the photo; ``None`` for an uploaded photo or one taken before cameras were kept. "
+            "It goes with ``photo``: sent with a photo it is that photo's, left out with the photo a stored scene "
+            "keeps its own."
+        ),
+    )
 
 
 class SceneSetWrite(BaseModel):
@@ -217,6 +226,8 @@ class CapturedPhoto(BaseModel):
     photo: PhotoId | None
     """``None`` when only the pose was taken."""
     start: SceneStart
+    camera_key: str | None = None
+    """The camera the photo was taken with (send it as the scene's ``photo_camera``); ``None`` with no photo."""
 
 
 class SceneReset(BaseModel):

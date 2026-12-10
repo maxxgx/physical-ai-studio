@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { CSSProperties, useEffect, useState } from 'react';
 
 import {
     ActionButton,
@@ -19,12 +19,15 @@ import { useNavigate } from 'react-router';
 import { $api } from '../../../api/client';
 import { SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionCamera } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
+import { CameraAlignmentButton, useCameraAlignment } from '../../camera-alignment';
+import { cameraKey } from '../../cameras/camera-key';
 import { useProjectId } from '../../projects/use-project';
 import { CameraCell } from '../../runtime-session/cells/camera-cell';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { scenePhotoUrl, useEvaluation } from '../api';
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { EvaluationNotFound } from '../list/evaluations-layout';
+import { photoReference, sceneCameras } from '../scene-camera';
 import { ScoreDots } from '../score-dots';
 import { SetupLocationState } from '../setup/setup-page';
 import { slotClass, SlotSwatch } from '../slot-swatch';
@@ -51,39 +54,57 @@ const RUN_AGAIN = '/api/projects/{project_id}/evaluations/{evaluation_id}/run-ag
 /** While the model drives or a start, stop or save is unresolved, the page is guarded: no Results, no ⋮ exits. */
 export const isGuarded = (phase: RunPhase) => phase.kind !== 'between' && phase.kind !== 'finished';
 
-const pickCamera = (cameras: SchemaSessionCamera[], pattern: RegExp, not?: SchemaSessionCamera) =>
-    cameras.find((camera) => camera !== not && pattern.test(`${camera.name} ${camera.key}`)) ??
-    cameras.find((camera) => camera !== not);
+/** The trial on screen: the current one, else the latest. */
+const stageTrial = (evaluation: SchemaEvaluation, run: RunController) =>
+    run.trial ?? (evaluation.trials ?? []).at(-1) ?? null;
 
-/** Overview at 4:3, the gripper and the scene photo stacked beside it; the photo never covers the live view. */
+/** C (Compare): show or hide the scene photo over the camera it was taken with. */
+const useCompare = (evaluation: SchemaEvaluation, run: RunController) => {
+    const { project_id } = useProjectId();
+    const { state } = useRuntimeSession();
+    const scene = trialScene(evaluation, stageTrial(evaluation, run));
+    const { main } = sceneCameras(state?.environment?.cameras ?? [], scene?.photo_camera);
+    const alignment = useCameraAlignment(project_id, cameraKey(main?.key ?? ''));
+    return main !== undefined && scene?.photo ? () => alignment.setVisible(!alignment.visible) : undefined;
+};
+
+/**
+ * The camera the scene's photo was taken with, large at 4:3, with Align (C) to lay its photo over the live image; the
+ * other cameras and the photo itself stacked beside it.
+ */
 const Stage = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => {
     const { project_id } = useProjectId();
     const { state } = useRuntimeSession();
     const cameras = state?.environment?.cameras ?? [];
-    const overview = pickCamera(cameras, /overview|top|front|scene/i);
-    const gripper = pickCamera(cameras, /grip|wrist|hand/i, overview);
-    const trial = run.trial ?? (evaluation.trials ?? []).at(-1) ?? null;
+    const trial = stageTrial(evaluation, run);
     const scene = trialScene(evaluation, trial);
     const number = trial ? sceneNumber(evaluation, trial.scene_id) : 0;
+    const { main, others } = sceneCameras(cameras, scene?.photo_camera);
+    const reference = photoReference(project_id, scene?.photo, `Scene ${number} photo`);
     const isRecording = state?.dataset?.is_recording === true;
 
-    const camera = (item: SchemaSessionCamera | undefined, name: string) => (
-        <div className={classes.camera}>
-            {item ? <CameraCell camera_id={item.camera_id} /> : <span className={classes.noFeed}>{name}</span>}
+    const camera = (item: SchemaSessionCamera) => (
+        <div className={classes.camera} key={item.camera_id}>
+            <CameraCell camera_id={item.camera_id} />
             <span className={classes.camName}>
                 <span className={classes.camDot} aria-hidden />
-                {item?.name ?? name}
+                {item.name || item.key}
             </span>
         </div>
     );
 
     return (
-        <div className={classes.stage}>
+        <div className={classes.stage} style={{ '--side-tiles': others.length + 1 } as CSSProperties}>
             <div className={clsx(classes.camera, classes.main)}>
-                {overview ? (
-                    <CameraCell camera_id={overview.camera_id} />
+                {main ? (
+                    <CameraCell camera_id={main.camera_id} reference={reference} />
                 ) : (
-                    <span className={classes.noFeed}>overview</span>
+                    <span className={classes.noFeed}>No camera</span>
+                )}
+                {main && reference && (
+                    <span className={classes.align}>
+                        <CameraAlignmentButton projectId={project_id} camera={main.key} reference={reference} />
+                    </span>
                 )}
                 {isRecording && (
                     <span className={classes.rec} data-testid='recording'>
@@ -93,11 +114,11 @@ const Stage = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunCont
                 )}
                 <span className={classes.camName}>
                     <span className={classes.camDot} aria-hidden />
-                    {overview?.name ?? 'overview'}
+                    {main ? main.name || main.key : 'camera'}
                 </span>
             </div>
             <div className={classes.side}>
-                {camera(gripper, 'gripper')}
+                {others.map(camera)}
                 <div className={classes.camera} data-testid='scene-photo-tile'>
                     {scene?.photo ? (
                         <>
@@ -395,6 +416,9 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const editable =
         latest?.editable && (run.phase.kind === 'between' || run.phase.kind === 'finished') ? latest : null;
     const isRunning = run.phase.kind === 'running';
+    const toggleCompare = useCompare(evaluation, run);
+    // While Results cover the cameras there is nothing to compare on.
+    const compare = isResultsOpen ? undefined : toggleCompare;
     const labelKeys =
         isRunning && run.trial
             ? Object.fromEntries(
@@ -416,6 +440,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         note: editable ? () => setEditing(editable) : undefined,
         // The operator's word on the scene: never a measurement of the arm's pose.
         ready: run.phase.kind === 'between' && !isSimulated ? () => run.setSceneReady(!run.sceneReady) : undefined,
+        compare,
         labels: labelKeys,
     });
 
