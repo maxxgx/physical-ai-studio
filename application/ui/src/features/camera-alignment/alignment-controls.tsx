@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useMemo, useState } from 'react';
+import { ReactElement, useEffect, useMemo, useState } from 'react';
 
 import {
     ActionButton,
@@ -177,6 +177,8 @@ export const AlignmentControls = ({
     cameraKey,
     alignment,
     reference,
+    trigger,
+    placement = 'bottom end',
 }: {
     projectId: string;
     /** As shown to the user. */
@@ -186,6 +188,10 @@ export const AlignmentControls = ({
     alignment: CameraAlignment;
     /** The page's reference (a scene's photo): no other can be chosen while it is given. */
     reference?: FixedReference;
+    /** Custom Spectrum PressResponder trigger (e.g. a compact button in a camera tile). */
+    trigger?: ReactElement;
+    /** Popover placement relative to the trigger. */
+    placement?: 'bottom end' | 'top start' | 'top end' | 'bottom start';
 }) => {
     const { settings, update, visible, setVisible } = alignment;
     const hasReference = reference !== undefined || settings.reference !== null;
@@ -210,13 +216,15 @@ export const AlignmentControls = ({
     };
 
     return (
-        <DialogTrigger type='popover' placement='bottom end'>
-            <TooltipTrigger delay={300}>
-                <ActionButton aria-label={`Align ${camera}`} isQuiet={!visible}>
-                    <Text>Align</Text>
-                </ActionButton>
-                <Tooltip>Line the camera up with a reference image</Tooltip>
-            </TooltipTrigger>
+        <DialogTrigger type='popover' placement={placement}>
+            {trigger ?? (
+                <TooltipTrigger delay={300}>
+                    <ActionButton aria-label={`Align ${camera}`} isQuiet={!visible}>
+                        <Text>Align</Text>
+                    </ActionButton>
+                    <Tooltip>Line the camera up with a reference image</Tooltip>
+                </TooltipTrigger>
+            )}
             <Dialog width='size-5000'>
                 <Heading>Align {camera}</Heading>
                 <Divider />

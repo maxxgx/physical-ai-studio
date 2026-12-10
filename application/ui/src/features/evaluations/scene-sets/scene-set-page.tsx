@@ -9,7 +9,6 @@ import {
     Item,
     Loading,
     Picker,
-    Switch,
     Text,
     TextArea,
     TextField,
@@ -24,11 +23,12 @@ import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { $api } from '../../../api/client';
 import { SchemaSceneSet } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
+import { AlignmentControls } from '../../camera-alignment';
 import { useProjectId } from '../../projects/use-project';
 import { CameraCell } from '../../runtime-session/cells/camera-cell';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { errorMessage, scenePhotoUrl, sceneSetInvalidates } from '../api';
-import { cameraPhoto, frameReference, sceneCameras } from '../scene-camera';
+import { cameraPhoto, frameReference, sceneCameras, useSceneAlignment } from '../scene-camera';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
 import {
     emptyScene,
@@ -168,12 +168,19 @@ const PhotoView = ({
     const camera = cameras.find(({ key }) => key === cameraKey) ?? cameras[0];
     const [mode, setMode] = useState<'photo' | 'live'>('photo');
     const isLive = mode === 'live' && camera !== undefined;
-    const [edges, setEdges] = useState(true);
+    const alignment = useSceneAlignment(project_id);
     const frame = camera
         ? cameraPhoto(scene, camera.key, camera === sceneCameras(cameras, scene?.photo_camera).main)
         : null;
     const name = sceneLabel(scene ?? { name: '' }, index);
-    const reference = frameReference(project_id, frame, `${name} · ${camera?.name || camera?.key}`, edges);
+    const displayCamera = camera?.name || camera?.key || '';
+    const reference = frameReference(
+        project_id,
+        frame,
+        `${name} · ${displayCamera}`,
+        alignment.visible,
+        alignment.settings
+    );
 
     return (
         <section className={clsx(classes.card, classes.center)} aria-label='Photo'>
@@ -202,9 +209,13 @@ const PhotoView = ({
                     {(item) => <Item key={item.key}>{item.name || item.key}</Item>}
                 </Picker>
                 {isLive && reference && (
-                    <Switch isSelected={edges} onChange={setEdges}>
-                        Scene edges
-                    </Switch>
+                    <AlignmentControls
+                        projectId={project_id}
+                        camera={displayCamera}
+                        cameraKey={camera.key}
+                        alignment={alignment}
+                        reference={reference}
+                    />
                 )}
                 <span className={classes.spacer} />
                 {scene && (

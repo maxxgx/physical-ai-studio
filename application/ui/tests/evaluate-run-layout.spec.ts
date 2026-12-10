@@ -99,7 +99,7 @@ test('a finished evaluation opened directly keeps both side tiles at full width,
     expect(Math.abs((box?.width ?? 0) / (box?.height ?? 1) - 4 / 3)).toBeLessThan(0.05);
 });
 
-test("the photo's camera is the large one, and every camera shows its own frame's edges from the start", async ({
+test("the photo's camera is the large one, every camera shows its own frame's edges from the start, and each chip has Align", async ({
     page,
     network,
 }) => {
@@ -130,16 +130,29 @@ test("the photo's camera is the large one, and every camera shows its own frame'
     await page.goto(`/projects/${PROJECT_ID}/evaluations/${evaluation.id}/run`);
 
     const main = page.getByTestId('stage-main');
+    const gripper = page.getByTestId('camera-tile-gripper');
     await expect(main).toContainText('overview', { timeout: 20_000 });
-    await expect(page.getByRole('button', { name: /^Align/ })).toHaveCount(0);
+    await expect(main.getByRole('button', { name: 'Align overview' })).toBeVisible();
+    await expect(gripper.getByRole('button', { name: 'Align gripper' })).toBeVisible();
     await expect(main.getByTestId('camera-alignment-overlay')).toBeVisible();
-    await expect(page.getByTestId('camera-tile-gripper').getByTestId('camera-alignment-overlay')).toBeVisible();
+    await expect(gripper.getByTestId('camera-alignment-overlay')).toBeVisible();
     const box = await main.boundingBox();
     expect(Math.abs((box?.width ?? 0) / (box?.height ?? 1) - 4 / 3)).toBeLessThan(0.05);
     if (process.env.SHOTS_DIR) {
         await page.waitForTimeout(1500);
-        await page.screenshot({ path: `${process.env.SHOTS_DIR}/run-stage-edges.png` });
+        await page.screenshot({ path: `${process.env.SHOTS_DIR}/run-stage-chip-align.png` });
     }
+
+    // Opening Align from a camera's dark chip shows the shared popover (Edges selected) and changes all cameras.
+    await main.getByRole('button', { name: 'Align overview' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Edges' })).toHaveAttribute('aria-pressed', 'true');
+    if (process.env.SHOTS_DIR) {
+        await page.screenshot({ path: `${process.env.SHOTS_DIR}/run-stage-chip-align-open.png` });
+    }
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
 
     await page.keyboard.press('c');
     await expect(page.getByTestId('camera-alignment-overlay')).toHaveCount(0);

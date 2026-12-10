@@ -1,7 +1,9 @@
-import { describe, expect, it } from '@rstest/core';
+import { beforeEach, describe, expect, it } from '@rstest/core';
+import { act, renderHook } from '@testing-library/react';
 
 import { SchemaSessionCamera } from '../../api/openapi-spec';
-import { cameraPhoto, frameReference, sceneCameras } from './scene-camera';
+import { resetAlignmentMemory } from '../camera-alignment/alignment-settings';
+import { cameraPhoto, frameReference, sceneCameras, useSceneAlignment } from './scene-camera';
 
 const camera = (key: string, name = key): SchemaSessionCamera => ({
     camera_id: `id-${key}`,
@@ -48,13 +50,43 @@ describe('cameraPhoto', () => {
 });
 
 describe('frameReference', () => {
-    it("is the frame's URL, its edges without guides, shown as asked, and nothing without a frame", () => {
+    it("is the frame's URL, its edges without guides by default, or the given settings, and nothing without a frame", () => {
         expect(frameReference('p1', 'a'.repeat(32) + '.jpg', 'Scene 2 · overhead', true)).toEqual({
             url: expect.stringContaining(`/api/projects/p1/scene-photos/${'a'.repeat(32)}.jpg`),
             label: 'Scene 2 · overhead',
             shown: true,
             settings: { mode: 'edges', guides: false },
         });
+        expect(
+            frameReference('p1', 'a'.repeat(32) + '.jpg', 'Scene 2 · overhead', false, { mode: 'blend', guides: true })
+        ).toEqual({
+            url: expect.stringContaining(`/api/projects/p1/scene-photos/${'a'.repeat(32)}.jpg`),
+            label: 'Scene 2 · overhead',
+            shown: false,
+            settings: { mode: 'blend', guides: true },
+        });
         expect(frameReference('p1', null, 'Scene 2 · overhead', true)).toBeUndefined();
+    });
+});
+
+describe('useSceneAlignment', () => {
+    beforeEach(() => {
+        window.localStorage.clear();
+        resetAlignmentMemory();
+    });
+
+    it('starts visible in edges mode without guides, shares changes across cameras, and persists mode', () => {
+        const first = renderHook(() => useSceneAlignment('p1'));
+        expect(first.result.current.visible).toBe(true);
+        expect(first.result.current.settings).toMatchObject({ mode: 'edges', guides: false });
+
+        const second = renderHook(() => useSceneAlignment('p1'));
+        act(() => first.result.current.update({ mode: 'blend', guides: true }));
+        expect(second.result.current.settings).toMatchObject({ mode: 'blend', guides: true });
+
+        resetAlignmentMemory();
+        const reloaded = renderHook(() => useSceneAlignment('p1'));
+        expect(reloaded.result.current.visible).toBe(true);
+        expect(reloaded.result.current.settings).toMatchObject({ mode: 'blend', guides: true });
     });
 });

@@ -171,13 +171,16 @@ describe('SceneSetPage', () => {
         );
     });
 
-    it('shows the edges of the scene photo over the live camera from the start, and a switch hides them', async () => {
+    it('shows the edges of the scene photo over the live camera from the start, with an Align button to change mode or hide it', async () => {
         renderEditor('set-1');
 
         await userEvent.click(await screen.findByRole('button', { name: 'Live' }));
         const photo = screen.getByRole('region', { name: 'Photo' });
         expect(await within(photo).findByTestId('camera-alignment-overlay')).toBeInTheDocument();
-        await userEvent.click(within(photo).getByRole('switch', { name: 'Scene edges' }));
+        await userEvent.click(within(photo).getByRole('button', { name: 'Align overview' }));
+        const dialog = await screen.findByRole('dialog');
+        expect(within(dialog).getByRole('button', { name: 'Edges' })).toHaveAttribute('aria-pressed', 'true');
+        await userEvent.click(within(dialog).getByRole('switch', { name: 'Show overlay' }));
         expect(within(photo).queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument();
     });
 

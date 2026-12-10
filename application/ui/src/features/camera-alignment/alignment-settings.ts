@@ -49,12 +49,13 @@ export const DEFAULT_SETTINGS: AlignmentSettings = {
 
 const storageKey = (projectId: string, camera: string) => `studio.camera-alignment.${projectId}.${camera}`;
 
-const read = (key: string): AlignmentSettings => {
+const read = (key: string, defaults?: Partial<AlignmentSettings>): AlignmentSettings => {
+    const base = defaults ? { ...DEFAULT_SETTINGS, ...defaults } : DEFAULT_SETTINGS;
     try {
         const raw = window.localStorage.getItem(key);
-        return raw === null ? DEFAULT_SETTINGS : { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as AlignmentSettings) };
+        return raw === null ? base : { ...base, ...(JSON.parse(raw) as AlignmentSettings) };
     } catch {
-        return DEFAULT_SETTINGS;
+        return base;
     }
 };
 
@@ -70,10 +71,10 @@ const subscribe = (listener: () => void) => {
     };
 };
 
-const settingsFor = (key: string): AlignmentSettings => {
+const settingsFor = (key: string, defaults?: Partial<AlignmentSettings>): AlignmentSettings => {
     let settings = cache.get(key);
     if (settings === undefined) {
-        settings = read(key);
+        settings = read(key, defaults);
         cache.set(key, settings);
     }
     return settings;
@@ -94,15 +95,22 @@ export interface CameraAlignment {
     setVisible: (visible: boolean) => void;
 }
 
-/** The alignment overlay's settings for one camera of a project, shared by every view of that camera. */
-export const useCameraAlignment = (projectId: string, camera: string): CameraAlignment => {
+/**
+ * The alignment overlay's settings for one camera (or a shared scope such as an evaluation's scene overlay) of a
+ * project, shared by every view of that key. `defaults` seed the initial settings when nothing is stored yet.
+ */
+export const useCameraAlignment = (
+    projectId: string,
+    camera: string,
+    defaults?: Partial<AlignmentSettings>
+): CameraAlignment => {
     const key = storageKey(projectId, camera);
-    const settings = useSyncExternalStore(subscribe, () => settingsFor(key));
+    const settings = useSyncExternalStore(subscribe, () => settingsFor(key, defaults));
     const visible = useSyncExternalStore(subscribe, () => shown.has(key));
 
     const update = useCallback(
         (change: Partial<AlignmentSettings>) => {
-            const next = { ...settingsFor(key), ...change };
+            const next = { ...settingsFor(key, defaults), ...change };
             cache.set(key, next);
             try {
                 window.localStorage.setItem(key, JSON.stringify(next));
@@ -111,6 +119,8 @@ export const useCameraAlignment = (projectId: string, camera: string): CameraAli
             }
             notify();
         },
+        // `defaults` only seeds a cold cache miss; key identifies the stored bucket.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
         [key]
     );
 

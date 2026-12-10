@@ -304,7 +304,7 @@ describe('Run page', () => {
                 environment: getMockedSessionEnvironment({ name: 'OpenArm (real)', cameras: CAMERAS }),
             });
 
-        it("shows the photo's camera large and every camera's own frame over it from the start; C hides them", async () => {
+        it("shows the photo's camera large, each camera's frame from the start, and an Align button in each tile's chip", async () => {
             renderRunPage({
                 evaluation: withPhoto({
                     photo_camera: 'overhead',
@@ -315,20 +315,31 @@ describe('Run page', () => {
 
             const main = await screen.findByTestId('stage-main');
             expect(main).toHaveTextContent('overhead');
-            expect(screen.queryByRole('button', { name: /^Align/ })).not.toBeInTheDocument();
             await waitFor(() => expect(screen.getAllByTestId('camera-alignment-overlay')).toHaveLength(2));
             expect(within(main).getByTestId('camera-alignment-overlay')).toBeInTheDocument();
+            expect(within(main).getByRole('button', { name: 'Align overhead' })).toBeInTheDocument();
             const left = screen.getByTestId('camera-tile-useful_left');
             expect(within(left).getByTestId('camera-alignment-overlay')).toBeInTheDocument();
-            expect(left).toHaveTextContent('scene edges');
+            expect(within(left).getByRole('button', { name: 'Align useful_left' })).toBeInTheDocument();
             const right = screen.getByTestId('camera-tile-useful_right');
             expect(within(right).queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument();
-            expect(right).not.toHaveTextContent('scene edges');
+            expect(within(right).queryByRole('button', { name: /^Align/ })).not.toBeInTheDocument();
 
+            // C hides and shows all overlays together.
             await userEvent.keyboard('c');
             await waitFor(() => expect(screen.queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument());
             await userEvent.keyboard('c');
             await waitFor(() => expect(screen.getAllByTestId('camera-alignment-overlay')).toHaveLength(2));
+
+            // Clicking Align opens the shared settings popover (defaults to Edges, changes apply to all cameras).
+            await userEvent.click(within(main).getByRole('button', { name: 'Align overhead' }));
+            const dialog = await screen.findByRole('dialog');
+            expect(within(dialog).getByRole('switch', { name: 'Show overlay' })).toBeChecked();
+            expect(within(dialog).getByRole('button', { name: 'Edges' })).toHaveAttribute('aria-pressed', 'true');
+            await userEvent.click(within(dialog).getByRole('button', { name: 'Blend' }));
+            expect(within(dialog).getByRole('button', { name: 'Blend' })).toHaveAttribute('aria-pressed', 'true');
+            await userEvent.click(within(dialog).getByRole('switch', { name: 'Show overlay' }));
+            await waitFor(() => expect(screen.queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument());
         });
 
         it('shows an older photo (no camera kept) on the overhead camera only, not on the first wrist camera', async () => {

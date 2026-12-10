@@ -19,13 +19,14 @@ import { useNavigate } from 'react-router';
 import { $api } from '../../../api/client';
 import { SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionCamera } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
+import { AlignmentControls, CameraAlignment } from '../../camera-alignment';
 import { useProjectId } from '../../projects/use-project';
 import { CameraCell } from '../../runtime-session/cells/camera-cell';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { scenePhotoUrl, useEvaluation } from '../api';
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { EvaluationNotFound } from '../list/evaluations-layout';
-import { cameraPhoto, frameReference, sceneCameras } from '../scene-camera';
+import { cameraPhoto, frameReference, sceneCameras, useSceneAlignment } from '../scene-camera';
 import { ScoreDots } from '../score-dots';
 import { SetupLocationState } from '../setup/setup-page';
 import { slotClass, SlotSwatch } from '../slot-swatch';
@@ -58,18 +59,18 @@ const stageTrial = (evaluation: SchemaEvaluation, run: RunController) =>
 
 /**
  * The camera the scene's photo was taken with, large at 4:3, the other cameras and the photo stacked beside it. Every
- * live camera shows the edges of its own frame of the scene photo over it, so the scene (and a gripper's view) can be
- * laid out to match; C (Compare) hides and shows them.
+ * live camera shows its own frame of the scene photo over it (edges by default, shared mode/opacity/guides), with an
+ * Align trigger inside each tile's dark name chip; C (Compare) hides and shows them all.
  */
 const Stage = ({
     evaluation,
     run,
-    overlays,
+    alignment,
 }: {
     evaluation: SchemaEvaluation;
     run: RunController;
-    /** The scene's frames over the live cameras (C). */
-    overlays: boolean;
+    /** Shared alignment settings and visibility (C) across every live camera on the stage. */
+    alignment: CameraAlignment;
 }) => {
     const { project_id } = useProjectId();
     const { state } = useRuntimeSession();
@@ -79,21 +80,44 @@ const Stage = ({
     const number = trial ? sceneNumber(evaluation, trial.scene_id) : 0;
     const { main, others } = sceneCameras(cameras, scene?.photo_camera);
     const isRecording = state?.dataset?.is_recording === true;
+    const { settings, visible } = alignment;
 
-    const label = (item: SchemaSessionCamera, hasFrame: boolean) => (
-        <span className={classes.camName}>
-            <span className={classes.camDot} aria-hidden />
-            {item.name || item.key}
-            {hasFrame && overlays && <span className={classes.camHint}>· scene edges</span>}
-        </span>
-    );
     const feed = (item: SchemaSessionCamera, isMain: boolean) => {
+        const displayName = item.name || item.key;
         const frame = cameraPhoto(scene, item.key, isMain);
-        const reference = frameReference(project_id, frame, `Scene ${number} · ${item.name || item.key}`, overlays);
+        const reference = frameReference(project_id, frame, `Scene ${number} · ${displayName}`, visible, settings);
         return (
             <>
                 <CameraCell camera_id={item.camera_id} reference={reference} />
-                {label(item, frame !== null)}
+                <span className={classes.camName}>
+                    <span className={classes.camDot} aria-hidden />
+                    <span>{displayName}</span>
+                    {reference && (
+                        <>
+                            <span className={classes.camSep} aria-hidden>
+                                ·
+                            </span>
+                            <AlignmentControls
+                                projectId={project_id}
+                                camera={displayName}
+                                cameraKey={item.key}
+                                alignment={alignment}
+                                reference={reference}
+                                placement='top start'
+                                trigger={
+                                    <ActionButton
+                                        isQuiet
+                                        UNSAFE_className={classes.camAlign}
+                                        data-active={visible}
+                                        aria-label={`Align ${displayName}`}
+                                    >
+                                        <Text>Align ▾</Text>
+                                    </ActionButton>
+                                }
+                            />
+                        </>
+                    )}
+                </span>
             </>
         );
     };
@@ -339,8 +363,8 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const { state, send } = useRuntimeSession();
     const run = useRun(evaluation);
     const [isResultsOpen, setResultsOpen] = useState(false);
-    /** The scene's frames over the live cameras: on from the start, C hides and shows them. */
-    const [overlays, setOverlays] = useState(true);
+    /** Shared alignment overlay across live cameras: on as edges from the start, C toggles, chip opens settings. */
+    const alignment = useSceneAlignment(project_id);
     const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
     const [isFinishing, setIsFinishing] = useState(false);
     const [isEnding, setIsEnding] = useState(false);
@@ -415,7 +439,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         latest?.editable && (run.phase.kind === 'between' || run.phase.kind === 'finished') ? latest : null;
     const isRunning = run.phase.kind === 'running';
     // While Results cover the cameras there is nothing to compare on.
-    const compare = isResultsOpen ? undefined : () => setOverlays((visible) => !visible);
+    const compare = isResultsOpen ? undefined : () => alignment.setVisible(!alignment.visible);
     const labelKeys =
         isRunning && run.trial
             ? Object.fromEntries(
@@ -501,7 +525,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     {isResultsOpen ? (
                         <ResultsSoFar evaluation={evaluation} onClose={() => setResultsOpen(false)} />
                     ) : (
-                        <Stage evaluation={evaluation} run={run} overlays={overlays} />
+                        <Stage evaluation={evaluation} run={run} alignment={alignment} />
                     )}
                     <Queue evaluation={evaluation} run={run} />
                 </div>

@@ -1,8 +1,13 @@
+import { useMemo, useState } from 'react';
+
 import { SchemaScene, SchemaSessionCamera } from '../../api/openapi-spec';
-import type { FixedReference } from '../camera-alignment';
+import { AlignmentSettings, CameraAlignment, FixedReference, useCameraAlignment } from '../camera-alignment';
 import { scenePhotoUrl } from './api';
 
 const OVERVIEW = /overview|overhead|top|front|scene/i;
+
+/** Shared alignment bucket for every evaluation camera of a project (separate from the Cameras page). */
+const SCENE_ALIGNMENT_KEY = 'evaluate-scene';
 
 /**
  * A scene's camera and the others: the camera its photo was taken with, so the scene can be laid out by its photo; a
@@ -34,14 +39,41 @@ export const cameraPhoto = (scene: ScenePhotos | null | undefined, cameraKey: st
     return isPhotoCamera ? scene.photo : null;
 };
 
-/** How a scene's frame is laid over a live camera: its edges, nothing else on top, so the live image stays clear. */
+/** Default scene overlay: edges, no guides, so every live camera stays readable from the start. */
 export const SCENE_OVERLAY = { mode: 'edges', guides: false } as const;
 
-/** A scene frame as a camera's alignment reference, shown or not as the page says; ``undefined`` without a frame. */
+/**
+ * Shared scene alignment state for all live cameras on the Evaluate run page and Scene Set editor:
+ * - starts visible (on) every time the page opens, toggled by C or the Align popover switch
+ * - mode, opacity and guides are shared across all cameras and persisted in localStorage (default: edges, no guides)
+ */
+export const useSceneAlignment = (project_id: string): CameraAlignment => {
+    const stored = useCameraAlignment(project_id, SCENE_ALIGNMENT_KEY, SCENE_OVERLAY);
+    const [visible, setVisible] = useState(true);
+    return useMemo(
+        () => ({
+            settings: stored.settings,
+            update: stored.update,
+            visible,
+            setVisible,
+        }),
+        [stored.settings, stored.update, visible]
+    );
+};
+
+/** A scene frame as a camera's alignment reference, shown with the shared scene alignment settings. */
 export const frameReference = (
     project_id: string,
     photo: string | null | undefined,
     label: string,
-    shown?: boolean
+    shown?: boolean,
+    settings?: Partial<Pick<AlignmentSettings, 'mode' | 'opacity' | 'guides'>>
 ): FixedReference | undefined =>
-    photo ? { url: scenePhotoUrl(project_id, photo), label, shown, settings: SCENE_OVERLAY } : undefined;
+    photo
+        ? {
+              url: scenePhotoUrl(project_id, photo),
+              label,
+              shown,
+              settings: settings ?? SCENE_OVERLAY,
+          }
+        : undefined;

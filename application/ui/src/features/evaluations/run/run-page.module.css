@@ -92,16 +92,54 @@
     bottom: 8px;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     padding: 2px 8px;
     border-radius: 4px;
-    background: rgb(0 0 0 / 60%);
+    background: rgb(0 0 0 / 72%);
     color: #fff;
     font-size: var(--spectrum-global-dimension-font-size-75);
 }
 
-.camHint {
-    color: rgb(255 255 255 / 70%);
+.camSep {
+    color: rgb(255 255 255 / 45%);
+}
+
+.camAlign {
+    display: inline-flex !important;
+    align-items: center;
+    height: auto !important;
+    min-height: 0 !important;
+    min-width: 0 !important;
+    margin: -1px -4px -1px -2px;
+    padding: 1px 5px !important;
+    border: none !important;
+    border-radius: 3px !important;
+    background: transparent !important;
+    color: rgb(255 255 255 / 80%) !important;
+    font: inherit !important;
+    font-weight: 500 !important;
+    line-height: 1.2 !important;
+    cursor: pointer;
+}
+
+.camAlign > span {
+    padding: 0 !important;
+}
+
+.camAlign:hover,
+.camAlign:focus-visible {
+    background: rgb(255 255 255 / 16%) !important;
+    color: #fff !important;
+}
+
+.camAlign[data-active='true'] {
+    color: #ff8ee9 !important;
+}
+
+.camAlign[data-active='true']:hover,
+.camAlign[data-active='true']:focus-visible {
+    background: rgb(255 43 214 / 22%) !important;
+    color: #ffb8f2 !important;
 }
 
 .camDot {
