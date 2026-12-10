@@ -125,12 +125,10 @@ export const CameraView = ({
                 overflow: 'hidden',
             }}
         >
-            <CameraCanvas source={source} label={label} width={fitted.width} height={fitted.height} />
-            {overlay && (
-                <div style={{ position: 'absolute', left: 0, top: 0, width: fitted.width, height: fitted.height }}>
-                    {overlay}
-                </div>
-            )}
+            <div style={{ position: 'relative', width: fitted.width, height: fitted.height }}>
+                <CameraCanvas source={source} label={label} width={fitted.width} height={fitted.height} />
+                {overlay && <div style={{ position: 'absolute', inset: 0 }}>{overlay}</div>}
+            </div>
             {warning && (
                 <>
                     <div className={classes.frozenScrim} />

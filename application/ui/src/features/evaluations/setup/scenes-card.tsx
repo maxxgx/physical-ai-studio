@@ -13,8 +13,18 @@ import classes from './setup-page.module.css';
 const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
 
 /** The scene set editor, which comes back to this setup when it is done. */
-export const sceneSetEditorUrl = (project_id: string, scene_set_id: string, returnTo: string) =>
-    `${paths.project.evaluations.sceneSet({ project_id, scene_set_id })}?${new URLSearchParams({ return: returnTo })}`;
+export const sceneSetEditorUrl = (
+    project_id: string,
+    scene_set_id: string,
+    returnTo: string,
+    defaultPrompt?: string
+) => {
+    const params = new URLSearchParams({ return: returnTo });
+    if (defaultPrompt) {
+        params.set('prompt', defaultPrompt);
+    }
+    return `${paths.project.evaluations.sceneSet({ project_id, scene_set_id })}?${params}`;
+};
 
 const SceneCard = ({ project_id, scene, number }: { project_id: string; scene: SchemaScene; number: number }) => (
     <div className={classes.scene}>
@@ -79,6 +89,7 @@ export const ScenesCard = ({
     problems,
     update,
     returnTo,
+    defaultPrompt,
     change,
     originSetId,
 }: {
@@ -88,6 +99,8 @@ export const ScenesCard = ({
     update: (change: (body: DraftBody) => DraftBody) => void;
     /** This setup's address, for the scene editor to come back to. */
     returnTo: string;
+    /** Default prompt from the picked models' training dataset, to prefill new scenes in the editor. */
+    defaultPrompt?: string;
     /** Run again: how the set changed since the run this setup copies. */
     change: SchemaSceneSetChange | null;
     /** Run again: the set the copied run's scenes came from. */
@@ -117,14 +130,22 @@ export const ScenesCard = ({
                 </Picker>
                 <span className={classes.spacer} />
                 {shownSetId && (
-                    <Button variant='secondary' isQuiet href={sceneSetEditorUrl(project_id, shownSetId, returnTo)}>
+                    <Button
+                        variant='secondary'
+                        isQuiet
+                        href={sceneSetEditorUrl(project_id, shownSetId, returnTo, defaultPrompt)}
+                    >
                         <Icon>
                             <Edit />
                         </Icon>
                         <Text>Edit</Text>
                     </Button>
                 )}
-                <Button variant='secondary' isQuiet href={sceneSetEditorUrl(project_id, 'new', returnTo)}>
+                <Button
+                    variant='secondary'
+                    isQuiet
+                    href={sceneSetEditorUrl(project_id, 'new', returnTo, defaultPrompt)}
+                >
                     <Icon>
                         <Add />
                     </Icon>

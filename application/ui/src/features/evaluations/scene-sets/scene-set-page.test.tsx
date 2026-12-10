@@ -39,7 +39,7 @@ const Location = () => {
     return <span data-testid='location'>{`${location.pathname}${location.search}`}</span>;
 };
 
-const renderEditor = (scene_set_id: string, cameras = [CAMERA]) => {
+const renderEditor = (scene_set_id: string, cameras = [CAMERA], extraQuery = '') => {
     const session = createFakeSession(getMockedSessionState({ environment: getMockedSessionEnvironment({ cameras }) }));
     render(
         <WorkspaceRobotProvider>
@@ -52,7 +52,7 @@ const renderEditor = (scene_set_id: string, cameras = [CAMERA]) => {
             </session.Provider>
         </WorkspaceRobotProvider>,
         {
-            route: `/projects/${PROJECT}/evaluations/scene-sets/${scene_set_id}?return=${encodeURIComponent(RETURN)}`,
+            route: `/projects/${PROJECT}/evaluations/scene-sets/${scene_set_id}?return=${encodeURIComponent(RETURN)}${extraQuery}`,
             path: '/projects/:project_id/*',
         }
     );
@@ -196,6 +196,16 @@ describe('SceneSetPage', () => {
 
         await waitFor(() => expect(writes[0]?.body.scenes?.[0]).toMatchObject({ photo: 'p-old' }));
         expect(writes[0].body.scenes?.[0].start).toEqual({ joints: { shoulder_pan: 1 } });
+    });
+
+    it('prefills a new scene prompt from the model/dataset default prompt and carries it to added scenes', async () => {
+        renderEditor('new', [CAMERA], `&prompt=${encodeURIComponent('Pick up the vials')}`);
+
+        const prompt = await screen.findByLabelText(/Model prompt/);
+        expect(prompt).toHaveValue('Pick up the vials');
+
+        await userEvent.click(screen.getByRole('button', { name: 'Add scene' }));
+        expect(screen.getByLabelText(/Model prompt/)).toHaveValue('Pick up the vials');
     });
 
     it('lays out a robot without a camera as a list and a form with a small photo slot', async () => {

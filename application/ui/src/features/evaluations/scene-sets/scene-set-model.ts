@@ -25,10 +25,10 @@ export interface SceneSetDraft {
 
 const newSceneId = () => uuidv4().replaceAll('-', '').slice(0, 8);
 
-export const emptyScene = (): SceneDraft => ({
+export const emptyScene = (prompt = ''): SceneDraft => ({
     id: newSceneId(),
     name: '',
-    prompt: '',
+    prompt,
     objects: [],
     photo: null,
     start: null,
@@ -36,9 +36,9 @@ export const emptyScene = (): SceneDraft => ({
     camera_photos: null,
 });
 
-export const toDraft = (sceneSet: SchemaSceneSet | null): SceneSetDraft =>
+export const toDraft = (sceneSet: SchemaSceneSet | null, defaultPrompt = ''): SceneSetDraft =>
     sceneSet === null
-        ? { id: null, name: 'New scene set', scenes: [emptyScene()] }
+        ? { id: null, name: 'New scene set', scenes: [emptyScene(defaultPrompt)] }
         : {
               id: sceneSet.id ?? null,
               name: sceneSet.name,

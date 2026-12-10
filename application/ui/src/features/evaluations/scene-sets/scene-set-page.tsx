@@ -337,13 +337,50 @@ const SceneForm = ({
     </aside>
 );
 
+/**
+ * Default prompt for new scenes: explicit ``?prompt=`` from Setup (the chosen model's training dataset),
+ * else the loaded session model's training dataset, else empty.
+ */
+const useDefaultScenePrompt = (): string => {
+    const [search] = useSearchParams();
+    const fromUrl = search.get('prompt')?.trim() ?? '';
+    const { state } = useRuntimeSession();
+    const sessionModelId = state?.model?.model_id;
+    const { data: model } = $api.useQuery(
+        'get',
+        '/api/models/{model_id}',
+        { params: { path: { model_id: sessionModelId ?? '' } } },
+        { enabled: fromUrl === '' && sessionModelId !== undefined }
+    );
+    const datasetId = model?.model.dataset_id ?? undefined;
+    const { data: dataset } = $api.useQuery(
+        'get',
+        '/api/dataset/{dataset_id}',
+        { params: { path: { dataset_id: datasetId ?? '' } } },
+        { enabled: fromUrl === '' && datasetId !== undefined }
+    );
+    return fromUrl || (dataset?.default_task?.trim() ?? '');
+};
+
 const SceneSetEditor = ({ initial }: { initial: SchemaSceneSet | null }) => {
     const { project_id } = useProjectId();
     const navigate = useNavigate();
     const returnTo = useReturnTo();
+    const defaultPrompt = useDefaultScenePrompt();
     const { state } = useRuntimeSession();
-    const [draft, setDraft] = useState<SceneSetDraft>(() => toDraft(initial));
+    const [draft, setDraft] = useState<SceneSetDraft>(() => toDraft(initial, defaultPrompt));
     const [isDirty, setIsDirty] = useState(false);
+    // If defaultPrompt resolves asynchronously (e.g. from the loaded session model's dataset) before the user edits,
+    // fill the blank first scene of a new set.
+    useEffect(() => {
+        if (initial === null && !isDirty && defaultPrompt !== '') {
+            setDraft((current) =>
+                current.scenes.length === 1 && current.scenes[0].prompt === ''
+                    ? { ...current, scenes: [{ ...current.scenes[0], prompt: defaultPrompt }] }
+                    : current
+            );
+        }
+    }, [initial, isDirty, defaultPrompt]);
     const [selected, setSelected] = useState(0);
     const [isRenaming, setIsRenaming] = useState(false);
     const [isLeaving, setIsLeaving] = useState(false);
@@ -429,7 +466,8 @@ const SceneSetEditor = ({ initial }: { initial: SchemaSceneSet | null }) => {
     };
 
     const addScene = () => {
-        change({ ...draft, scenes: [...draft.scenes, emptyScene()] });
+        const inherited = scene?.prompt.trim() || defaultPrompt;
+        change({ ...draft, scenes: [...draft.scenes, emptyScene(inherited)] });
         setSelected(draft.scenes.length);
         window.setTimeout(focusPrompt);
     };

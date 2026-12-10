@@ -142,6 +142,27 @@ const useCopiedEvaluation = (project_id: string, body: DraftBody | null) =>
         { enabled: !!body?.clone_of }
     ).data;
 
+/** Default task prompt from the first picked model's training dataset (if any). */
+const useModelsDefaultPrompt = (body: DraftBody, models: SchemaModel[]): string | undefined => {
+    const datasetId = useMemo(() => {
+        for (const choice of body.models ?? []) {
+            const ds = models.find((m) => m.id === choice.model_id)?.dataset_id;
+            if (ds) {
+                return ds;
+            }
+        }
+        return undefined;
+    }, [body.models, models]);
+    const { data: dataset } = $api.useQuery(
+        'get',
+        '/api/dataset/{dataset_id}',
+        { params: { path: { dataset_id: datasetId ?? '' } } },
+        { enabled: datasetId !== undefined }
+    );
+    const task = dataset?.default_task?.trim();
+    return task || undefined;
+};
+
 const DraftEditor = ({
     draft,
     draftId,
@@ -160,6 +181,7 @@ const DraftEditor = ({
     });
     const { data: evaluations = [] } = useEvaluations(project_id);
     const { scenes, snapshot, sceneSets } = useDraftScenes(project_id, body);
+    const defaultPrompt = useModelsDefaultPrompt(body, models);
     const copied = useCopiedEvaluation(project_id, body);
     const originSetId = copied?.scene_set_origin_id ?? copied?.scene_set_id ?? snapshot?.scene_set_id ?? null;
     // Run again says how the set changed; opened again later, the two scene lists say it.
@@ -245,6 +267,7 @@ const DraftEditor = ({
                     problems={problems}
                     update={update}
                     returnTo={newEvaluationUrl(project_id, { draftId })}
+                    defaultPrompt={defaultPrompt}
                     change={sceneSetChange}
                     originSetId={originSetId}
                 />
