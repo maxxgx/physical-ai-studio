@@ -22,6 +22,7 @@ from schemas.runtime_session import ExecutionConfig, JointUnit, ModelControlConf
 
 SceneId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$", description="Stable key of a scene in its set")]
 PhotoId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}\.(jpg|png)$", description="A stored scene photo")]
+CameraKey = Annotated[str, Field(min_length=1, max_length=255, description="A session camera's key")]
 
 
 LabelColor = Literal["blue", "orange", "purple", "teal", "red", "green", "yellow", "gray"]
@@ -172,6 +173,14 @@ class Scene(BaseModel):
             "keeps its own."
         ),
     )
+    camera_photos: Annotated[dict[CameraKey, PhotoId], Field(max_length=16)] | None = Field(
+        None,
+        description=(
+            "Every camera's frame taken with the photo, by session camera key (``photo_camera``'s frame is "
+            "``photo``): the run screen lines each live camera up with its own. ``None`` for an uploaded photo or "
+            "one taken before. It goes with ``photo`` as ``photo_camera`` does."
+        ),
+    )
 
 
 class SceneSetWrite(BaseModel):
@@ -228,6 +237,9 @@ class CapturedPhoto(BaseModel):
     start: SceneStart
     camera_key: str | None = None
     """The camera the photo was taken with (send it as the scene's ``photo_camera``); ``None`` with no photo."""
+    camera_photos: dict[str, PhotoId] = Field(default_factory=dict)
+    """Every camera's frame taken with it, by camera key (send it as the scene's ``camera_photos``); empty with no
+    photo."""
 
 
 class SceneReset(BaseModel):

@@ -16,13 +16,10 @@
 
 /* Cameras */
 .stage {
-    /* The large camera's header bar above it; the side tiles line up with its image, not the bar. */
-    --main-bar: var(--spectrum-global-dimension-size-400);
-    --main-gap: var(--spectrum-global-dimension-size-75);
     /* Used by the children, so the cq units are this container's. */
-    --tile-height: min(calc(100cqh - var(--main-bar) - var(--main-gap)), calc((100cqw - 12px) / 2));
+    --tile-height: min(100cqh, calc((100cqw - 12px) / 2));
     display: flex;
-    align-items: flex-end;
+    align-items: center;
     justify-content: center;
     gap: var(--spectrum-global-dimension-size-150);
     min-height: 0;
@@ -48,36 +45,12 @@
     object-fit: cover;
 }
 
-/* The photo's camera 4:3 under its header bar, at the height the column allows; the side column is the other cameras
-   and the photo, 4:3 tiles one over the other (--side-tiles of them, set by the page), as tall as the camera image. */
-.mainColumn {
-    display: flex;
-    flex-direction: column;
-    gap: var(--main-gap);
-    flex: none;
-}
-
-.mainBar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--spectrum-global-dimension-size-100);
-    height: var(--main-bar);
-    min-width: 0;
-}
-
-.mainName {
-    font-weight: 600;
-    font-size: var(--spectrum-global-dimension-font-size-75);
-    color: var(--spectrum-global-color-gray-900);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
+/* The photo's camera 4:3 at the height the stage allows; the side column is the other cameras and the photo, 4:3
+   tiles one over the other (--side-tiles of them, set by the page), as tall as the large camera. */
 .main {
     height: var(--tile-height);
     aspect-ratio: 4 / 3;
+    flex: none;
 }
 
 .side {
@@ -125,6 +98,10 @@
     background: rgb(0 0 0 / 60%);
     color: #fff;
     font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.camHint {
+    color: rgb(255 255 255 / 70%);
 }
 
 .camDot {

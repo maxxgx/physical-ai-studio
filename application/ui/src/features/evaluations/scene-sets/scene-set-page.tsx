@@ -9,6 +9,7 @@ import {
     Item,
     Loading,
     Picker,
+    Switch,
     Text,
     TextArea,
     TextField,
@@ -23,12 +24,11 @@ import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { $api } from '../../../api/client';
 import { SchemaSceneSet } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
-import { CameraAlignmentButton } from '../../camera-alignment';
 import { useProjectId } from '../../projects/use-project';
 import { CameraCell } from '../../runtime-session/cells/camera-cell';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { errorMessage, scenePhotoUrl, sceneSetInvalidates } from '../api';
-import { photoReference, sceneCameras } from '../scene-camera';
+import { cameraPhoto, frameReference, sceneCameras } from '../scene-camera';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
 import {
     emptyScene,
@@ -143,7 +143,7 @@ const SceneList = ({
     </aside>
 );
 
-/** The scene's photo, or the live camera; live, Align lays the photo over the camera to retake it from its view. */
+/** The scene's photo, or the live camera, with the edges of its own frame of the photo over it (to retake it alike). */
 const PhotoView = ({
     project_id,
     scene,
@@ -168,7 +168,12 @@ const PhotoView = ({
     const camera = cameras.find(({ key }) => key === cameraKey) ?? cameras[0];
     const [mode, setMode] = useState<'photo' | 'live'>('photo');
     const isLive = mode === 'live' && camera !== undefined;
-    const reference = photoReference(project_id, scene?.photo, `${sceneLabel(scene ?? { name: '' }, index)} photo`);
+    const [edges, setEdges] = useState(true);
+    const frame = camera
+        ? cameraPhoto(scene, camera.key, camera === sceneCameras(cameras, scene?.photo_camera).main)
+        : null;
+    const name = sceneLabel(scene ?? { name: '' }, index);
+    const reference = frameReference(project_id, frame, `${name} · ${camera?.name || camera?.key}`, edges);
 
     return (
         <section className={clsx(classes.card, classes.center)} aria-label='Photo'>
@@ -197,7 +202,9 @@ const PhotoView = ({
                     {(item) => <Item key={item.key}>{item.name || item.key}</Item>}
                 </Picker>
                 {isLive && reference && (
-                    <CameraAlignmentButton projectId={project_id} camera={camera.key} reference={reference} />
+                    <Switch isSelected={edges} onChange={setEdges}>
+                        Scene edges
+                    </Switch>
                 )}
                 <span className={classes.spacer} />
                 {scene && (
@@ -380,6 +387,7 @@ const SceneSetEditor = ({ initial }: { initial: SchemaSceneSet | null }) => {
                               start: captured.start,
                               photo: photo ? captured.photo : other.photo,
                               photo_camera: photo ? (captured.camera_key ?? camera?.key ?? null) : other.photo_camera,
+                              camera_photos: photo ? (captured.camera_photos ?? null) : other.camera_photos,
                           }
                         : other
                 ),

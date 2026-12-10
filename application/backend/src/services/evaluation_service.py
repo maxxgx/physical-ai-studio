@@ -145,10 +145,12 @@ class EvaluationService:
         image: bytes,
         start: SceneStart | None = None,
         camera: str | None = None,
+        camera_photos: dict[str, str] | None = None,
     ) -> SceneSet:
         """Store ``image`` (JPEG or PNG) as the scene's photo, replacing the one it had, and ``start`` if given.
 
         ``camera`` is the session camera it was taken with (``None`` for an upload): the photo's ``photo_camera``.
+        ``camera_photos`` are the other cameras' frames taken with it, already stored (``store_draft_photo``).
 
         Raises:
             EvaluationError: Not a JPEG or PNG image, or too big (400).
@@ -156,7 +158,8 @@ class EvaluationService:
         scene_set = await self.get_scene_set(project_id, scene_set_id)
         scene = _scene(scene_set, scene_id)
         photo = _store_photo(project_id, image)
-        update: dict[str, object] = {"photo": photo, "photo_camera": camera}
+        frames = None if camera is None else {**(camera_photos or {}), camera: photo}
+        update: dict[str, object] = {"photo": photo, "photo_camera": camera, "camera_photos": frames}
         if start is not None:
             update["start"] = start
         scenes = [s.model_copy(update=update) if s.id == scene.id else s for s in scene_set.scenes]
@@ -176,7 +179,7 @@ class EvaluationService:
         scene_set = await self.get_scene_set(project_id, scene_set_id)
         scene = _scene(scene_set, scene_id)
         scenes = [
-            s.model_copy(update={"photo": None, "photo_camera": None}) if s.id == scene.id else s
+            s.model_copy(update={"photo": None, "photo_camera": None, "camera_photos": None}) if s.id == scene.id else s
             for s in scene_set.scenes
         ]
         await self._save_scenes(project_id, scene_set, scenes, name=scene_set.name)
@@ -216,10 +219,10 @@ class EvaluationService:
         directory = scene_photo_dir(project_id)
         if not directory.is_dir():
             return
-        used = {scene.photo for scene_set in await self.list_scene_sets(project_id) for scene in scene_set.scenes}
-        used |= {
-            scene.photo for evaluation in await self._evaluations(project_id).get_all() for scene in evaluation.scenes
-        }
+        used = _photos([scene for scene_set in await self.list_scene_sets(project_id) for scene in scene_set.scenes])
+        used |= _photos(
+            [scene for evaluation in await self._evaluations(project_id).get_all() for scene in evaluation.scenes]
+        )
         drafts_from = time.time() - DRAFT_PHOTO_KEEP_S
         for path in directory.iterdir():
             if (
@@ -925,25 +928,34 @@ def _check_unique(others: list[EvaluationLabel], label: EvaluationLabel) -> None
 
 
 def _photos(scenes: list[Scene]) -> set[str]:
-    return {scene.photo for scene in scenes if scene.photo is not None}
+    """Every photo the scenes show: each one's photo and its cameras' frames."""
+    return {scene.photo for scene in scenes if scene.photo is not None} | {
+        photo for scene in scenes for photo in (scene.camera_photos or {}).values()
+    }
 
 
 def _with_stored_photo(project_id: UUID, scene: Scene, stored: Scene | None) -> Scene:
-    """``scene`` with the photo and start it was sent with, else the stored scene's; the photo's camera goes with it.
+    """``scene`` with the photo and start it was sent with, else the stored scene's; the photo's camera and its
+    cameras' frames go with it.
 
     Raises:
-        EvaluationError: The photo sent is not one the project stores (400).
+        EvaluationError: A photo sent is not one the project stores (400).
     """
-    photo = scene.photo if scene.photo is not None else (stored.photo if stored is not None else None)
-    camera = scene.photo_camera if scene.photo is not None else (stored.photo_camera if stored is not None else None)
+    sent = scene.photo is not None
+    source = scene if sent else stored
+    photo = source.photo if source is not None else None
+    camera = source.photo_camera if source is not None else None
+    frames = source.camera_photos if source is not None else None
     start = scene.start if scene.start is not None else (stored.start if stored is not None else None)
-    if scene.photo is not None and not (scene_photo_dir(project_id) / scene.photo).is_file():
-        raise EvaluationError(
-            f"Photo {scene.photo!r} is not stored in this project; take it again.",
-            error_code="photo_not_found",
-            http_status=400,
-        )
-    return scene.model_copy(update={"photo": photo, "start": start, "photo_camera": camera})
+    if sent:
+        for name in [scene.photo, *(scene.camera_photos or {}).values()]:
+            if not (scene_photo_dir(project_id) / str(name)).is_file():
+                raise EvaluationError(
+                    f"Photo {name!r} is not stored in this project; take it again.",
+                    error_code="photo_not_found",
+                    http_status=400,
+                )
+    return scene.model_copy(update={"photo": photo, "start": start, "photo_camera": camera, "camera_photos": frames})
 
 
 def _named(scenes: list[Scene]) -> list[Scene]:

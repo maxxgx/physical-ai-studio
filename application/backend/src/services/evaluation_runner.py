@@ -1312,6 +1312,18 @@ class EvaluationRunner:
             raise EvaluationError(f"Camera {camera_key!r} has no frame yet.", error_code="no_frame")
         return frame.value.copy()
 
+    def capture_frames(self, project_id: UUID, session_id: str) -> dict[str, Any]:
+        """The latest frame (RGB, HxWx3) of every camera of a live session that has one, by camera key.
+
+        Raises:
+            ResourceNotFoundError: No such live session in the project.
+        """
+        store = self._session(project_id, session_id).store
+        if store is None:
+            return {}
+        frames = {key: store.read_observation(key) for key in store.spec.observations}
+        return {key: frame.value.copy() for key, frame in frames.items() if frame is not None}
+
 
 class _SessionClosedError(Exception):
     """The session closed before what was asked of it finished."""

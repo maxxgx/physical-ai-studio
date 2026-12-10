@@ -101,6 +101,13 @@ beforeEach(() => {
                 photo: body.photo === false ? null : `p-new-${captures.length}`,
                 start: { joints: { shoulder_pan: captures.length } },
                 camera_key: body.photo === false ? null : body.camera_key,
+                camera_photos:
+                    body.photo === false
+                        ? {}
+                        : {
+                              [body.camera_key ?? '']: `p-new-${captures.length}`,
+                              useful_right: `p-wrist-${captures.length}`,
+                          },
             });
         }),
         http.get('/api/projects/{project_id}/models', () => HttpResponse.json([])),
@@ -156,16 +163,22 @@ describe('SceneSetPage', () => {
         );
         await userEvent.click(screen.getByRole('button', { name: 'Save' }));
         await waitFor(() =>
-            expect(writes[0]?.body.scenes?.[0]).toMatchObject({ photo: 'p-new-1', photo_camera: 'overhead' })
+            expect(writes[0]?.body.scenes?.[0]).toMatchObject({
+                photo: 'p-new-1',
+                photo_camera: 'overhead',
+                camera_photos: { overhead: 'p-new-1', useful_right: 'p-wrist-1' },
+            })
         );
     });
 
-    it('lines the live camera up with the scene photo', async () => {
+    it('shows the edges of the scene photo over the live camera from the start, and a switch hides them', async () => {
         renderEditor('set-1');
 
         await userEvent.click(await screen.findByRole('button', { name: 'Live' }));
-        await userEvent.click(await screen.findByRole('button', { name: 'Align overview' }));
-        expect(await screen.findByText('Reference: Bracket photo')).toBeInTheDocument();
+        const photo = screen.getByRole('region', { name: 'Photo' });
+        expect(await within(photo).findByTestId('camera-alignment-overlay')).toBeInTheDocument();
+        await userEvent.click(within(photo).getByRole('switch', { name: 'Scene edges' }));
+        expect(within(photo).queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument();
     });
 
     it('replaces the start pose without a photo', async () => {
@@ -201,6 +214,7 @@ describe('sameAs', () => {
         photo: null,
         start: null,
         photo_camera: null,
+        camera_photos: null,
         ...overrides,
     });
 

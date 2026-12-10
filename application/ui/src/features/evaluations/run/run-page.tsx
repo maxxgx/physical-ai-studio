@@ -19,15 +19,13 @@ import { useNavigate } from 'react-router';
 import { $api } from '../../../api/client';
 import { SchemaEvaluation, SchemaEvaluationTrial, SchemaSessionCamera } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
-import { CameraAlignmentButton, useCameraAlignment } from '../../camera-alignment';
-import { cameraKey } from '../../cameras/camera-key';
 import { useProjectId } from '../../projects/use-project';
 import { CameraCell } from '../../runtime-session/cells/camera-cell';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { scenePhotoUrl, useEvaluation } from '../api';
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { EvaluationNotFound } from '../list/evaluations-layout';
-import { photoReference, sceneCameras } from '../scene-camera';
+import { cameraPhoto, frameReference, sceneCameras } from '../scene-camera';
 import { ScoreDots } from '../score-dots';
 import { SetupLocationState } from '../setup/setup-page';
 import { slotClass, SlotSwatch } from '../slot-swatch';
@@ -58,21 +56,21 @@ export const isGuarded = (phase: RunPhase) => phase.kind !== 'between' && phase.
 const stageTrial = (evaluation: SchemaEvaluation, run: RunController) =>
     run.trial ?? (evaluation.trials ?? []).at(-1) ?? null;
 
-/** C (Compare): show or hide the scene photo over the camera it was taken with. */
-const useCompare = (evaluation: SchemaEvaluation, run: RunController) => {
-    const { project_id } = useProjectId();
-    const { state } = useRuntimeSession();
-    const scene = trialScene(evaluation, stageTrial(evaluation, run));
-    const { main } = sceneCameras(state?.environment?.cameras ?? [], scene?.photo_camera);
-    const alignment = useCameraAlignment(project_id, cameraKey(main?.key ?? ''));
-    return main !== undefined && scene?.photo ? () => alignment.setVisible(!alignment.visible) : undefined;
-};
-
 /**
- * The camera the scene's photo was taken with, large at 4:3, with Align (C) to lay its photo over the live image; the
- * other cameras and the photo itself stacked beside it.
+ * The camera the scene's photo was taken with, large at 4:3, the other cameras and the photo stacked beside it. Every
+ * live camera shows the edges of its own frame of the scene photo over it, so the scene (and a gripper's view) can be
+ * laid out to match; C (Compare) hides and shows them.
  */
-const Stage = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => {
+const Stage = ({
+    evaluation,
+    run,
+    overlays,
+}: {
+    evaluation: SchemaEvaluation;
+    run: RunController;
+    /** The scene's frames over the live cameras (C). */
+    overlays: boolean;
+}) => {
     const { project_id } = useProjectId();
     const { state } = useRuntimeSession();
     const cameras = state?.environment?.cameras ?? [];
@@ -80,45 +78,43 @@ const Stage = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunCont
     const scene = trialScene(evaluation, trial);
     const number = trial ? sceneNumber(evaluation, trial.scene_id) : 0;
     const { main, others } = sceneCameras(cameras, scene?.photo_camera);
-    const reference = photoReference(project_id, scene?.photo, `Scene ${number} photo`);
     const isRecording = state?.dataset?.is_recording === true;
 
-    const camera = (item: SchemaSessionCamera) => (
-        <div className={classes.camera} key={item.camera_id}>
-            <CameraCell camera_id={item.camera_id} />
-            <span className={classes.camName}>
-                <span className={classes.camDot} aria-hidden />
-                {item.name || item.key}
-            </span>
-        </div>
+    const label = (item: SchemaSessionCamera, hasFrame: boolean) => (
+        <span className={classes.camName}>
+            <span className={classes.camDot} aria-hidden />
+            {item.name || item.key}
+            {hasFrame && overlays && <span className={classes.camHint}>· scene edges</span>}
+        </span>
     );
+    const feed = (item: SchemaSessionCamera, isMain: boolean) => {
+        const frame = cameraPhoto(scene, item.key, isMain);
+        const reference = frameReference(project_id, frame, `Scene ${number} · ${item.name || item.key}`, overlays);
+        return (
+            <>
+                <CameraCell camera_id={item.camera_id} reference={reference} />
+                {label(item, frame !== null)}
+            </>
+        );
+    };
 
     return (
         <div className={classes.stage} style={{ '--side-tiles': others.length + 1 } as CSSProperties}>
-            <div className={classes.mainColumn}>
-                {/* Above the image, as on the Cameras page: the camera's name and Align, never over the feed. */}
-                <div className={classes.mainBar}>
-                    <span className={classes.mainName}>{main ? main.name || main.key : 'No camera'}</span>
-                    {main && reference && (
-                        <CameraAlignmentButton projectId={project_id} camera={main.key} reference={reference} />
-                    )}
-                </div>
-                <div className={clsx(classes.camera, classes.main)} data-testid='stage-main'>
-                    {main ? (
-                        <CameraCell camera_id={main.camera_id} reference={reference} />
-                    ) : (
-                        <span className={classes.noFeed}>No camera</span>
-                    )}
-                    {isRecording && (
-                        <span className={classes.rec} data-testid='recording'>
-                            <b aria-hidden />
-                            Recording
-                        </span>
-                    )}
-                </div>
+            <div className={clsx(classes.camera, classes.main)} data-testid='stage-main'>
+                {main ? feed(main, true) : <span className={classes.noFeed}>No camera</span>}
+                {isRecording && (
+                    <span className={classes.rec} data-testid='recording'>
+                        <b aria-hidden />
+                        Recording
+                    </span>
+                )}
             </div>
             <div className={classes.side}>
-                {others.map(camera)}
+                {others.map((item) => (
+                    <div className={classes.camera} key={item.camera_id} data-testid={`camera-tile-${item.key}`}>
+                        {feed(item, false)}
+                    </div>
+                ))}
                 <div className={classes.camera} data-testid='scene-photo-tile'>
                     {scene?.photo ? (
                         <>
@@ -343,6 +339,8 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const { state, send } = useRuntimeSession();
     const run = useRun(evaluation);
     const [isResultsOpen, setResultsOpen] = useState(false);
+    /** The scene's frames over the live cameras: on from the start, C hides and shows them. */
+    const [overlays, setOverlays] = useState(true);
     const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
     const [isFinishing, setIsFinishing] = useState(false);
     const [isEnding, setIsEnding] = useState(false);
@@ -416,9 +414,8 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
     const editable =
         latest?.editable && (run.phase.kind === 'between' || run.phase.kind === 'finished') ? latest : null;
     const isRunning = run.phase.kind === 'running';
-    const toggleCompare = useCompare(evaluation, run);
     // While Results cover the cameras there is nothing to compare on.
-    const compare = isResultsOpen ? undefined : toggleCompare;
+    const compare = isResultsOpen ? undefined : () => setOverlays((visible) => !visible);
     const labelKeys =
         isRunning && run.trial
             ? Object.fromEntries(
@@ -504,7 +501,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     {isResultsOpen ? (
                         <ResultsSoFar evaluation={evaluation} onClose={() => setResultsOpen(false)} />
                     ) : (
-                        <Stage evaluation={evaluation} run={run} />
+                        <Stage evaluation={evaluation} run={run} overlays={overlays} />
                     )}
                     <Queue evaluation={evaluation} run={run} />
                 </div>

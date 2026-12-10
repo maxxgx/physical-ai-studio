@@ -130,19 +130,23 @@ async def _follower_simulation(
 
 async def _capture(
     project_id: UUID, capture: CapturePhoto, runner: EvaluationRunner, simulations: RobotSimulationService
-) -> tuple[bytes | None, SceneStart]:
-    """The camera's latest frame as a JPEG (``None`` with ``photo: false``), and how the scene starts now (the
-    follower, a simulation's objects)."""
+) -> tuple[bytes | None, SceneStart, dict[str, bytes]]:
+    """The camera's latest frame as a JPEG (``None`` with ``photo: false``), how the scene starts now (the
+    follower, a simulation's objects), and every other camera's latest frame as a JPEG, by key."""
     image: bytes | None = None
+    others: dict[str, bytes] = {}
     if capture.photo:
         frame = runner.capture_frame(project_id, capture.session_id, capture.camera_key)
         image = await asyncio.to_thread(encode_jpeg_rgb, frame, 90)
+        for key, other in runner.capture_frames(project_id, capture.session_id).items():
+            if key != capture.camera_key:
+                others[key] = await asyncio.to_thread(encode_jpeg_rgb, other, 90)
     try:
         sim_url = await _follower_simulation(project_id, capture.session_id, runner, simulations)
     except (SimulationNotServingError, EvaluationError):
         sim_url = None
     status = await simulation_status(sim_url) if sim_url is not None else None
-    return image, runner.capture_start(project_id, capture.session_id, status)
+    return image, runner.capture_start(project_id, capture.session_id, status), others
 
 
 @scene_sets.post("/{scene_set_id}/scenes/{scene_id}/photo/capture")
@@ -160,10 +164,13 @@ async def capture_scene_photo(
     Every capture stores a new photo; the one it replaces stays while an evaluation shows it. With ``photo: false``
     only the start pose is replaced (Replace with current pose).
     """
-    image, start = await _capture(project_id, capture, runner, simulations)
+    image, start, others = await _capture(project_id, capture, runner, simulations)
     if image is None:
         return await service.set_scene_start(project_id, scene_set_id, scene_id, start)
-    return await service.set_scene_photo(project_id, scene_set_id, scene_id, image, start, camera=capture.camera_key)
+    frames = {key: EvaluationService.store_draft_photo(project_id, jpeg) for key, jpeg in others.items()}
+    return await service.set_scene_photo(
+        project_id, scene_set_id, scene_id, image, start, camera=capture.camera_key, camera_photos=frames
+    )
 
 
 @scene_sets.delete("/{scene_set_id}/scenes/{scene_id}/photo")
@@ -183,9 +190,14 @@ async def capture_draft_photo(
     Nothing is saved to a scene set: send ``photo`` and ``start`` with the scene when the set is saved. A photo no
     scene takes is removed after a day.
     """
-    image, start = await _capture(project_id, capture, runner, simulations)
-    photo = EvaluationService.store_draft_photo(project_id, image) if image is not None else None
-    return CapturedPhoto(photo=photo, start=start, camera_key=capture.camera_key if photo is not None else None)
+    image, start, others = await _capture(project_id, capture, runner, simulations)
+    if image is None:
+        return CapturedPhoto(photo=None, start=start)
+    photo = EvaluationService.store_draft_photo(project_id, image)
+    frames = {key: EvaluationService.store_draft_photo(project_id, jpeg) for key, jpeg in others.items()}
+    return CapturedPhoto(
+        photo=photo, start=start, camera_key=capture.camera_key, camera_photos={**frames, capture.camera_key: photo}
+    )
 
 
 @photos.get("/{photo}", response_class=FileResponse)

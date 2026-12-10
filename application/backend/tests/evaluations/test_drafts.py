@@ -6,6 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
@@ -280,8 +281,9 @@ async def test_replace_with_current_pose_takes_no_photo(client, db, seeded) -> N
             return SceneStart(joints={"shoulder_pan": 2.0})
 
     capture = CapturePhoto(session_id="s", camera_key="overview", photo=False)
-    image, start = await _capture(seeded.project_id, capture, Runner(), None)  # type: ignore[arg-type]
+    image, start, others = await _capture(seeded.project_id, capture, Runner(), None)  # type: ignore[arg-type]
     assert image is None
+    assert others == {}
     assert start.joints == {"shoulder_pan": 2.0}
 
     scene_set = _set(client, seeded)
@@ -293,6 +295,30 @@ async def test_replace_with_current_pose_takes_no_photo(client, db, seeded) -> N
         )
     assert updated.scenes[0].photo == photo["scenes"][0]["photo"]  # the photo stays
     assert updated.scenes[0].start == start
+
+
+async def test_a_photo_takes_every_camera_s_frame_with_it(seeded) -> None:
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    class Runner:
+        def capture_frame(self, _project: object, _session: object, key: str) -> np.ndarray:
+            assert key == "overhead"
+            return frame
+
+        def capture_frames(self, *_args: object) -> dict[str, np.ndarray]:
+            return {"overhead": frame, "useful_left": frame + 1, "useful_right": frame + 2}
+
+        def follower_of(self, *_args: object) -> None:
+            raise EvaluationError("real arm", error_code="no_environment")
+
+        def capture_start(self, *_args: object) -> SceneStart:
+            return SceneStart(joints={"shoulder_pan": 2.0})
+
+    capture = CapturePhoto(session_id="s", camera_key="overhead")
+    image, _start, others = await _capture(seeded.project_id, capture, Runner(), None)  # type: ignore[arg-type]
+    assert image is not None
+    assert sorted(others) == ["useful_left", "useful_right"]  # the photo's own camera is the photo
+    assert all(jpeg.startswith(b"\xff\xd8") for jpeg in others.values())
 
 
 async def test_a_started_draft_is_consumed_even_after_its_evaluation_is_deleted(client, db, seeded) -> None:

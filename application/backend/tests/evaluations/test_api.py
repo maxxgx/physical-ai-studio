@@ -439,23 +439,33 @@ def test_a_draft_photo_and_start_are_saved_with_the_scene_set_and_kept_until_the
 def test_a_photo_keeps_the_camera_it_was_taken_with(client: TestClient, seeded: Seeded) -> None:
     base = f"/api/projects/{seeded.project_id}/scene-sets"
     draft = EvaluationService.store_draft_photo(seeded.project_id, _png())
-    scene = {**SCENES[0], "photo": draft, "photo_camera": "overhead"}
+    wrist = EvaluationService.store_draft_photo(seeded.project_id, _png((9, 9, 9)))
+    frames = {"overhead": draft, "useful_left": wrist}
+    # A camera frame the project does not store is refused like the photo itself.
+    missing = {**SCENES[0], "photo": draft, "photo_camera": "overhead", "camera_photos": {"x": "f" * 32 + ".jpg"}}
+    assert client.post(base, json={"name": "Cams", "scenes": [missing]}).json()["error_code"] == "photo_not_found"
+    scene = {**SCENES[0], "photo": draft, "photo_camera": "overhead", "camera_photos": frames}
     created = client.post(base, json={"name": "Cams", "scenes": [scene, SCENES[1]]})
     assert created.status_code == 201, created.text
     scene_set = created.json()
     assert [s["photo_camera"] for s in scene_set["scenes"]] == ["overhead", None]
+    assert scene_set["scenes"][0]["camera_photos"] == frames
 
     # Left out with the photo, the stored camera stays; a new photo brings its own (none here).
     sets = f"{base}/{scene_set['id']}"
     kept = client.put(sets, json={"name": "Cams", "scenes": SCENES}).json()
-    assert kept["scenes"][0]["photo_camera"] == "overhead"
+    assert (kept["scenes"][0]["photo_camera"], kept["scenes"][0]["camera_photos"]) == ("overhead", frames)
     evaluation = _evaluation(client, seeded, kept)
     assert evaluation.status_code == 201, evaluation.text
-    assert evaluation.json()["scenes"][0]["photo_camera"] == "overhead"  # the evaluation's copy has it too
+    assert evaluation.json()["scenes"][0]["camera_photos"] == frames  # the evaluation's copy has them too
 
     other = EvaluationService.store_draft_photo(seeded.project_id, _png((1, 2, 3)))
     retaken = client.put(sets, json={"name": "Cams", "scenes": [{**SCENES[0], "photo": other}, SCENES[1]]}).json()
     assert (retaken["scenes"][0]["photo"], retaken["scenes"][0]["photo_camera"]) == (other, None)
+    assert retaken["scenes"][0]["camera_photos"] is None
+    # The evaluation still shows the old frames, so they stay.
+    photos = f"/api/projects/{seeded.project_id}/scene-photos"
+    assert client.get(f"{photos}/{wrist}").status_code == 200
 
     # An uploaded photo has no camera; removing the photo removes its camera.
     with_camera = client.put(

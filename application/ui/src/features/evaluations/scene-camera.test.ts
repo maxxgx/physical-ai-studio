@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@rstest/core';
 
 import { SchemaSessionCamera } from '../../api/openapi-spec';
-import { photoReference, sceneCameras } from './scene-camera';
+import { cameraPhoto, frameReference, sceneCameras } from './scene-camera';
 
 const camera = (key: string, name = key): SchemaSessionCamera => ({
     camera_id: `id-${key}`,
@@ -29,12 +29,32 @@ describe('sceneCameras', () => {
     });
 });
 
-describe('photoReference', () => {
-    it("is the scene photo's URL with a label, and nothing without a photo", () => {
-        expect(photoReference('p1', 'a'.repeat(32) + '.jpg', 'Scene 2 photo')).toEqual({
+describe('cameraPhoto', () => {
+    const frames = { photo: 'top.jpg', photo_camera: 'overhead', camera_photos: { useful_left: 'left.jpg' } };
+
+    it('gives each camera its own frame, and the photo to the camera that took it', () => {
+        expect(cameraPhoto(frames, 'useful_left', false)).toBe('left.jpg');
+        expect(cameraPhoto(frames, 'overhead', true)).toBe('top.jpg');
+        expect(cameraPhoto(frames, 'useful_right', false)).toBeNull();
+    });
+
+    it('gives a photo that does not say its camera to the scene camera only, and nothing without a photo', () => {
+        const older = { photo: 'top.jpg', photo_camera: null, camera_photos: null };
+        expect(cameraPhoto(older, 'overhead', true)).toBe('top.jpg');
+        expect(cameraPhoto(older, 'useful_left', false)).toBeNull();
+        expect(cameraPhoto({ ...frames, photo: null }, 'useful_left', false)).toBeNull();
+        expect(cameraPhoto(null, 'overhead', true)).toBeNull();
+    });
+});
+
+describe('frameReference', () => {
+    it("is the frame's URL, its edges without guides, shown as asked, and nothing without a frame", () => {
+        expect(frameReference('p1', 'a'.repeat(32) + '.jpg', 'Scene 2 · overhead', true)).toEqual({
             url: expect.stringContaining(`/api/projects/p1/scene-photos/${'a'.repeat(32)}.jpg`),
-            label: 'Scene 2 photo',
+            label: 'Scene 2 · overhead',
+            shown: true,
+            settings: { mode: 'edges', guides: false },
         });
-        expect(photoReference('p1', null, 'Scene 2 photo')).toBeUndefined();
+        expect(frameReference('p1', null, 'Scene 2 · overhead', true)).toBeUndefined();
     });
 });

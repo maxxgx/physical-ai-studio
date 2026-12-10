@@ -22,6 +22,10 @@ export interface FixedReference {
     url: string;
     /** What it is, as the Align panel names it ("Scene 2 photo"). */
     label: string;
+    /** Shown or not as the page says, whatever the camera's Align switch says (the run page: from the start). */
+    shown?: boolean;
+    /** In place of the camera's own mode, opacity and guides (the run page's edges, without guides). */
+    settings?: Partial<Pick<AlignmentSettings, 'mode' | 'opacity' | 'guides'>>;
 }
 
 export interface AlignmentSettings {

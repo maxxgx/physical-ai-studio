@@ -3,7 +3,7 @@ import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse } from 'msw';
 
-import { SchemaEvaluationTrial, SchemaSessionState } from '../../../api/openapi-spec';
+import { SchemaEvaluationTrial, SchemaScene, SchemaSessionState } from '../../../api/openapi-spec';
 import { http } from '../../../api/utils';
 import { server } from '../../../msw-node-setup';
 import { apiError } from '../../../test-utils/mocks/mock-api-error';
@@ -15,7 +15,6 @@ import {
 } from '../../../test-utils/mocks/mock-evaluation';
 import { getMockedSessionEnvironment, getMockedSessionState } from '../../../test-utils/mocks/mock-observation';
 import { gate, renderRunPage } from '../../../test-utils/run-page-harness';
-import { resetAlignmentMemory } from '../../camera-alignment/alignment-settings';
 
 const MODELS = [
     { model_id: 'model-a', backend: 'openvino', device: 'auto', variant: 'original' as const, name: 'pi05 SPS (s26c)' },
@@ -285,6 +284,7 @@ describe('Run page', () => {
 
     describe('the scene photo camera', () => {
         const PHOTO = 'c'.repeat(32) + '.jpg';
+        const LEFT = 'a'.repeat(32) + '.jpg';
         // As on the OpenArm: both wrist cameras listed before the overhead one.
         const CAMERAS = ['useful_right', 'useful_left', 'overhead'].map((key, n) => ({
             camera_id: `00000000-0000-0000-0000-00000000000${n}`,
@@ -293,10 +293,10 @@ describe('Run page', () => {
             width: 640,
             height: 480,
         }));
-        const withPhoto = (photo_camera: string | null) =>
+        const withPhoto = (scene: Partial<SchemaScene>) =>
             getMockedEvaluation({
                 models: MODELS,
-                scenes: [{ ...SCENES[0], photo: PHOTO, photo_camera }, SCENES[1], SCENES[2]],
+                scenes: [{ ...SCENES[0], photo: PHOTO, ...scene }, SCENES[1], SCENES[2]],
                 trials: trials(),
             });
         const cameraState = () =>
@@ -304,31 +304,40 @@ describe('Run page', () => {
                 environment: getMockedSessionEnvironment({ name: 'OpenArm (real)', cameras: CAMERAS }),
             });
 
-        it('shows the camera the photo was taken with large, with Align on the scene photo; C shows it over', async () => {
-            resetAlignmentMemory();
-            renderRunPage({ evaluation: withPhoto('useful_left'), state: cameraState() });
+        it("shows the photo's camera large and every camera's own frame over it from the start; C hides them", async () => {
+            renderRunPage({
+                evaluation: withPhoto({
+                    photo_camera: 'overhead',
+                    camera_photos: { overhead: PHOTO, useful_left: LEFT },
+                }),
+                state: cameraState(),
+            });
 
-            expect(await screen.findByRole('button', { name: 'Align useful_left' })).toBeInTheDocument();
-            expect(screen.queryByRole('button', { name: 'Align useful_right' })).not.toBeInTheDocument();
-            expect(screen.queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument();
+            const main = await screen.findByTestId('stage-main');
+            expect(main).toHaveTextContent('overhead');
+            expect(screen.queryByRole('button', { name: /^Align/ })).not.toBeInTheDocument();
+            await waitFor(() => expect(screen.getAllByTestId('camera-alignment-overlay')).toHaveLength(2));
+            expect(within(main).getByTestId('camera-alignment-overlay')).toBeInTheDocument();
+            const left = screen.getByTestId('camera-tile-useful_left');
+            expect(within(left).getByTestId('camera-alignment-overlay')).toBeInTheDocument();
+            expect(left).toHaveTextContent('scene edges');
+            const right = screen.getByTestId('camera-tile-useful_right');
+            expect(within(right).queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument();
+            expect(right).not.toHaveTextContent('scene edges');
 
-            await userEvent.keyboard('c');
-            const overlay = await screen.findByTestId('camera-alignment-overlay');
-            expect(within(overlay).getByAltText('Alignment reference')).toHaveAttribute(
-                'src',
-                expect.stringContaining(`/scene-photos/${PHOTO}`)
-            );
             await userEvent.keyboard('c');
             await waitFor(() => expect(screen.queryByTestId('camera-alignment-overlay')).not.toBeInTheDocument());
+            await userEvent.keyboard('c');
+            await waitFor(() => expect(screen.getAllByTestId('camera-alignment-overlay')).toHaveLength(2));
         });
 
-        it('falls back to the overhead camera, not the first wrist camera, for a photo without its camera', async () => {
-            resetAlignmentMemory();
-            renderRunPage({ evaluation: withPhoto(null), state: cameraState() });
+        it('shows an older photo (no camera kept) on the overhead camera only, not on the first wrist camera', async () => {
+            renderRunPage({ evaluation: withPhoto({ photo_camera: null, camera_photos: null }), state: cameraState() });
 
-            expect(await screen.findByRole('button', { name: 'Align overhead' })).toBeInTheDocument();
-            await userEvent.click(screen.getByRole('button', { name: 'Align overhead' }));
-            expect(await screen.findByText('Reference: Scene 1 photo')).toBeInTheDocument();
+            const main = await screen.findByTestId('stage-main');
+            expect(main).toHaveTextContent('overhead');
+            await waitFor(() => expect(within(main).getByTestId('camera-alignment-overlay')).toBeInTheDocument());
+            expect(screen.getAllByTestId('camera-alignment-overlay')).toHaveLength(1);
         });
     });
 

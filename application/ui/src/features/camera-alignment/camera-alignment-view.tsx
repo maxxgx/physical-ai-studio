@@ -50,7 +50,10 @@ export const CameraAlignmentView = ({
     reference?: FixedReference;
 } & Omit<ComponentProps<typeof CameraView>, 'overlay'>) => {
     const alignment = useCameraAlignment(projectId, cameraKey(camera));
-    const settings = reference === undefined ? alignment.settings : { ...alignment.settings, reference: reference.url };
-    const shown = alignment.visible && settings.reference !== null;
+    const settings =
+        reference === undefined
+            ? alignment.settings
+            : { ...alignment.settings, ...reference.settings, reference: reference.url };
+    const shown = (reference?.shown ?? alignment.visible) && settings.reference !== null;
     return <CameraView {...view} overlay={shown ? <AlignmentOverlay settings={settings} /> : null} />;
 };

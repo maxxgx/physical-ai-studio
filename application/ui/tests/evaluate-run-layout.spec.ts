@@ -99,11 +99,22 @@ test('a finished evaluation opened directly keeps both side tiles at full width,
     expect(Math.abs((box?.width ?? 0) / (box?.height ?? 1) - 4 / 3)).toBeLessThan(0.05);
 });
 
-test("the photo's camera is the large one, with Align above its image, never on it", async ({ page, network }) => {
+test("the photo's camera is the large one, and every camera shows its own frame's edges from the start", async ({
+    page,
+    network,
+}) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     const base = runEvaluation(3);
-    // The wrist camera is listed first, as on the OpenArm; the photos were taken with the overview camera.
-    const evaluation = { ...base, scenes: base.scenes.map((scene) => ({ ...scene, photo_camera: 'overview' })) };
+    // The wrist camera is listed first, as on the OpenArm; the photo was taken with the overview camera, and the
+    // gripper camera's frame with it.
+    const evaluation = {
+        ...base,
+        scenes: base.scenes.map((scene) => ({
+            ...scene,
+            photo_camera: 'overview',
+            camera_photos: { overview: scene.photo ?? '', gripper: 'pw' },
+        })),
+    };
     network.use(
         ...baseHandlers(),
         http.get('/api/projects/{project_id}/evaluations', () => json([evaluation])),
@@ -118,16 +129,20 @@ test("the photo's camera is the large one, with Align above its image, never on 
     await routeImages(page);
     await page.goto(`/projects/${PROJECT_ID}/evaluations/${evaluation.id}/run`);
 
-    const align = page.getByRole('button', { name: 'Align overview' });
-    await expect(align).toBeVisible({ timeout: 20_000 });
     const main = page.getByTestId('stage-main');
-    const [button, image] = [await align.boundingBox(), await main.boundingBox()];
-    expect(button && image && button.y + button.height <= image.y + 0.5, 'Align sits above the image').toBe(true);
-    expect(Math.abs((image?.width ?? 0) / (image?.height ?? 1) - 4 / 3)).toBeLessThan(0.05);
+    await expect(main).toContainText('overview', { timeout: 20_000 });
+    await expect(page.getByRole('button', { name: /^Align/ })).toHaveCount(0);
+    await expect(main.getByTestId('camera-alignment-overlay')).toBeVisible();
+    await expect(page.getByTestId('camera-tile-gripper').getByTestId('camera-alignment-overlay')).toBeVisible();
+    const box = await main.boundingBox();
+    expect(Math.abs((box?.width ?? 0) / (box?.height ?? 1) - 4 / 3)).toBeLessThan(0.05);
+    if (process.env.SHOTS_DIR) {
+        await page.waitForTimeout(1500);
+        await page.screenshot({ path: `${process.env.SHOTS_DIR}/run-stage-edges.png` });
+    }
 
     await page.keyboard.press('c');
-    await expect(main.getByTestId('camera-alignment-overlay')).toBeVisible();
-    if (process.env.SHOTS_DIR) {
-        await page.screenshot({ path: `${process.env.SHOTS_DIR}/run-stage-align.png` });
-    }
+    await expect(page.getByTestId('camera-alignment-overlay')).toHaveCount(0);
+    await page.keyboard.press('c');
+    await expect(page.getByTestId('camera-alignment-overlay')).toHaveCount(2);
 });
