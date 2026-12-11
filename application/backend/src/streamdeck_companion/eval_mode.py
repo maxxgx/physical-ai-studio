@@ -73,7 +73,7 @@ class EvalSnapshot:
         return None
 
     def phase(self) -> str:
-        """``moving`` | ``running`` | ``starting`` | ``stopping`` | ``saving`` | ``between`` | ``finished``."""
+        """Current phase: moving, running, stopped, starting, stopping, saving, between, or finished."""
         if self.moving:
             return "moving"
         live = self.evaluation.get("live")
@@ -84,8 +84,11 @@ class EvalSnapshot:
         trial = self.current_trial()
         if trial is None:
             return "finished"
-        if trial.get("status") == "running":
+        status = str(trial.get("status") or "")
+        if status == "running":
             return "running"
+        if status == "stopped":
+            return "stopped"
         return "between"
 
     def trial_key(self) -> str:
@@ -140,12 +143,64 @@ class EvalSnapshot:
         return self.local_vibe if self.local_vibe_key == key else None
 
 
+def _label_row_keys(snapshot: EvalSnapshot, target_trial: dict[str, Any] | None) -> list[Key]:
+    """Three bottom-row keys (indices 4, 5, 6) for one-tap colored labels.
+
+    Active when ``target_trial`` is running or still editable; shown as a dimmed preview otherwise.
+    """
+    labels = snapshot.tappable_labels()
+    carried = set((target_trial or {}).get("label_ids") or [])
+    can_toggle = target_trial is not None and int(target_trial.get("attempt") or 0) >= 1
+    n_labels = len(labels)
+    if n_labels <= 3:
+        page_labels = labels[:3]
+        has_more = False
+        pages = 1
+    else:
+        pages = (n_labels + 1) // 2
+        page = snapshot.label_page % max(1, pages)
+        page_labels = labels[page * 2 : page * 2 + 2]
+        has_more = True
+
+    row: list[Key] = []
+    for lbl in page_labels:
+        lid = str(lbl.get("id") or "")
+        name = str(lbl.get("name") or "")[:12]
+        colour = LABEL_HEX.get(str(lbl.get("color") or "blue"), "#378ef0")
+        is_on = lid in carried
+        if can_toggle:
+            row.append(
+                Key(
+                    name,
+                    colour,
+                    ({"command": "eval:toggle_label", "label_id": lid, "on": not is_on},),
+                    icon="check" if is_on else "",
+                    live=is_on,
+                    detail="ON" if is_on else "tag",
+                )
+            )
+        else:
+            row.append(Key(name, DISABLED, reason="Start a trial to tag labels"))
+    while len(row) < (2 if has_more else 3):
+        row.append(Key("", DISABLED))
+    if has_more:
+        row.append(
+            Key(
+                "MORE",
+                HOLDING,
+                ({"command": "eval:next_label_page"},),
+                detail=f"{(snapshot.label_page % pages) + 1}/{pages}",
+            )
+        )
+    return row
+
+
 def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> list[Key]:
     """The 8 Stream Deck keys for EVAL mode (same layout on Neo and Stream Deck +).
 
-    Row 1: [ START / CLOCK ] [ SUCCESS / --- ] [ FAIL / --- ] [ HOLD / STOP ]
-    Row 2 (between): [ SCENE RDY ] [ --- ] [ --- ] [ ARMS ]
-    Row 2 (running): [ LABEL 1 ]   [ LABEL 2 ] [ LABEL 3 / MORE ] [ ABORT ]
+    Row 1 (between): [ START / MOVE+GO ] [ SCENE RDY ] [ --- ]        [ HOLD ]
+    Row 1 (running): [ T08 Running ]     [ SUCCESS ]   [ FAIL ]       [ HOLD ]
+    Row 2 (always):  [ LABEL 1 ]         [ LABEL 2 ]   [ LABEL 3/MORE][ ARMS / ABORT ]
     """
     hold = Key(
         "HOLD",
@@ -170,51 +225,17 @@ def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> li
         empty = Key("", DISABLED)
         return [moving, empty, empty, cancel, empty, empty, empty, cancel]
 
-    if phase == "running" and trial is not None:
-        labels = snapshot.tappable_labels()
-        carried = set(trial.get("label_ids") or [])
-        n_labels = len(labels)
-        if n_labels <= 3:
-            page_labels = labels[:3]
-            has_more = False
-        else:
-            # 2 label slots + MORE button when >3 labels
-            pages = (n_labels + 1) // 2
-            page = snapshot.label_page % max(1, pages)
-            page_labels = labels[page * 2 : page * 2 + 2]
-            has_more = True
-
-        row2_labels: list[Key] = []
-        for lbl in page_labels:
-            lid = str(lbl.get("id") or "")
-            name = str(lbl.get("name") or "")[:12]
-            colour = LABEL_HEX.get(str(lbl.get("color") or "blue"), "#378ef0")
-            is_on = lid in carried
-            row2_labels.append(
-                Key(
-                    name,
-                    colour,
-                    ({"command": "eval:toggle_label", "label_id": lid, "on": not is_on},),
-                    icon="check" if is_on else "",
-                    live=is_on,
-                    detail="ON" if is_on else "tag",
-                )
-            )
-        while len(row2_labels) < (2 if has_more else 3):
-            row2_labels.append(Key("", DISABLED))
-        if has_more:
-            row2_labels.append(
-                Key(
-                    "MORE",
-                    HOLDING,
-                    ({"command": "eval:next_label_page"},),
-                    detail=f"{(snapshot.label_page % ((n_labels + 1) // 2)) + 1}/{(n_labels + 1) // 2}",
-                )
-            )
-
+    if phase in {"running", "stopped"} and trial is not None:
+        row2_labels = _label_row_keys(snapshot, trial)
         idx = int(trial.get("index", 0))
         return [
-            Key(f"T{idx + 1:02d}", POLICY, icon="robot", live=True, detail="Running"),
+            Key(
+                f"T{idx + 1:02d}",
+                POLICY if phase == "running" else HOLDING,
+                icon="robot",
+                live=phase == "running",
+                detail="Running" if phase == "running" else "Score it",
+            ),
             Key(
                 "SUCCESS",
                 SAVE,
@@ -225,20 +246,22 @@ def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> li
             Key("FAIL", CORRECTING, ({"command": "eval:score", "result": "fail"},), icon="cross", done="Saved · Fail"),
             hold,
             *row2_labels,
-            Key("ABORT", DISCARD, ({"command": "eval:abort"},), icon="stop", hold_s=0.5, done="Aborted (unscored)"),
+            Key("ABORT", DISCARD, ({"command": "eval:abort"},), icon="stop", hold_s=0.5, done="Aborted (unscored)")
+            if phase == "running"
+            else arms_tab,
         ]
 
     if phase in {"starting", "stopping", "saving"}:
         busy = Key(phase.upper(), HOLDING, icon="robot", live=True)
         empty = Key("", DISABLED)
-        return [busy, empty, empty, hold, empty, empty, empty, arms_tab]
+        return [busy, empty, empty, hold, *_label_row_keys(snapshot, snapshot.editable_trial()), arms_tab]
 
     if phase == "finished" or trial is None:
         done = Key("DONE", SAVE, icon="check", reason="All trials finished")
         empty = Key("", DISABLED)
-        return [done, empty, empty, hold, empty, empty, empty, arms_tab]
+        return [done, empty, empty, hold, *_label_row_keys(snapshot, snapshot.editable_trial()), arms_tab]
 
-    # BETWEEN TRIALS
+    # BETWEEN TRIALS: top row = MOVE+GO, SCENE RDY, (empty), HOLD; bottom row = labels (for latest editable) + ARMS
     idx = int(trial.get("index", 0))
     ready = snapshot.is_scene_ready()
     scene_num, scene = snapshot.trial_scene(trial)
@@ -264,7 +287,7 @@ def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> li
         detail=f"Scene {scene_num}" if scene_num else ("Ready" if ready else "Press"),
     )
     empty = Key("", DISABLED)
-    return [start_key, empty, empty, hold, scene_key, empty, empty, arms_tab]
+    return [start_key, scene_key, empty, hold, *_label_row_keys(snapshot, snapshot.editable_trial()), arms_tab]
 
 
 def eval_screen_lines(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> tuple[str, str]:
@@ -299,20 +322,20 @@ class EvalClient:
         self.base_url = base_url.rstrip("/")
 
     async def find_for_session(  # noqa: PLR0911
-        self, session_state: dict[str, Any] | None
+        self, session_state: dict[str, Any] | None, *, project_id: str | None = None
     ) -> tuple[str, str, dict[str, Any]] | None:
         """Locate the evaluation whose dataset or environment matches the live session."""
         if not session_state:
             return None
-        project_id = session_state.get("project_id")
-        if not project_id:
+        pid = project_id or session_state.get("project_id")
+        if not pid:
             return None
         session_id = session_state.get("session_id")
         dataset_id = (session_state.get("dataset") or {}).get("dataset_id")
         env_id = (session_state.get("environment") or {}).get("environment_id")
         try:
             async with httpx.AsyncClient(base_url=self.base_url, timeout=5.0) as client:
-                resp = await client.get(f"/api/projects/{project_id}/evaluations")
+                resp = await client.get(f"/api/projects/{pid}/evaluations")
                 if resp.status_code != 200:
                     return None
                 evals = resp.json()
@@ -340,7 +363,7 @@ class EvalClient:
                 if chosen is None:
                     return None
                 eid = str(chosen["id"])
-                full = await client.get(f"/api/projects/{project_id}/evaluations/{eid}")
+                full = await client.get(f"/api/projects/{pid}/evaluations/{eid}")
                 if full.status_code != 200:
                     return None
                 data = full.json()
@@ -352,7 +375,7 @@ class EvalClient:
                     and live["session_id"] != session_id
                 ):
                     return None
-                return str(project_id), eid, data
+                return str(pid), eid, data
         except (httpx.HTTPError, ValueError, KeyError):
             return None
 

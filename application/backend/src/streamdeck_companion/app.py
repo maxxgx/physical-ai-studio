@@ -107,6 +107,7 @@ class Controller:
         self.controls = controls or ModelControls(None)
         self.task_lookup = task_lookup
         self.eval_client = eval_client
+        self.project_id: str | None = None
         self.eval_snapshot: EvalSnapshot | None = None
         self._move_cancelled = False
         self.requester: Requester | None = None
@@ -195,11 +196,15 @@ class Controller:
         does not implement ``get_state`` on the Zenoh bus.
         """
         if summary is None:
+            self.project_id = None
             return
+        pid = summary.get("project_id")
+        if pid:
+            self.project_id = str(pid)
         if self.state is None:
             self.state = {
                 "session_id": summary.get("session_id"),
-                "project_id": summary.get("project_id"),
+                "project_id": self.project_id,
                 "environment": (
                     {"name": summary.get("environment_name")} if summary.get("environment_name") else None
                 ),
@@ -209,20 +214,30 @@ class Controller:
     def set_eval_snapshot(self, found: tuple[str, str, dict[str, Any]] | None) -> None:
         if found is None:
             if self.eval_snapshot is not None:
+                logger.info("EVAL mode detached from evaluation {}", self.eval_snapshot.evaluation_id)
                 self.eval_snapshot = None
                 self.draw()
             return
         project_id, evaluation_id, data = found
         prev = self.eval_snapshot
         if prev is not None and prev.evaluation_id == evaluation_id:
+            old_phase = prev.phase()
             prev.evaluation = data
             if prev.trial_key() != prev.scene_ready_key:
                 prev.scene_ready = False
                 prev.scene_ready_key = ""
+            if prev.phase() != old_phase:
+                logger.info("EVAL {} phase {} -> {}", evaluation_id, old_phase, prev.phase())
         else:
             self.eval_snapshot = EvalSnapshot(project_id=project_id, evaluation_id=evaluation_id, evaluation=data)
             if self.mode != "arms":
                 self.mode = "eval"
+            logger.info(
+                "EVAL mode attached to evaluation {} (phase={}, labels={})",
+                evaluation_id,
+                self.eval_snapshot.phase(),
+                [lbl.get("name") for lbl in self.eval_snapshot.tappable_labels()],
+            )
         self.draw()
 
     def keys(self) -> list[Key]:
@@ -547,13 +562,21 @@ class Controller:
             return Ack(True)
 
         if cmd == "eval:toggle_label":
-            attempt = int((snap.evaluation.get("live") or {}).get("attempt") or trial.get("attempt") or 0)
+            target = snap.editable_trial()
+            if target is None:
+                return Ack(False, "No active or editable trial")
+            t_idx = int(target["index"])
+            attempt = int(
+                ((snap.evaluation.get("live") or {}).get("attempt") if snap.phase() == "running" else None)
+                or target.get("attempt")
+                or 0
+            )
             if attempt < 1:
-                return Ack(False, "Trial not running")
+                return Ack(False, "Start trial before tagging")
             lid = str(step["label_id"])
             on = bool(step["on"])
             ok, res = await client.patch(
-                f"{base}/trials/{idx}",
+                f"{base}/trials/{t_idx}",
                 {
                     "attempt": attempt,
                     "add_label_ids": [lid] if on else [],
@@ -563,7 +586,7 @@ class Controller:
             if not ok:
                 return Ack(False, str(res))
             if isinstance(res, dict):
-                trial["label_ids"] = res.get("label_ids", trial.get("label_ids"))
+                target["label_ids"] = res.get("label_ids", target.get("label_ids"))
             self.draw()
             return Ack(True)
 
@@ -913,19 +936,19 @@ def http_task_lookup(base_url: str) -> TaskLookup:
 
 
 async def poll_evaluation(controller: Controller) -> None:
-    """Keep the active evaluation snapshot synchronized with Studio's REST API (~1 s)."""
+    """Keep the active evaluation snapshot synchronized with Studio's REST API (~0.4 s)."""
     while True:
         try:
             client = controller.eval_client
             state = controller.state
             if client is not None and state is not None:
-                found = await client.find_for_session(state)
+                found = await client.find_for_session(state, project_id=controller.project_id)
                 controller.set_eval_snapshot(found)
             elif controller.eval_snapshot is not None:
                 controller.set_eval_snapshot(None)
         except Exception as error:
             logger.debug("Eval poll error: {}", error)
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.4)
 
 
 async def follow_sessions(controller: Controller, urls: list[str], wanted: str | None) -> None:
@@ -963,6 +986,7 @@ async def follow_sessions(controller: Controller, urls: list[str], wanted: str |
                     await current[2]
                 current = None
                 controller.set_eval_snapshot(None)
+                await controller.on_session_summary(None)
                 await controller.on_state(None)
             if chosen_id is not None and chosen_url is not None and current is None:
                 controller.task_lookup = http_task_lookup(chosen_url)

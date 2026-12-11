@@ -94,7 +94,8 @@ def test_eval_keys_between_and_running_with_one_tap_labels() -> None:
     keys = eval_mode.eval_keys(snap, state)
     assert len(keys) == 8
     assert keys[0].label == "START" and not keys[0].enabled
-    assert keys[4].label == "SCENE RDY" and keys[4].enabled
+    assert keys[1].label == "SCENE RDY" and keys[1].enabled
+    assert [keys[4].label, keys[5].label, keys[6].label] == ["Grasp slip", "Recovered", "Slow"]
 
     # Scene ready unlocks MOVE+GO
     snap.scene_ready = True
@@ -131,8 +132,8 @@ async def test_streamdeck_plus_vibe_dial_and_one_tap_label_and_start() -> None:
     assert ctrl.mode == "eval"
     assert len(deck.touchscreens) >= 1
 
-    # Press SCENE RDY (key 4), then MOVE+GO (key 0) -> prepare -> reset-scene -> start
-    await ctrl.press(4)
+    # Press SCENE RDY (key 1), then MOVE+GO (key 0) -> prepare -> reset-scene -> start
+    await ctrl.press(1)
     assert ctrl.eval_snapshot is not None and ctrl.eval_snapshot.is_scene_ready()
     await ctrl.press(0)
     paths = [p for _, p, _ in client.calls]
