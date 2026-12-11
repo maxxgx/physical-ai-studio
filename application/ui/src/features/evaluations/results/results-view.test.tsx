@@ -52,6 +52,7 @@ const renderResults = (evaluation: SchemaEvaluation, results = [getMockedModelRe
             HttpResponse.json({ evaluation_id: evaluation.id ?? '', cells: [], models: results })
         ),
         http.get('/api/projects/{project_id}/environments', () => HttpResponse.json([])),
+        http.get('/api/dataset/{dataset_id}/episodes/{episode_index}', () => new HttpResponse(null, { status: 404 }) as never),
         http.delete('/api/projects/{project_id}/evaluations/{evaluation_id}', ({ request }) => {
             deletes.push(new URL(request.url).search);
             return new HttpResponse(null, { status: 204 }) as never;

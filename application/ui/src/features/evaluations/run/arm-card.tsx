@@ -233,6 +233,8 @@ export const ArmSteps = ({
     hasLeader,
     armJoints,
 }: ArmStepsProps) => {
+    const [poseOpen, setPoseOpen] = useState(false);
+    const [leaderOpen, setLeaderOpen] = useState(false);
     const isLeaderStale = fresh && hasLeader && !isLeaderInControl && alignment?.fresh !== true;
     if (!fresh) {
         return (
@@ -252,25 +254,10 @@ export const ArmSteps = ({
     }
     const pose = poseOffsets(observation, scene, armJoints);
     const poseMax = pose === null || pose.length === 0 ? null : Math.abs(pose[0].delta);
-    const hasStartPose = scene?.start?.joints != null && Object.keys(scene.start.joints).length > 0;
+    const worstPoseJoint = pose && pose.length > 0 ? jointName(pose[0].name) : null;
     const leaderJoints: Offset[] = (alignment?.joints ?? [])
         .filter(({ role }) => role === 'arm')
         .map(({ name, delta, move }) => ({ name, delta, move }));
-    const resetArmButton =
-        hasStartPose && onResetArm && canTakeOver ? (
-            <div className={classes.armFoot}>
-                <Button variant='secondary' isDisabled={isResettingArm} onPress={onResetArm}>
-                    {isResettingArm ? (
-                        <ProgressCircle size='S' isIndeterminate aria-hidden />
-                    ) : (
-                        <Icon>
-                            <Refresh />
-                        </Icon>
-                    )}
-                    <Text>{isResettingArm ? 'Resetting arm…' : 'Reset arm to start pose…'}</Text>
-                </Button>
-            </div>
-        ) : null;
     const poseStep =
         pose === null ? (
             <div className={classes.step} data-state='todo' data-testid='pose-step'>
@@ -284,24 +271,52 @@ export const ArmSteps = ({
                 </span>
                 <span className={classes.stepText}>Moving arm to start pose…</span>
             </div>
-        ) : poseMax !== null && poseMax > WITHIN_DEG ? (
-            <div className={classes.armCard} data-tone='warn' data-testid='pose-step'>
-                <div className={classes.armHead}>Move to start pose</div>
-                {resetArmError && (
-                    <span className={classes.sub} role='alert'>
-                        {resetArmError}
-                    </span>
-                )}
-                <BigNumber value={poseMax} label='from start pose' />
-                <Joints joints={pose} />
-                {resetArmButton}
-            </div>
         ) : (
-            <div className={classes.step} data-state='ok' data-testid='pose-step'>
-                <span className={classes.stepIcon}>
-                    <Checkmark />
-                </span>
-                <span className={classes.stepText}>At start pose · {round(poseMax ?? 0)}°</span>
+            <div
+                className={classes.disclosure}
+                data-tone={poseMax !== null && poseMax > WITHIN_DEG ? 'warn' : 'ok'}
+                data-open={poseOpen}
+                data-testid='pose-step'
+            >
+                <button
+                    type='button'
+                    className={classes.disclosureHead}
+                    aria-expanded={poseOpen}
+                    onClick={() => setPoseOpen((open) => !open)}
+                >
+                    <span className={classes.disclosureChev} aria-hidden>
+                        ▸
+                    </span>
+                    <b>Start pose</b>
+                    <span className={classes.disclosureSummary}>
+                        {poseMax !== null && poseMax > WITHIN_DEG
+                            ? `Auto-resets · ${round(poseMax)}° (${worstPoseJoint ?? ''})`
+                            : `At start pose · ${round(poseMax ?? 0)}°`}
+                    </span>
+                </button>
+                {resetArmError && (
+                    <div className={classes.disclosureBody}>
+                        <span className={classes.sub} role='alert'>
+                            {resetArmError}
+                        </span>
+                    </div>
+                )}
+                {poseOpen && (
+                    <div className={classes.disclosureBody}>
+                        <BigNumber value={poseMax} label='from start pose' />
+                        <Joints joints={pose} />
+                        {onResetArm && canTakeOver && poseMax !== null && poseMax > WITHIN_DEG && (
+                            <div className={classes.armFoot}>
+                                <Button variant='secondary' isQuiet isDisabled={isResettingArm} onPress={onResetArm}>
+                                    <Icon>
+                                        <Refresh />
+                                    </Icon>
+                                    <Text>Move to start pose now</Text>
+                                </Button>
+                            </div>
+                        )}
+                    </div>
+                )}
             </div>
         );
 
@@ -309,100 +324,104 @@ export const ArmSteps = ({
     if (!hasLeader) {
         return (
             <>
+                {poseStep}
                 <div className={classes.step} data-state='ok' data-testid='arm-card'>
                     <span className={classes.stepIcon}>
                         <Checkmark />
                     </span>
                     <span className={classes.stepText}>No leader · follower only</span>
                 </div>
-                {poseStep}
             </>
         );
     }
-    if (isLeaderStale) {
+    if (isLeaderInControl) {
         return (
             <>
                 {poseStep}
-                <div className={classes.armCard} data-tone='bad' data-testid='arm-card'>
-                    <div className={classes.armHead}>No leader reading</div>
-                    <BigNumber value={null} label='' />
-                    <div className={classes.armFoot}>
-                        <Button variant='secondary' onPress={onReconnect}>
-                            <Icon>
-                                <Refresh />
-                            </Icon>
-                            <Text>Reconnect</Text>
-                        </Button>
-                    </div>
-                </div>
-            </>
-        );
-    }
-    // The leader and the arm can't be compared (other joints, or units that aren't degrees): said, never skipped.
-    if (!isLeaderInControl && (alignment?.comparable === false || (alignment !== null && alignment.unit !== 'deg'))) {
-        return (
-            <>
-                {poseStep}
-                <div className={classes.armCard} data-tone='warn' data-testid='arm-card'>
-                    <div className={classes.armHead}>Can’t compare positions</div>
-                    {error && (
-                        <span className={classes.sub} role='alert'>
-                            {error}
-                        </span>
-                    )}
-                    <span className={classes.dim}>{armJoints.map(jointName).join(' · ')}</span>
-                    {canTakeOver && (
-                        <div className={classes.armFoot}>
-                            <Button variant='secondary' isQuiet onPress={onTakeOverNow}>
-                                Take over now…
-                            </Button>
-                        </div>
-                    )}
-                </div>
-            </>
-        );
-    }
-    if (!isLeaderInControl) {
-        const max = alignment?.max_arm ?? null;
-        return (
-            <>
-                {poseStep}
-                <div className={classes.armCard} data-tone='warn' data-testid='arm-card'>
-                    <div className={classes.armHead}>Match the leader to the arm</div>
-                    {error && (
-                        <span className={classes.sub} role='alert'>
-                            {error}
-                        </span>
-                    )}
-                    <BigNumber value={max} label='leader to arm' />
-                    <Joints joints={leaderJoints} />
-                    {canTakeOver && (
-                        <div className={classes.armFoot}>
-                            <Button
-                                variant='secondary'
-                                isQuiet
-                                isDisabled={takeoverJump(alignment) === null}
-                                onPress={onTakeOverNow}
-                            >
-                                Take over now…
-                            </Button>
-                        </div>
-                    )}
-                </div>
-            </>
-        );
-    }
-    return (
-        <>
-            {isLeaderInControl && (
-                <div className={classes.step} data-state='ok'>
+                <div className={classes.step} data-state='ok' data-testid='arm-card'>
                     <span className={classes.stepIcon}>
                         <Checkmark />
                     </span>
-                    <span className={classes.stepText}>Leader in control</span>
+                    <span className={classes.stepText}>Manual control (Leader) · active</span>
                 </div>
-            )}
+            </>
+        );
+    }
+    const maxLeader = alignment?.max_arm ?? null;
+    const leaderSummary = isLeaderStale
+        ? 'No reading'
+        : alignment?.comparable === false || (alignment !== null && alignment.unit !== 'deg')
+          ? 'Not comparable'
+          : maxLeader !== null
+            ? `Off · ${round(maxLeader)}°`
+            : 'Off';
+    return (
+        <>
             {poseStep}
+            <div className={classes.disclosure} data-open={leaderOpen} data-testid='arm-card'>
+                <button
+                    type='button'
+                    className={classes.disclosureHead}
+                    aria-expanded={leaderOpen}
+                    onClick={() => setLeaderOpen((open) => !open)}
+                >
+                    <span className={classes.disclosureChev} aria-hidden>
+                        ▸
+                    </span>
+                    <b>Manual control (Leader)</b>
+                    <span className={classes.disclosureSummary}>{leaderSummary}</span>
+                </button>
+                {leaderOpen && (
+                    <div className={classes.disclosureBody}>
+                        {error && (
+                            <span className={classes.sub} role='alert'>
+                                {error}
+                            </span>
+                        )}
+                        {isLeaderStale ? (
+                            <div className={classes.armFoot}>
+                                <Button variant='secondary' onPress={onReconnect}>
+                                    <Icon>
+                                        <Refresh />
+                                    </Icon>
+                                    <Text>Reconnect</Text>
+                                </Button>
+                            </div>
+                        ) : alignment?.comparable === false || (alignment !== null && alignment.unit !== 'deg') ? (
+                            <>
+                                <span className={classes.dim}>
+                                    Leader and follower positions cannot be compared (
+                                    {armJoints.map(jointName).join(' · ')})
+                                </span>
+                                {canTakeOver && (
+                                    <div className={classes.armFoot}>
+                                        <Button variant='secondary' isQuiet onPress={onTakeOverNow}>
+                                            Take over with leader…
+                                        </Button>
+                                    </div>
+                                )}
+                            </>
+                        ) : (
+                            <>
+                                <BigNumber value={maxLeader} label='leader to arm' />
+                                <Joints joints={leaderJoints} />
+                                {canTakeOver && (
+                                    <div className={classes.armFoot}>
+                                        <Button
+                                            variant='secondary'
+                                            isQuiet
+                                            isDisabled={takeoverJump(alignment) === null}
+                                            onPress={onTakeOverNow}
+                                        >
+                                            Take over with leader…
+                                        </Button>
+                                    </div>
+                                )}
+                            </>
+                        )}
+                    </div>
+                )}
+            </div>
         </>
     );
 };

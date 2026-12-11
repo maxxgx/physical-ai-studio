@@ -278,8 +278,134 @@
 
 .sheet {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1.55fr) 300px;
     gap: var(--spectrum-global-dimension-size-200);
+    min-height: 440px;
+}
+
+.playerPane {
+    min-height: 420px;
+    height: 58vh;
+    max-height: 620px;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    overflow: hidden;
+    background: var(--spectrum-global-color-gray-75);
+}
+
+.filterBar {
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+    flex-wrap: wrap;
+    padding: var(--spectrum-global-dimension-size-125) var(--spectrum-global-dimension-size-150);
+    border-bottom: 1px solid var(--spectrum-global-color-gray-300);
+    background: var(--spectrum-global-color-gray-75);
+}
+
+.filterInput {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    border: 1px solid var(--spectrum-global-color-gray-400);
+    background: var(--spectrum-global-color-gray-50);
+    color: var(--spectrum-global-color-gray-900);
+    font: inherit;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    width: 180px;
+}
+
+.filterChip {
+    display: inline-flex;
+    align-items: center;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--spectrum-global-color-gray-400);
+    background: transparent;
+    color: var(--spectrum-global-color-gray-700);
+    font: inherit;
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    cursor: pointer;
+}
+
+.filterChip[aria-pressed='true'] {
+    border-color: var(--spectrum-global-color-blue-500);
+    background: color-mix(in srgb, var(--spectrum-global-color-blue-500) 16%, transparent);
+    color: var(--spectrum-global-color-blue-700);
+    font-weight: 600;
+}
+
+.rankBadge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    background: var(--spectrum-global-color-gray-200);
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.rankBadge[data-rank='1'] {
+    background: color-mix(in srgb, #f5c400 22%, transparent);
+    color: #fcd34d;
+}
+
+.rowSelected {
+    background: color-mix(in srgb, var(--spectrum-global-color-blue-500) 12%, transparent);
+}
+
+.epLink {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--spectrum-global-color-blue-500) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--spectrum-global-color-blue-500) 38%, transparent);
+    color: var(--spectrum-global-color-blue-700);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    font-weight: 600;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.epLink:hover {
+    background: color-mix(in srgb, var(--spectrum-global-color-blue-500) 28%, transparent);
+}
+
+.vibePill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    background: color-mix(in srgb, var(--spectrum-global-color-blue-500) 16%, transparent);
+    color: var(--spectrum-global-color-blue-700);
+}
+
+.trialsHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spectrum-global-dimension-size-150);
+    flex-wrap: wrap;
+}
+
+.trialFilters {
+    display: flex;
+    align-items: center;
+    gap: var(--spectrum-global-dimension-size-100);
+    flex-wrap: wrap;
 }
 
 .facts {

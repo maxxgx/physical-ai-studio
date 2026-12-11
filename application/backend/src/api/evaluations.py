@@ -296,6 +296,30 @@ async def run_again(project_id: UUID, evaluation_id: UUID, session: AsyncSession
     return await EvaluationDraftService(session).run_again(project_id, evaluation_id)
 
 
+@evaluations.post(
+    "/{evaluation_id}/reset-to-draft",
+    status_code=status.HTTP_201_CREATED,
+    responses={404: _ERROR, 409: {"description": "``trial_running``"}},
+)
+async def reset_to_draft(
+    project_id: UUID,
+    evaluation_id: UUID,
+    session: AsyncSessionDep,
+    service: EvaluationServiceDep,
+    runner: EvaluationRunnerDep,
+) -> RunAgainDraft:
+    """Clone an evaluation's settings into a new editable draft and delete the existing evaluation's trial data.
+
+    Recorded episodes in the dataset are preserved (marked as from a reset/deleted evaluation). Refused with 409
+    ``trial_running`` while a trial is in progress.
+    """
+    if runner.running_trial(evaluation_id) is not None:
+        raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
+    draft = await EvaluationDraftService(session).run_again(project_id, evaluation_id, clear_clone_of=True)
+    await service.delete_evaluation(project_id, evaluation_id)
+    return draft
+
+
 @evaluations.post("/{evaluation_id}/models/{model_id}/skip", responses={404: _ERROR, 409: _ERROR})
 async def skip_model(project_id: UUID, evaluation_id: UUID, model_id: UUID, runner: EvaluationRunnerDep) -> Evaluation:
     """Skip a model's pending trials (its export would not load): they become ``skipped`` and never run."""

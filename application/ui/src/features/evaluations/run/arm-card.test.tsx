@@ -62,15 +62,31 @@ const render = (
     return { ...view, publish };
 };
 
-const startButton = () => screen.findByRole('button', { name: /^Start trial/ });
+const startButton = () => screen.findByRole('button', { name: /^(Move & start|Start) trial/ });
+const expandLeader = async () => {
+    const card = await screen.findByTestId('arm-card');
+    const toggle = within(card).queryByRole('button', { name: /Manual control/ });
+    if (toggle && toggle.getAttribute('aria-expanded') === 'false') {
+        await userEvent.click(toggle);
+    }
+    return card;
+};
+const expandPose = async () => {
+    const pose = await screen.findByTestId('pose-step');
+    const toggle = within(pose).queryByRole('button', { name: /Start pose/ });
+    if (toggle && toggle.getAttribute('aria-expanded') === 'false') {
+        await userEvent.click(toggle);
+    }
+    return pose;
+};
 
 describe('Real arm between trials', () => {
     it('lists the six arm joints by name, largest first, and the gripper never drives the number', async () => {
         const view = render();
         view.publish();
 
-        const card = await screen.findByTestId('arm-card');
-        expect(within(card).getByText('Match the leader to the arm')).toBeInTheDocument();
+        const card = await expandLeader();
+        expect(within(card).getByText('Manual control (Leader)')).toBeInTheDocument();
         expect(within(card).getByTestId('arm-number')).toHaveTextContent('14°');
         const joints = within(card).getAllByRole('listitem');
         expect(joints.map((joint) => joint.querySelector('b')?.textContent)).toEqual([
@@ -96,7 +112,7 @@ describe('Real arm between trials', () => {
         const card = await screen.findByTestId('arm-card');
         expect(within(card).getByText('No joint readings')).toBeInTheDocument();
         expect(within(card).getByTestId('arm-number')).toHaveTextContent('—');
-        expect(screen.queryByRole('button', { name: 'Take over now…' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /Take over with leader/ })).not.toBeInTheDocument();
         await userEvent.click(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ }));
         expect(await startButton()).toBeDisabled();
         await userEvent.click(within(card).getByRole('button', { name: /Reconnect/ }));
@@ -104,36 +120,36 @@ describe('Real arm between trials', () => {
 
         // Fresh again, then nothing for a second: stale.
         view.publish();
-        expect(await screen.findByText('Match the leader to the arm')).toBeInTheDocument();
+        expect(await screen.findByText('Manual control (Leader)')).toBeInTheDocument();
         expect(await screen.findByText('No joint readings', {}, { timeout: 2500 })).toBeInTheDocument();
     });
 
-    it('says Start pose · Not measured without a saved pose, while Match the leader still shows', async () => {
+    it('says Start pose · Not measured without a saved pose, while Manual control still shows', async () => {
         const view = render(null);
         view.publish();
 
-        expect(await screen.findByText('Match the leader to the arm')).toBeInTheDocument();
+        expect(await screen.findByText('Manual control (Leader)')).toBeInTheDocument();
         expect(screen.getByTestId('pose-step')).toHaveTextContent('Start pose · Not measured');
     });
 
-    it('warns about the start pose without gating Start, and R never certifies the pose', async () => {
+    it('auto-resets arm on Start when off start pose, and allows skipping reset via Start from current pose', async () => {
         const view = render(START, { type: 'teleop', hz: 30, grace_s: 3 } as never);
         view.publish({}, {});
 
-        const pose = await screen.findByTestId('pose-step');
-        expect(pose).toHaveTextContent('Move to start pose');
+        const pose = await expandPose();
+        expect(pose).toHaveTextContent('Auto-resets · 6° (Shoulder)');
         expect(within(pose).getByTestId('arm-number')).toHaveTextContent('6°');
-        expect(screen.getAllByText('Leader in control').length).toBeGreaterThan(0);
+        expect(screen.getAllByText(/Leader/).length).toBeGreaterThan(0);
 
         await userEvent.keyboard('r');
         expect(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ })).toBeChecked();
-        expect(screen.getByTestId('pose-step')).toHaveTextContent('Move to start pose');
         await waitFor(async () => expect(await startButton()).toBeEnabled());
-        expect(screen.getByTestId('start-note')).toHaveTextContent('Starts 6° from the start pose · recorded');
+        expect(screen.getByTestId('start-note')).toHaveTextContent('Moves arm to start pose (6°), then starts');
 
-        await userEvent.click(await startButton());
+        // Start from current pose escape hatch starts directly without calling reset-scene.
+        await userEvent.click(screen.getByRole('button', { name: /Start from current pose/ }));
         await waitFor(() => expect(view.requests.find(({ path }) => path === 'start 0')).toBeDefined());
-        // Start asks for nothing about the pose: the server measures it.
+        expect(view.requests.find(({ path }) => path === 'reset 0')).toBeUndefined();
         expect(view.requests.find(({ path }) => path === 'start 0')?.body).toEqual({
             session_id: 'session-1',
             attempt: 0,
@@ -142,10 +158,11 @@ describe('Real arm between trials', () => {
         });
     });
 
-    it('names the jump before Take over now, and Cancel (or Space on it) sends nothing', async () => {
+    it('names the jump before Take over with leader, and Cancel (or Space on it) sends nothing', async () => {
         const view = render();
         view.publish();
-        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        await expandLeader();
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over with leader…' }));
 
         const dialog = await screen.findByRole('alertdialog');
         expect(dialog).toHaveTextContent('The arm jumps up to 14° (shoulder)');
@@ -155,7 +172,7 @@ describe('Real arm between trials', () => {
         expect(view.session.sent.some(({ command }) => command === 'set_control')).toBe(false);
         expect(view.requests.some(({ path }) => path.startsWith('start'))).toBe(false);
 
-        await userEvent.click(screen.getByRole('button', { name: 'Take over now…' }));
+        await userEvent.click(screen.getByRole('button', { name: 'Take over with leader…' }));
         await userEvent.click(
             within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Take over' })
         );
@@ -167,10 +184,11 @@ describe('Real arm between trials', () => {
         });
     });
 
-    it('keeps the jump live in Take over now…, and asks again when it grows past what was shown', async () => {
+    it('keeps the jump live in Take over with leader…, and asks again when it grows past what was shown', async () => {
         const view = render();
         view.publish({}, { shoulder_lift: 4 });
-        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        await expandLeader();
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over with leader…' }));
         const dialog = await screen.findByRole('alertdialog');
         expect(dialog).toHaveTextContent('The arm jumps up to 4° (shoulder)');
 
@@ -203,7 +221,8 @@ describe('Real arm between trials', () => {
                 : defaultAck(command)
         );
         view.publish({}, { shoulder_lift: 4 });
-        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        await expandLeader();
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over with leader…' }));
         const dialog = await screen.findByRole('alertdialog');
         await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
 
@@ -222,7 +241,8 @@ describe('Real arm between trials', () => {
     it('sends the bound on screen at the click: opened at 25°, the leader at 4°, confirmed at 4°', async () => {
         const view = render();
         view.publish({}, { shoulder_lift: 25 });
-        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        await expandLeader();
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over with leader…' }));
         const dialog = await screen.findByRole('alertdialog');
         expect(dialog).toHaveTextContent('The arm jumps up to 25° (shoulder)');
 
@@ -237,7 +257,8 @@ describe('Real arm between trials', () => {
     it('refuses Take over while the readings are stale, and asks again when the follower changes', async () => {
         const view = render();
         view.publish({}, { shoulder_lift: 4 });
-        await userEvent.click(await screen.findByRole('button', { name: 'Take over now…' }));
+        await expandLeader();
+        await userEvent.click(await screen.findByRole('button', { name: 'Take over with leader…' }));
         const dialog = await screen.findByRole('alertdialog');
 
         view.publish({ state_age_s: 2 }, { shoulder_lift: 4 });
@@ -269,7 +290,7 @@ describe('Real arm between trials', () => {
         const card = await screen.findByTestId('arm-card');
         expect(card).toHaveTextContent('No leader');
         expect(screen.queryByText('No joint readings')).not.toBeInTheDocument();
-        expect(screen.queryByRole('button', { name: 'Take over now…' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /Take over with leader/ })).not.toBeInTheDocument();
         await userEvent.click(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ }));
         await waitFor(async () => expect(await startButton()).toBeEnabled());
         expect(view.session.sent.some(({ command }) => command === 'take_over_when_aligned')).toBe(false);
@@ -279,10 +300,9 @@ describe('Real arm between trials', () => {
         const view = render();
         view.publish({ alignment: { ...getMockedObservation().alignment, fresh: false } as never });
 
-        const card = await screen.findByTestId('arm-card');
-        expect(card).toHaveTextContent('No leader reading');
+        const card = await expandLeader();
+        expect(card).toHaveTextContent('No reading');
         expect(within(card).getByRole('button', { name: /Reconnect/ })).toBeInTheDocument();
-        expect(screen.getByRole('button', { name: 'Reset arm to start pose…' })).toBeEnabled();
         await userEvent.click(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ }));
         await waitFor(async () => expect(await startButton()).toBeEnabled());
     });
@@ -319,7 +339,7 @@ describe('Real arm between trials', () => {
         });
         act(() => view.session.observations.publish(observation));
 
-        const card = await screen.findByTestId('arm-card');
+        const card = await expandLeader();
         expect(
             within(card)
                 .getAllByRole('listitem')
@@ -388,7 +408,7 @@ describe('Real arm between trials', () => {
             )
         );
 
-        const card = await screen.findByTestId('arm-card');
+        const card = await expandLeader();
         const read = (label: string) =>
             within(within(card).getByRole('list', { name: label }))
                 .getAllByRole('listitem')
@@ -420,18 +440,16 @@ describe('Real arm between trials', () => {
         expect(await startButton()).toBeDisabled();
     });
 
-    it('asks confirmation and automatically resets a real arm to the scene start pose without leader takeover', async () => {
+    it('automatically moves a real arm to start pose and starts trial on one Start click without leader takeover', async () => {
         const view = render();
         view.publish();
 
         const pose = await screen.findByTestId('pose-step');
-        expect(pose).toHaveTextContent('Move to start pose');
-        await userEvent.click(within(pose).getByRole('button', { name: 'Reset arm to start pose…' }));
+        expect(pose).toHaveTextContent('Auto-resets · 6° (Shoulder)');
+        await userEvent.click(screen.getByRole('checkbox', { name: /Scene 1 matches photo/ }));
+        await waitFor(async () => expect(await startButton()).toBeEnabled());
 
-        const dialog = await screen.findByRole('alertdialog');
-        expect(dialog).toHaveTextContent('Reset arm to start pose?');
-        expect(dialog).toHaveTextContent('up to 6°');
-        await userEvent.click(within(dialog).getByRole('button', { name: 'Move arm' }));
+        await userEvent.click(await startButton());
 
         await waitFor(() => expect(view.requests.find(({ path }) => path === 'reset 0')).toBeDefined());
         expect(view.requests.find(({ path }) => path === 'reset 0')?.body).toEqual({
@@ -439,20 +457,21 @@ describe('Real arm between trials', () => {
             arm: true,
             objects: false,
         });
+        await waitFor(() => expect(view.requests.find(({ path }) => path === 'start 0')).toBeDefined());
     });
 
     it.each([
         ['other joints on the leader', { comparable: false }],
         ['units that are not degrees', { unit: 'unknown' as const }],
-    ])("says it can't compare positions (%s), keeps Take over now…, and invents no jump", async (_, alignment) => {
+    ])("says it can't compare positions (%s), keeps Take over with leader…, and invents no jump", async (_, alignment) => {
         const view = render();
         view.publish({ alignment: { ...getMockedAlignment(LEADER), ...alignment } });
 
-        const card = await screen.findByTestId('arm-card');
-        expect(within(card).getByText('Can’t compare positions')).toBeInTheDocument();
+        const card = await expandLeader();
+        expect(card).toHaveTextContent('Not comparable');
         expect(within(card).queryByTestId('arm-number')).not.toBeInTheDocument();
         expect(card).toHaveTextContent('Base · Shoulder · Elbow · Wrist · Wrist yaw · Wrist roll');
-        await userEvent.click(within(card).getByRole('button', { name: 'Take over now…' }));
+        await userEvent.click(within(card).getByRole('button', { name: 'Take over with leader…' }));
         const dialog = await screen.findByRole('alertdialog');
         expect(dialog).toHaveTextContent('The arm jumps to the leader’s pose, however far');
         expect(dialog).not.toHaveTextContent('°');

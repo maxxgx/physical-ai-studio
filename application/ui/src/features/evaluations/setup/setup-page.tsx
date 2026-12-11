@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { Breadcrumbs, Item, Loading } from '@geti-ui/ui';
+import { Breadcrumbs, Item, Loading, Picker } from '@geti-ui/ui';
 import { Copy } from '@geti-ui/ui/icons';
+import { clsx } from 'clsx';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { v4 as uuidv4 } from 'uuid';
 
 import { $api } from '../../../api/client';
 import {
     SchemaDraftProblem,
+    SchemaEnvironmentOutput,
     SchemaEvaluation,
     SchemaModel,
     SchemaScene,
@@ -21,7 +23,7 @@ import { evaluationWhen, formatWhen } from '../format';
 import { labelKeyClash, labelNameClash } from '../run-keys';
 import { newEvaluationUrl, readDraftId, readModelIds, withDraftId } from '../urls';
 import { LabelsCard } from './labels-card';
-import { draftModel, MAX_MODELS, ModelsCard } from './models-card';
+import { draftModel, MAX_MODELS, ModelsCard, problemsFor } from './models-card';
 import { ScenesCard, useDraftScenes } from './scenes-card';
 import { SubmittedDraft } from './submitted-draft';
 import { SummaryCard } from './summary-card';
@@ -163,6 +165,51 @@ const useModelsDefaultPrompt = (body: DraftBody, models: SchemaModel[]): string 
     return task || undefined;
 };
 
+const EnvironmentCard = ({
+    body,
+    environments,
+    problems,
+    update,
+}: {
+    body: DraftBody;
+    environments: SchemaEnvironmentOutput[];
+    problems: SchemaDraftProblem[];
+    update: (change: (body: DraftBody) => DraftBody) => void;
+}) => {
+    const selected = environments.find(({ id }) => id === body.environment_id);
+    const robotProblem = problemsFor(problems, 'environment_id').find((item) => item.code !== 'no_environment');
+    const isEmpty = !body.environment_id;
+
+    return (
+        <section
+            className={clsx(classes.card, classes.envCard)}
+            data-empty={isEmpty}
+            aria-label='Environment'
+        >
+            <div className={classes.cardHead}>
+                <h3 className={classes.cardTitle}>Environment</h3>
+                <span className={classes.envBadge} data-tone={isEmpty ? 'warn' : undefined}>
+                    {selected ? 'Selected' : 'Required'}
+                </span>
+            </div>
+            <Picker
+                label='Robot'
+                width='100%'
+                placeholder='Pick a robot'
+                items={environments}
+                selectedKey={body.environment_id ?? null}
+                onSelectionChange={(key) =>
+                    key !== null && update((current) => ({ ...current, environment_id: String(key) }))
+                }
+                validationState={robotProblem ? 'invalid' : undefined}
+                errorMessage={robotProblem?.message}
+            >
+                {(environment) => <Item key={environment.id}>{environment.name}</Item>}
+            </Picker>
+        </section>
+    );
+};
+
 const DraftEditor = ({
     draft,
     draftId,
@@ -260,6 +307,7 @@ const DraftEditor = ({
     return (
         <div className={classes.grid}>
             <div className={classes.column}>
+                <EnvironmentCard body={body} environments={environments} problems={problems} update={update} />
                 <ModelsCard body={body} models={models} problems={problems} update={update} />
                 <ScenesCard
                     project_id={project_id}
@@ -275,8 +323,6 @@ const DraftEditor = ({
             </div>
             <SummaryCard
                 body={body}
-                problems={problems}
-                environments={environments}
                 models={models}
                 sceneCount={scenes.length}
                 update={update}

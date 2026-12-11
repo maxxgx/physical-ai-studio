@@ -547,6 +547,8 @@ class EvaluationService:
                 add_label_ids=[*score.add_label_ids, *(add_label_ids or [])],
                 remove_label_ids=score.remove_label_ids,
                 notes=score.notes,
+                vibe_score=score.vibe_score,
+                set_vibe_score="vibe_score" in score.model_fields_set,
                 not_interrupted=True,
                 finish_when_scored=True,
                 ended_by="time_limit" if adds_timeout else None,
@@ -599,6 +601,8 @@ class EvaluationService:
                 add_label_ids=annotation.add_label_ids,
                 remove_label_ids=annotation.remove_label_ids,
                 notes=annotation.notes,
+                vibe_score=annotation.vibe_score,
+                set_vibe_score="vibe_score" in annotation.model_fields_set,
                 ended_by="time_limit" if adds_timeout else None,
             ),
         )

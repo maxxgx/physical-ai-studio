@@ -34,6 +34,8 @@ class TrialWrite:
     add_label_ids: list[UUID] = field(default_factory=list)
     remove_label_ids: list[UUID] = field(default_factory=list)
     notes: str | None = None
+    vibe_score: int | None = None
+    set_vibe_score: bool = False
     not_interrupted: bool = False
     finish_when_scored: bool = False
     ended_by: str | None = None
@@ -101,11 +103,12 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
         values: dict[str, Any] = {
             column: getattr(fresh, column)
             for column in (c.key for c in EvaluationTrialDB.__table__.columns)
-            if column not in {"evaluation_id", "position", "notes", "revision"}
+            if column not in {"evaluation_id", "position", "notes", "vibe_score", "revision"}
         }
         values["revision"] = EvaluationTrialDB.revision + 1
         if clear_annotations:
             values["notes"] = ""
+            values["vibe_score"] = None
         try:
             revision = (
                 await self.db.execute(
@@ -171,6 +174,8 @@ class EvaluationRepository(ProjectBaseRepository[Evaluation, EvaluationDB]):
         sets: dict[str, Any] = dict(write.values)
         if write.notes is not None:
             sets["notes"] = write.notes
+        if write.set_vibe_score:
+            sets["vibe_score"] = write.vibe_score
         # Always a write, even with only labels to change: the guard holds under the write lock for the label rows.
         sets["revision"] = EvaluationTrialDB.revision + 1
         links = (

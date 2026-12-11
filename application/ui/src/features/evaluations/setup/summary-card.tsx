@@ -1,17 +1,21 @@
 import { ReactNode, useState } from 'react';
 
-import { Button, Item, Picker, Tooltip, TooltipTrigger } from '@geti-ui/ui';
+import {
+    Button,
+    Content,
+    ContextualHelp,
+    Heading,
+    Item,
+    Picker,
+    Text,
+    Tooltip,
+    TooltipTrigger,
+} from '@geti-ui/ui';
 import { Add, Remove } from '@geti-ui/ui/icons';
 
-import {
-    SchemaDraftProblem,
-    SchemaEnvironmentOutput,
-    SchemaExecutionConfig,
-    SchemaModel,
-} from '../../../api/openapi-spec';
+import { SchemaExecutionConfig, SchemaModel } from '../../../api/openapi-spec';
 import { countSceneChanges, countSwaps, distinctOrders, ORDER_LABELS, planSchedule, ScheduleOrder } from '../schedule';
 import { SlotSwatch } from '../slot-swatch';
-import { problemsFor } from './models-card';
 import { DraftBody } from './use-evaluation-draft';
 
 import classes from './setup-page.module.css';
@@ -43,8 +47,18 @@ export const changesText = (modelChanges: number, sceneChanges: number) =>
 export const durationText = (total: number, timeLimit: number | null) =>
     `about ${Math.max(1, Math.round((total * ((timeLimit ?? 60) + RESET_S)) / 60))} min`;
 
+const Help = ({ title, children }: { title: string; children: ReactNode }) => (
+    <ContextualHelp variant='info'>
+        <Heading>{title}</Heading>
+        <Content>
+            <Text>{children}</Text>
+        </Content>
+    </ContextualHelp>
+);
+
 const Stepper = ({
     label,
+    help,
     value,
     text,
     onChange,
@@ -53,6 +67,7 @@ const Stepper = ({
     step = 1,
 }: {
     label: string;
+    help?: { title: string; body: ReactNode };
     value: number;
     text: string;
     onChange: (value: number) => void;
@@ -61,15 +76,18 @@ const Stepper = ({
     step?: number;
 }) => (
     <div>
-        <span className={classes.fieldLabel} id={`${label}-label`}>
-            {label}
-        </span>
+        <div className={classes.fieldHead}>
+            <span className={classes.fieldLabel} id={`${label}-label`}>
+                {label}
+            </span>
+            {help && <Help title={help.title}>{help.body}</Help>}
+        </div>
         <div className={classes.stepper} role='group' aria-labelledby={`${label}-label`}>
             <button
                 type='button'
                 aria-label={`Less ${label.toLowerCase()}`}
                 disabled={value <= min}
-                onClick={() => onChange(Math.max(min, value - step))}
+                onClick={() => onChange(Math.max(min, Number((value - step).toFixed(4))))}
             >
                 <Remove width={14} height={14} />
             </button>
@@ -78,7 +96,7 @@ const Stepper = ({
                 type='button'
                 aria-label={`More ${label.toLowerCase()}`}
                 disabled={value >= max}
-                onClick={() => onChange(Math.min(max, value + step))}
+                onClick={() => onChange(Math.min(max, Number((value + step).toFixed(4))))}
             >
                 <Add width={14} height={14} />
             </button>
@@ -152,8 +170,6 @@ const DEVICES = [
 
 export const SummaryCard = ({
     body,
-    problems,
-    environments,
     models,
     sceneCount,
     update,
@@ -164,8 +180,6 @@ export const SummaryCard = ({
     runSettings,
 }: {
     body: DraftBody;
-    problems: SchemaDraftProblem[];
-    environments: SchemaEnvironmentOutput[];
     models: SchemaModel[];
     sceneCount: number;
     update: (change: (body: DraftBody) => DraftBody) => void;
@@ -192,6 +206,8 @@ export const SummaryCard = ({
     const mode: SchemaExecutionConfig['mode'] = execution.mode ?? 'sync';
     const horizon = execution.execution_horizon ?? 25;
     const guidance = execution.max_guidance_weight ?? 5;
+    const requestThreshold = execution.request_threshold ?? 0.5;
+    const initialLatency = execution.initial_latency_s ?? null;
     const updateExecution = (change: Partial<SchemaExecutionConfig>) =>
         update((current) => {
             const base = current.control ?? DEFAULT_CONTROL;
@@ -203,32 +219,21 @@ export const SummaryCard = ({
                 },
             };
         });
-    const robotProblem = problemsFor(problems, 'environment_id').find((item) => item.code !== 'no_environment');
     const planFor = (candidate: ScheduleOrder) => planSchedule(sceneCount, picked.length, perScene, candidate);
     const swapsOf = (candidate: ScheduleOrder) => countSwaps(planFor(candidate).map((run) => run.modelIndex));
 
     return (
         <aside className={`${classes.card} ${classes.summary}`} aria-label='Summary'>
             <div className={classes.summaryScroll}>
-                <div>
-                    <Picker
-                        label='Robot'
-                        width='100%'
-                        placeholder='Pick a robot'
-                        items={environments}
-                        selectedKey={body.environment_id ?? null}
-                        onSelectionChange={(key) =>
-                            key !== null && update((current) => ({ ...current, environment_id: String(key) }))
-                        }
-                        validationState={robotProblem ? 'invalid' : undefined}
-                        errorMessage={robotProblem?.message}
-                    >
-                        {(environment) => <Item key={environment.id}>{environment.name}</Item>}
-                    </Picker>
-                </div>
                 <div className={classes.two}>
                     <Stepper
                         label='Trials per scene'
+                        help={{
+                            title: 'Trials per scene',
+                            body:
+                                'How many times each model runs on each scene. Total trials = models × scenes × ' +
+                                'trials per scene. More repeats tighten confidence intervals.',
+                        }}
                         value={perScene}
                         text={String(perScene)}
                         min={1}
@@ -237,6 +242,12 @@ export const SummaryCard = ({
                     />
                     <Stepper
                         label='Time limit'
+                        help={{
+                            title: 'Per-trial time limit',
+                            body:
+                                'When the clock runs out, Studio stops the model, holds the arm, saves the episode, ' +
+                                'and scores the trial as Fail with the Timeout label.',
+                        }}
                         value={timeLimit ?? 60}
                         text={`${timeLimit ?? 60} s`}
                         min={TIME_STEP_S}
@@ -247,7 +258,13 @@ export const SummaryCard = ({
                 </div>
                 {picked.length > 1 && sceneCount > 0 && (
                     <div>
-                        <span className={classes.fieldLabel}>Order</span>
+                        <div className={classes.fieldHead}>
+                            <span className={classes.fieldLabel}>Order</span>
+                            <Help title='Trial order'>
+                                Interleaving reduces drift bias between models. Reverse each scene (AB / BA) keeps model
+                                swaps low; Alternate (ABBA) swaps every trial for maximum fairness.
+                            </Help>
+                        </div>
                         <div className={classes.orders} role='radiogroup' aria-label='Order'>
                             {orders.map((candidate) => (
                                 <button
@@ -272,63 +289,182 @@ export const SummaryCard = ({
                         </span>
                     </div>
                 )}
-                <Picker
-                    label='Device'
-                    width='100%'
-                    items={device === 'mixed' ? [...DEVICES, { id: 'mixed', label: 'Mixed' }] : DEVICES}
-                    disabledKeys={['mixed']}
-                    selectedKey={device}
-                    onSelectionChange={(key) =>
-                        key !== null &&
-                        key !== 'mixed' &&
-                        update((current) => ({
-                            ...current,
-                            device: String(key),
-                            models: (current.models ?? []).map((model) => ({ ...model, device: null })),
-                        }))
-                    }
-                >
-                    {(item) => <Item key={item.id}>{item.label}</Item>}
-                </Picker>
-                <Picker
-                    label='Execution'
-                    width='100%'
-                    items={EXECUTION_MODES}
-                    selectedKey={mode}
-                    onSelectionChange={(key) =>
-                        key !== null &&
-                        updateExecution({
-                            mode: key as SchemaExecutionConfig['mode'],
-                            ...(key === 'rtc'
-                                ? {
-                                      execution_horizon: execution.execution_horizon ?? 25,
-                                      max_guidance_weight: execution.max_guidance_weight ?? 5,
-                                  }
-                                : {}),
-                        })
-                    }
-                >
-                    {(item) => <Item key={item.id}>{item.label}</Item>}
-                </Picker>
+                <div>
+                    <div className={classes.fieldHead}>
+                        <span className={classes.fieldLabel}>Device</span>
+                        <Help title='Inference device'>
+                            Hardware accelerator used to run each model. Auto selects the fastest available device
+                            (typically GPU on this machine).
+                        </Help>
+                    </div>
+                    <Picker
+                        aria-label='Device'
+                        width='100%'
+                        items={device === 'mixed' ? [...DEVICES, { id: 'mixed', label: 'Mixed' }] : DEVICES}
+                        disabledKeys={['mixed']}
+                        selectedKey={device}
+                        onSelectionChange={(key) =>
+                            key !== null &&
+                            key !== 'mixed' &&
+                            update((current) => ({
+                                ...current,
+                                device: String(key),
+                                models: (current.models ?? []).map((model) => ({ ...model, device: null })),
+                            }))
+                        }
+                    >
+                        {(item) => <Item key={item.id}>{item.label}</Item>}
+                    </Picker>
+                </div>
+                <div>
+                    <div className={classes.fieldHead}>
+                        <span className={classes.fieldLabel}>Execution</span>
+                        <Help title='Execution mode'>
+                            Synchronous waits for each new chunk before moving (may pause between chunks). Asynchronous
+                            requests the next chunk while the current one plays. Real-time chunking (RTC) infers in the
+                            background and guides the new chunk to smoothly continue the remaining queued actions.
+                        </Help>
+                    </div>
+                    <Picker
+                        aria-label='Execution'
+                        width='100%'
+                        items={EXECUTION_MODES}
+                        selectedKey={mode}
+                        onSelectionChange={(key) =>
+                            key !== null &&
+                            updateExecution({
+                                mode: key as SchemaExecutionConfig['mode'],
+                                ...(key === 'rtc'
+                                    ? {
+                                          execution_horizon: execution.execution_horizon ?? 25,
+                                          max_guidance_weight: execution.max_guidance_weight ?? 5,
+                                      }
+                                    : {}),
+                            })
+                        }
+                    >
+                        {(item) => <Item key={item.id}>{item.label}</Item>}
+                    </Picker>
+                </div>
+                {mode === 'async' && (
+                    <div className={classes.rtcBox}>
+                        <Stepper
+                            label='Request threshold'
+                            help={{
+                                title: 'Request threshold (0–1)',
+                                body:
+                                    'Requests the next chunk once this fraction of the current chunk remains in ' +
+                                    'the queue. Higher values request earlier to prevent pauses.',
+                            }}
+                            value={requestThreshold}
+                            text={requestThreshold.toFixed(2)}
+                            min={0.05}
+                            max={0.95}
+                            step={0.05}
+                            onChange={(value) => updateExecution({ request_threshold: value })}
+                        />
+                    </div>
+                )}
                 {mode === 'rtc' && (
-                    <div className={classes.two}>
-                        <Stepper
-                            label='RTC horizon'
-                            value={horizon}
-                            text={String(horizon)}
-                            min={1}
-                            max={100}
-                            onChange={(value) => updateExecution({ execution_horizon: value })}
-                        />
-                        <Stepper
-                            label='Guidance weight'
-                            value={guidance}
-                            text={String(guidance)}
-                            min={0}
-                            max={10}
-                            step={0.5}
-                            onChange={(value) => updateExecution({ max_guidance_weight: value })}
-                        />
+                    <div className={classes.rtcBox}>
+                        <div className={classes.two}>
+                            <Stepper
+                                label='RTC horizon'
+                                help={{
+                                    title: 'RTC horizon (steps)',
+                                    body:
+                                        'How many upcoming steps of the current chunk guide the start of the next ' +
+                                        'chunk (capped at half the chunk). Higher = smoother handoff; ' +
+                                        'lower = faster reaction.',
+                                }}
+                                value={horizon}
+                                text={String(horizon)}
+                                min={1}
+                                max={100}
+                                onChange={(value) => updateExecution({ execution_horizon: value })}
+                            />
+                            <Stepper
+                                label='Guidance weight'
+                                help={{
+                                    title: 'Guidance weight',
+                                    body:
+                                        'How strongly the new chunk is pulled toward the remaining queued actions ' +
+                                        'during handoff. Higher sticks closer to the old trajectory; ' +
+                                        '0 turns guidance off.',
+                                }}
+                                value={guidance}
+                                text={String(guidance)}
+                                min={0}
+                                max={10}
+                                step={0.5}
+                                onChange={(value) => updateExecution({ max_guidance_weight: value })}
+                            />
+                        </div>
+                        <div>
+                            <div className={classes.fieldHead}>
+                                <span className={classes.fieldLabel}>Initial latency</span>
+                                <Help title='Initial latency estimate (seconds)'>
+                                    Starting estimate of model inference time so RTC predicts where the arm will be when
+                                    the next chunk arrives. Auto measures it automatically during warmup. This does not
+                                    add an artificial wait before starting.
+                                </Help>
+                            </div>
+                            <div className={classes.latencyRow}>
+                                <Picker
+                                    aria-label='Initial latency mode'
+                                    width='100%'
+                                    items={[
+                                        { id: 'auto', label: 'Auto (measured)' },
+                                        { id: 'custom', label: 'Custom (seconds)' },
+                                    ]}
+                                    selectedKey={initialLatency === null ? 'auto' : 'custom'}
+                                    onSelectionChange={(key) => {
+                                        if (key === 'auto') {
+                                            updateExecution({ initial_latency_s: null });
+                                        } else if (key === 'custom') {
+                                            updateExecution({ initial_latency_s: initialLatency ?? 0.15 });
+                                        }
+                                    }}
+                                >
+                                    {(item) => <Item key={item.id}>{item.label}</Item>}
+                                </Picker>
+                                {initialLatency !== null && (
+                                    <div className={classes.stepper} role='group' aria-label='Initial latency seconds'>
+                                        <button
+                                            type='button'
+                                            aria-label='Less initial latency'
+                                            disabled={initialLatency <= 0.05}
+                                            onClick={() =>
+                                                updateExecution({
+                                                    initial_latency_s: Math.max(
+                                                        0.05,
+                                                        Number((initialLatency - 0.05).toFixed(2))
+                                                    ),
+                                                })
+                                            }
+                                        >
+                                            <Remove width={14} height={14} />
+                                        </button>
+                                        <output aria-label='Initial latency'>{`${initialLatency.toFixed(2)}s`}</output>
+                                        <button
+                                            type='button'
+                                            aria-label='More initial latency'
+                                            disabled={initialLatency >= 5}
+                                            onClick={() =>
+                                                updateExecution({
+                                                    initial_latency_s: Math.min(
+                                                        5,
+                                                        Number((initialLatency + 0.05).toFixed(2))
+                                                    ),
+                                                })
+                                            }
+                                        >
+                                            <Add width={14} height={14} />
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
                     </div>
                 )}
                 {runSettings}

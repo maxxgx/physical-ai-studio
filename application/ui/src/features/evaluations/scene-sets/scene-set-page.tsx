@@ -67,7 +67,7 @@ const withSavedSet = (returnTo: string, scene_set_id: string) => {
     return next === '' ? path : `${path}?${next}`;
 };
 
-/** The robot the session drives: picked here explicitly, and only here. */
+/** The robot the session drives: prominent bordered picker so environment selection is unmistakable. */
 const RobotPill = () => {
     const { project_id } = useProjectId();
     const { environmentId, setEnvironmentId } = useWorkspaceRobot();
@@ -76,11 +76,12 @@ const RobotPill = () => {
         params: { path: { project_id } },
     });
     return (
-        <span className={classes.robot}>
+        <span className={classes.robot} data-empty={!environmentId}>
             <span className={classes.dot} data-state={state?.environment ? 'on' : 'off'} aria-hidden />
+            <span className={classes.robotLabel}>Environment</span>
             <Picker
                 aria-label='Robot'
-                isQuiet
+                width='size-2400'
                 placeholder='Pick a robot'
                 items={environments}
                 selectedKey={environmentId}

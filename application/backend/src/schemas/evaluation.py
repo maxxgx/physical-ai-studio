@@ -384,6 +384,8 @@ class EvaluationTrial(BaseModel):
     label_ids: list[UUID] = Field(default_factory=list)
     """The evaluation's labels this trial carries, in the evaluation's label order."""
     notes: str = ""
+    vibe_score: Annotated[int | None, Field(ge=1, le=5)] = None
+    """Optional 1-5 subjective quality ('vibe') rating."""
     aborts: int = 0
     """Attempts of this trial that were aborted (not scored) and run again."""
     attempt: int = 0
@@ -584,6 +586,9 @@ class TrialScore(BaseModel):
     add_label_ids: list[UUID] = Field(default_factory=list, description="Labels to put on (with no ``label_ids``)")
     remove_label_ids: list[UUID] = Field(default_factory=list, description="Labels to take off (with no ``label_ids``)")
     notes: Annotated[str | None, Field(max_length=5000)] = Field(None, description="Left out, the note is kept")
+    vibe_score: Annotated[int | None, Field(ge=1, le=5)] = Field(
+        None, description="Optional 1-5 vibe rating; omitted keeps existing, explicit null clears when sent"
+    )
 
     @model_validator(mode="after")
     def _one_way_to_set_labels(self) -> TrialScore:
@@ -626,6 +631,9 @@ class TrialAnnotation(BaseModel):
     add_label_ids: list[UUID] = Field(default_factory=list)
     remove_label_ids: list[UUID] = Field(default_factory=list)
     notes: Annotated[str | None, Field(max_length=5000)] = None
+    vibe_score: Annotated[int | None, Field(ge=1, le=5)] = Field(
+        None, description="Optional 1-5 vibe rating; omitted keeps existing, explicit null clears when sent"
+    )
 
 
 class SuccessStats(BaseModel):

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import {
     ActionButton,
@@ -13,21 +13,25 @@ import {
     Heading,
     Icon,
     Item,
+    Loading,
     Menu,
     MenuTrigger,
+    Picker,
     Text,
 } from '@geti-ui/ui';
-import { Checkmark, Close, Datasets, InfoOutline, MoreMenu, Refresh } from '@geti-ui/ui/icons';
+import { Checkmark, Close, Copy, Datasets, InfoOutline, MoreMenu } from '@geti-ui/ui/icons';
 import { clsx } from 'clsx';
 import { useNavigate } from 'react-router';
 
 import { $api, fetchClient } from '../../../api/client';
 import { SchemaEvaluation, SchemaEvaluationTrial, SchemaModelResult } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
+import { EpisodeViewer } from '../../../routes/datasets/episode-viewer';
 import { modelsUrl } from '../../models/urls';
 import { useProjectId } from '../../projects/use-project';
 import { evaluationInvalidates, scenePhotoUrl, useEvaluationResults } from '../api';
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
+import { LabelTag } from '../label-chip';
 import { jointName } from '../run/arm-card';
 import { isInterrupted, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from '../run/run-model';
 import { ORDER_LABELS } from '../schedule';
@@ -41,6 +45,7 @@ import { newEvaluationUrl } from '../urls';
 import classes from './results-view.module.css';
 
 const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
+const RESET_TO_DRAFT = `${EVALUATION}/reset-to-draft`;
 
 /** How often, and how many times, a missing trial still is asked for again before it reads "No preview". */
 export const THUMBNAIL_RETRY = { ms: 5000, times: 24 };
@@ -139,29 +144,103 @@ export const TrialStill = ({
     );
 };
 
-/** One trial: its still, result, labels, note and how far from the start pose it started. Read only unless editable. */
+/** Embedded dataset EpisodeViewer for one trial when its recorded episode is available; falls back to TrialStill. */
+const TrialEpisodePlayer = ({
+    evaluation,
+    trial,
+}: {
+    evaluation: SchemaEvaluation;
+    trial: SchemaEvaluationTrial;
+}) => {
+    const { project_id } = useProjectId();
+    const datasetId = evaluation.dataset_id ?? null;
+    const episodeIndex = trial.episode_index ?? null;
+    const hasRecording = datasetId !== null && episodeIndex !== null;
+
+    const { data: dataset } = $api.useQuery(
+        'get',
+        '/api/dataset/{dataset_id}',
+        { params: { path: { dataset_id: datasetId ?? '' } } },
+        { enabled: hasRecording }
+    );
+    const environmentId = dataset?.environment_id ?? evaluation.environment_id ?? null;
+    const { data: environment } = $api.useQuery(
+        'get',
+        '/api/projects/{project_id}/environments/{environment_id}',
+        { params: { path: { project_id, environment_id: environmentId ?? '' } } },
+        { enabled: hasRecording && environmentId !== null }
+    );
+    const {
+        data: episode,
+        isPending,
+        isError,
+    } = $api.useQuery(
+        'get',
+        '/api/dataset/{dataset_id}/episodes/{episode_index}',
+        { params: { path: { dataset_id: datasetId ?? '', episode_index: episodeIndex ?? 0 } } },
+        { enabled: hasRecording, retry: false }
+    );
+
+    if (!hasRecording || isError) {
+        return <TrialStill evaluation={evaluation} trial={trial} size='large' />;
+    }
+    if (isPending || !episode || !dataset || !environment) {
+        return (
+            <div className={classes.playerPane} style={{ alignItems: 'center', justifyContent: 'center' }}>
+                <Loading mode='inline' />
+            </div>
+        );
+    }
+    return (
+        <div className={classes.playerPane} data-testid='trial-episode-player'>
+            <EpisodeViewer
+                key={`${dataset.id}:${episode.episode_index}`}
+                episode={episode}
+                dataset={dataset}
+                environment={environment}
+            />
+        </div>
+    );
+};
+
+/** One trial: embedded EpisodeViewer + evaluation context (model, scene, result, vibe, labels, note, start offset). */
 const TrialSheet = ({
     evaluation,
     trial,
+    onStep,
+    hasPrev,
+    hasNext,
     onEdit,
     close,
 }: {
     evaluation: SchemaEvaluation;
     trial: SchemaEvaluationTrial;
+    onStep: (delta: -1 | 1) => void;
+    hasPrev: boolean;
+    hasNext: boolean;
     onEdit: () => void;
     close: () => void;
 }) => {
+    const { project_id } = useProjectId();
     const scene = trialScene(evaluation, trial);
     const labels = evaluation.labels.filter((label) => (trial.label_ids ?? []).includes(label.id));
     const seconds = trialSeconds(trial);
     const offset = trial.start_pose_offset;
+    const episodeHref =
+        evaluation.dataset_id && trial.episode_index != null
+            ? paths.project.datasets.recordingEpisode({
+                  project_id,
+                  dataset_id: evaluation.dataset_id,
+                  episode_index: String(trial.episode_index),
+              })
+            : null;
     return (
-        <Dialog size='M'>
+        <Dialog size='L'>
             <Heading>Trial {trialNumber(trial.index)}</Heading>
             <Divider />
             <Content>
                 <div className={classes.sheet}>
-                    <TrialStill evaluation={evaluation} trial={trial} size='large' />
+                    <TrialEpisodePlayer evaluation={evaluation} trial={trial} />
                     <dl className={classes.facts}>
                         <dt>Model</dt>
                         <dd>
@@ -176,8 +255,20 @@ const TrialSheet = ({
                             {trial.status === 'scored' && (trial.aborts ?? 0) > 0 ? ' · Restarted' : ''}
                             {seconds !== null ? ` · ${formatDuration(seconds)}` : ''}
                         </dd>
+                        <dt>Vibe</dt>
+                        <dd>
+                            {trial.vibe_score != null ? (
+                                <span className={classes.vibePill}>{trial.vibe_score}/5</span>
+                            ) : (
+                                '—'
+                            )}
+                        </dd>
                         <dt>Labels</dt>
-                        <dd>{labels.length ? labels.map(({ name }) => name).join(', ') : '—'}</dd>
+                        <dd>
+                            {labels.length
+                                ? labels.map((label) => <LabelTag key={label.id} label={label} />)
+                                : '—'}
+                        </dd>
                         <dt>Note</dt>
                         <dd>{trial.notes || '—'}</dd>
                         <dt>Start</dt>
@@ -186,13 +277,34 @@ const TrialSheet = ({
                                 ? `${Math.round(offset.max)}° from the start pose · ${jointName(offset.worst)}`
                                 : 'Start pose · Not measured'}
                         </dd>
+                        <dt>Episode</dt>
+                        <dd>
+                            {episodeHref && trial.episode_index != null ? (
+                                <a href={episodeHref} className={classes.epLink}>
+                                    Open Episode {trial.episode_index + 1} in Datasets ↗
+                                </a>
+                            ) : (
+                                'No recording'
+                            )}
+                        </dd>
                     </dl>
                 </div>
             </Content>
             <ButtonGroup>
+                <Button variant='secondary' isQuiet isDisabled={!hasPrev} onPress={() => onStep(-1)}>
+                    ← Prev
+                </Button>
+                <Button variant='secondary' isQuiet isDisabled={!hasNext} onPress={() => onStep(1)}>
+                    Next →
+                </Button>
                 <Button variant='secondary' onPress={close}>
                     Close
                 </Button>
+                {episodeHref && (
+                    <Button variant='secondary' href={episodeHref}>
+                        Open in Datasets
+                    </Button>
+                )}
                 {trial.editable && (
                     <Button variant='accent' onPress={onEdit}>
                         Edit
@@ -241,101 +353,305 @@ const RunSettings = ({ evaluation, robot }: { evaluation: SchemaEvaluation; robo
     );
 };
 
-/** Models × scenes: each scene's photo above its column, each cell the model's trials there. */
+type ModelRankBy = 'success' | 'vibe' | 'time' | 'slot';
+
+const avgNumber = (values: number[]) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : null);
+
+/** Models × scenes: rankable & filterable, each scene's photo above its column, each cell the model's trials there. */
 const Grid = ({
     evaluation,
     results,
+    rankBy,
+    onRankBy,
+    modelSearch,
+    onModelSearch,
+    unseenOnly,
+    onUnseenOnly,
+    selectedModelId,
+    onSelectModel,
+    visibleModelIds,
     onOpen,
 }: {
     evaluation: SchemaEvaluation;
     results: SchemaModelResult[];
+    rankBy: ModelRankBy;
+    onRankBy: (value: ModelRankBy) => void;
+    modelSearch: string;
+    onModelSearch: (value: string) => void;
+    unseenOnly: boolean;
+    onUnseenOnly: (value: boolean) => void;
+    selectedModelId: string | null;
+    onSelectModel: (modelId: string | null) => void;
+    visibleModelIds: string[];
     onOpen: (trial: SchemaEvaluationTrial) => void;
 }) => {
     const { project_id } = useProjectId();
     const trials = evaluation.trials ?? [];
+    const byId = new Map(evaluation.models.map((m) => [m.model_id, m]));
+    const rows = visibleModelIds
+        .map((id) => byId.get(id))
+        .filter((m): m is SchemaEvaluation['models'][number] => m !== undefined);
+
     return (
-        <table className={classes.grid} aria-label='Results'>
-            <thead>
-                <tr>
-                    <th />
-                    {evaluation.scenes.map((scene, index) => (
-                        <th key={scene.id} className={classes.sceneHead}>
-                            {scene.photo ? (
-                                <img src={scenePhotoUrl(project_id, scene.photo)} alt='' />
-                            ) : (
-                                <span className={classes.noPhoto} />
-                            )}
-                            <b>Scene {index + 1}</b>
-                            <span>{scene.name}</span>
-                        </th>
-                    ))}
-                    <th className={classes.scoreHead}>Success</th>
-                </tr>
-            </thead>
-            <tbody>
-                {evaluation.models.map((model) => {
-                    const own = trials.filter((trial) => trial.model_id === model.model_id);
-                    const trained = results.find((result) => result.model_id === model.model_id)?.trained_on_set;
-                    return (
-                        <tr key={model.model_id}>
-                            <th className={classes.modelHead}>
-                                <span className={classes.modelName}>
-                                    <SlotSwatch slot={slotOf(evaluation, model.model_id)} />
-                                    {model.name}
-                                </span>
-                                <span className={classes.muted}>{formatText(model)}</span>
-                                {trained && (
-                                    <span className={classes.tag} title='Trained on recordings of this scene set'>
-                                        Trained on this set
-                                    </span>
+        <>
+            {evaluation.models.length > 1 && (
+                <div className={classes.filterBar}>
+                    <Picker
+                        aria-label='Rank models by'
+                        width='size-2400'
+                        selectedKey={rankBy}
+                        onSelectionChange={(key) => key !== null && onRankBy(key as ModelRankBy)}
+                        items={[
+                            { id: 'success', label: 'Rank: Success rate' },
+                            { id: 'vibe', label: 'Rank: Avg vibe' },
+                            { id: 'time', label: 'Rank: Avg time' },
+                            { id: 'slot', label: 'Order: Pick order' },
+                        ]}
+                    >
+                        {(item) => <Item key={item.id}>{item.label}</Item>}
+                    </Picker>
+                    <input
+                        type='search'
+                        className={classes.filterInput}
+                        placeholder='Filter models…'
+                        aria-label='Filter models'
+                        value={modelSearch}
+                        onChange={(event) => onModelSearch(event.target.value)}
+                    />
+                    <button
+                        type='button'
+                        className={classes.filterChip}
+                        aria-pressed={unseenOnly}
+                        onClick={() => onUnseenOnly(!unseenOnly)}
+                    >
+                        Unseen set only
+                    </button>
+                    {selectedModelId && (
+                        <button
+                            type='button'
+                            className={classes.filterChip}
+                            aria-pressed
+                            onClick={() => onSelectModel(null)}
+                        >
+                            Clear model filter ✕
+                        </button>
+                    )}
+                </div>
+            )}
+            <table className={classes.grid} aria-label='Results'>
+                <thead>
+                    <tr>
+                        {evaluation.models.length > 1 && <th>#</th>}
+                        <th />
+                        {evaluation.scenes.map((scene, index) => (
+                            <th key={scene.id} className={classes.sceneHead}>
+                                {scene.photo ? (
+                                    <img src={scenePhotoUrl(project_id, scene.photo)} alt='' />
+                                ) : (
+                                    <span className={classes.noPhoto} />
                                 )}
+                                <b>Scene {index + 1}</b>
+                                <span>{scene.name}</span>
                             </th>
-                            {evaluation.scenes.map((scene) => {
-                                const here = own.filter((trial) => trial.scene_id === scene.id);
-                                const scored = here.filter((trial) => trial.status === 'scored');
-                                if (here.length === 1) {
-                                    const [trial] = here;
-                                    const seconds = trialSeconds(trial);
-                                    return (
-                                        <td key={scene.id}>
-                                            <button
-                                                type='button'
-                                                className={classes.cell}
-                                                onClick={() => onOpen(trial)}
-                                            >
-                                                <ResultMark trial={trial} />
-                                                {trial.status === 'scored'
-                                                    ? isTimeout(evaluation, trial)
-                                                        ? 'Timeout'
-                                                        : seconds !== null
-                                                          ? formatDuration(seconds)
-                                                          : ''
-                                                    : resultText(trial)}
-                                            </button>
-                                        </td>
-                                    );
-                                }
-                                return (
-                                    <td key={scene.id}>
-                                        <span className={classes.cell}>
-                                            {here.map((trial) => (
+                        ))}
+                        <th className={classes.scoreHead}>Success</th>
+                        <th className={classes.scoreHead}>Vibe</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows.map((model, rankIndex) => {
+                        const own = trials.filter((trial) => trial.model_id === model.model_id);
+                        const vibes = own
+                            .map((t) => t.vibe_score)
+                            .filter((v): v is number => typeof v === 'number');
+                        const avgVibe = avgNumber(vibes);
+                        const trained = results.find((result) => result.model_id === model.model_id)?.trained_on_set;
+                        const isSelected = selectedModelId === model.model_id;
+                        return (
+                            <tr key={model.model_id} className={isSelected ? classes.rowSelected : undefined}>
+                                {evaluation.models.length > 1 && (
+                                    <td>
+                                        <span className={classes.rankBadge} data-rank={rankIndex + 1}>
+                                            #{rankIndex + 1}
+                                        </span>
+                                    </td>
+                                )}
+                                <th
+                                    className={classes.modelHead}
+                                    style={{ cursor: 'pointer' }}
+                                    onClick={() => onSelectModel(isSelected ? null : model.model_id)}
+                                    title='Click to filter trials by this model'
+                                >
+                                    <span className={classes.modelName}>
+                                        <SlotSwatch slot={slotOf(evaluation, model.model_id)} />
+                                        {model.name}
+                                    </span>
+                                    <span className={classes.muted}>{formatText(model)}</span>
+                                    {trained && (
+                                        <span className={classes.tag} title='Trained on recordings of this scene set'>
+                                            Trained on this set
+                                        </span>
+                                    )}
+                                </th>
+                                {evaluation.scenes.map((scene) => {
+                                    const here = own.filter((trial) => trial.scene_id === scene.id);
+                                    const scored = here.filter((trial) => trial.status === 'scored');
+                                    if (here.length === 1) {
+                                        const [trial] = here;
+                                        const seconds = trialSeconds(trial);
+                                        return (
+                                            <td key={scene.id}>
                                                 <button
-                                                    key={trial.index}
                                                     type='button'
-                                                    className={classes.markButton}
-                                                    aria-label={`Trial ${trialNumber(trial.index)}`}
+                                                    className={classes.cell}
                                                     onClick={() => onOpen(trial)}
                                                 >
                                                     <ResultMark trial={trial} />
+                                                    {trial.status === 'scored'
+                                                        ? isTimeout(evaluation, trial)
+                                                            ? 'Timeout'
+                                                            : seconds !== null
+                                                              ? formatDuration(seconds)
+                                                              : ''
+                                                        : resultText(trial)}
                                                 </button>
-                                            ))}
-                                            {fraction(scored)}
-                                        </span>
-                                    </td>
-                                );
-                            })}
+                                            </td>
+                                        );
+                                    }
+                                    return (
+                                        <td key={scene.id}>
+                                            <span className={classes.cell}>
+                                                {here.map((trial) => (
+                                                    <button
+                                                        key={trial.index}
+                                                        type='button'
+                                                        className={classes.markButton}
+                                                        aria-label={`Trial ${trialNumber(trial.index)}`}
+                                                        onClick={() => onOpen(trial)}
+                                                    >
+                                                        <ResultMark trial={trial} />
+                                                    </button>
+                                                ))}
+                                                {fraction(scored)}
+                                            </span>
+                                        </td>
+                                    );
+                                })}
+                                <td>
+                                    <ModelScore trials={own} finishedEarly={!!evaluation.finished_early} />
+                                </td>
+                                <td>
+                                    {avgVibe !== null ? (
+                                        <span className={classes.vibePill}>{avgVibe.toFixed(1)}</span>
+                                    ) : (
+                                        <span className={classes.muted}>—</span>
+                                    )}
+                                </td>
+                            </tr>
+                        );
+                    })}
+                </tbody>
+            </table>
+        </>
+    );
+};
+
+const Trials = ({
+    evaluation,
+    trials,
+    onOpen,
+}: {
+    evaluation: SchemaEvaluation;
+    trials: SchemaEvaluationTrial[];
+    onOpen: (trial: SchemaEvaluationTrial) => void;
+}) => {
+    const { project_id } = useProjectId();
+    return (
+        <table className={classes.trials} aria-label='Trials'>
+            <thead>
+                <tr>
+                    <th>#</th>
+                    <th />
+                    <th>Model</th>
+                    <th>Scene</th>
+                    <th>Result</th>
+                    <th>Vibe</th>
+                    <th>Time</th>
+                    <th>Labels</th>
+                    <th>Note</th>
+                    <th>Episode</th>
+                </tr>
+            </thead>
+            <tbody>
+                {trials.map((trial) => {
+                    const seconds = trialSeconds(trial);
+                    const labels = evaluation.labels.filter((label) => (trial.label_ids ?? []).includes(label.id));
+                    const scene = trialScene(evaluation, trial);
+                    const episodeHref =
+                        evaluation.dataset_id && trial.episode_index != null
+                            ? paths.project.datasets.recordingEpisode({
+                                  project_id,
+                                  dataset_id: evaluation.dataset_id,
+                                  episode_index: String(trial.episode_index),
+                              })
+                            : null;
+                    return (
+                        <tr
+                            key={trial.index}
+                            onClick={() => onOpen(trial)}
+                            data-testid={`trial-${trialNumber(trial.index)}`}
+                        >
+                            <td className={classes.muted}>{trialNumber(trial.index)}</td>
                             <td>
-                                <ModelScore trials={own} finishedEarly={!!evaluation.finished_early} />
+                                <TrialStill evaluation={evaluation} trial={trial} />
+                            </td>
+                            <td>
+                                <span className={classes.modelName}>
+                                    <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />
+                                    {trialModel(evaluation, trial)?.name}
+                                </span>
+                            </td>
+                            <td>{`Scene ${sceneNumber(evaluation, trial.scene_id)} · ${scene?.name ?? ''}`}</td>
+                            <td>
+                                <span
+                                    className={clsx(
+                                        classes.result,
+                                        trial.status === 'scored' &&
+                                            (trial.result === 'success' ? classes.okText : classes.failText)
+                                    )}
+                                >
+                                    {resultText(trial)}
+                                </span>
+                                {trial.status === 'scored' && (trial.aborts ?? 0) > 0 && (
+                                    <span className={classes.tag}>Restarted</span>
+                                )}
+                            </td>
+                            <td>
+                                {trial.vibe_score != null ? (
+                                    <span className={classes.vibePill}>{trial.vibe_score}/5</span>
+                                ) : (
+                                    <span className={classes.muted}>—</span>
+                                )}
+                            </td>
+                            <td className={classes.muted}>{seconds !== null ? formatDuration(seconds) : '—'}</td>
+                            <td>
+                                {labels.length
+                                    ? labels.map((label) => <LabelTag key={label.id} label={label} />)
+                                    : '—'}
+                            </td>
+                            <td className={classes.note}>{trial.notes || '—'}</td>
+                            <td>
+                                {episodeHref && trial.episode_index != null ? (
+                                    <a
+                                        href={episodeHref}
+                                        className={classes.epLink}
+                                        onClick={(event) => event.stopPropagation()}
+                                    >
+                                        Ep {trial.episode_index + 1} ↗
+                                    </a>
+                                ) : (
+                                    <span className={classes.muted}>—</span>
+                                )}
                             </td>
                         </tr>
                     );
@@ -344,80 +660,6 @@ const Grid = ({
         </table>
     );
 };
-
-const Trials = ({
-    evaluation,
-    onOpen,
-}: {
-    evaluation: SchemaEvaluation;
-    onOpen: (trial: SchemaEvaluationTrial) => void;
-}) => (
-    <table className={classes.trials} aria-label='Trials'>
-        <thead>
-            <tr>
-                <th>#</th>
-                <th />
-                <th>Model</th>
-                <th>Scene</th>
-                <th>Result</th>
-                <th>Time</th>
-                <th>Labels</th>
-                <th>Note</th>
-            </tr>
-        </thead>
-        <tbody>
-            {(evaluation.trials ?? []).map((trial) => {
-                const seconds = trialSeconds(trial);
-                const labels = evaluation.labels.filter((label) => (trial.label_ids ?? []).includes(label.id));
-                const scene = trialScene(evaluation, trial);
-                return (
-                    <tr
-                        key={trial.index}
-                        onClick={() => onOpen(trial)}
-                        data-testid={`trial-${trialNumber(trial.index)}`}
-                    >
-                        <td className={classes.muted}>{trialNumber(trial.index)}</td>
-                        <td>
-                            <TrialStill evaluation={evaluation} trial={trial} />
-                        </td>
-                        <td>
-                            <span className={classes.modelName}>
-                                <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />
-                                {trialModel(evaluation, trial)?.name}
-                            </span>
-                        </td>
-                        <td>{`Scene ${sceneNumber(evaluation, trial.scene_id)} · ${scene?.name ?? ''}`}</td>
-                        <td>
-                            <span
-                                className={clsx(
-                                    classes.result,
-                                    trial.status === 'scored' &&
-                                        (trial.result === 'success' ? classes.okText : classes.failText)
-                                )}
-                            >
-                                {resultText(trial)}
-                            </span>
-                            {trial.status === 'scored' && (trial.aborts ?? 0) > 0 && (
-                                <span className={classes.tag}>Restarted</span>
-                            )}
-                        </td>
-                        <td className={classes.muted}>{seconds !== null ? formatDuration(seconds) : '—'}</td>
-                        <td>
-                            {labels.length
-                                ? labels.map(({ name }) => (
-                                      <span key={name} className={classes.chip}>
-                                          {name}
-                                      </span>
-                                  ))
-                                : '—'}
-                        </td>
-                        <td className={classes.note}>{trial.notes || '—'}</td>
-                    </tr>
-                );
-            })}
-        </tbody>
-    </table>
-);
 
 /** One evaluation's results: its own scenes and settings, the models × scenes grid, and every trial. */
 export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
@@ -431,16 +673,78 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
     const [open, setOpen] = useState<SchemaEvaluationTrial | null>(null);
     const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
     const [isDeleting, setIsDeleting] = useState(false);
+    const [isEditingSetup, setIsEditingSetup] = useState(false);
+    const [rankBy, setRankBy] = useState<ModelRankBy>('slot');
+    const [modelSearch, setModelSearch] = useState('');
+    const [unseenOnly, setUnseenOnly] = useState(false);
+    const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
+    const [trialResultFilter, setTrialResultFilter] = useState<'all' | 'success' | 'fail'>('all');
+    const [trialSceneFilter, setTrialSceneFilter] = useState<string>('all');
     const runAgain = $api.useMutation('post', `${EVALUATION}/run-again`);
+    const resetToDraft = $api.useMutation('post', RESET_TO_DRAFT, {
+        meta: { invalidates: evaluationInvalidates(project_id, evaluation_id) },
+    });
     const remove = $api.useMutation('delete', EVALUATION, {
         meta: { invalidates: evaluationInvalidates(project_id, evaluation_id) },
     });
     const robot = environments.find(({ id }) => id === evaluation.environment_id)?.name ?? 'Robot';
-    const recorded = (evaluation.trials ?? []).filter((trial) => trial.episode_index != null).length;
+    const allTrials = useMemo(() => evaluation.trials ?? [], [evaluation.trials]);
+    const recorded = allTrials.filter((trial) => trial.episode_index != null).length;
     const isUnfinished = evaluation.status !== 'finished';
+
+    const visibleModelIds = useMemo(() => {
+        const q = modelSearch.trim().toLowerCase();
+        const trainedIds = new Set(
+            (results?.models ?? []).filter((m) => m.trained_on_set).map((m) => m.model_id)
+        );
+        const scoredMeta = evaluation.models.map((model, slot) => {
+            const own = allTrials.filter((t) => t.model_id === model.model_id);
+            const scored = own.filter((t) => t.status === 'scored');
+            const successes = scored.filter((t) => t.result === 'success').length;
+            const rate = scored.length > 0 ? successes / scored.length : -1;
+            const vibes = own.map((t) => t.vibe_score).filter((v): v is number => typeof v === 'number');
+            const avgVibe = avgNumber(vibes) ?? -1;
+            const times = scored.map((t) => trialSeconds(t)).filter((s): s is number => s !== null);
+            const avgTime = avgNumber(times) ?? Number.POSITIVE_INFINITY;
+            return { model, slot, rate, avgVibe, avgTime };
+        });
+        const filtered = scoredMeta.filter(({ model }) => {
+            if (q && !model.name.toLowerCase().includes(q) && !formatText(model).toLowerCase().includes(q)) {
+                return false;
+            }
+            if (unseenOnly && trainedIds.has(model.model_id)) {
+                return false;
+            }
+            return true;
+        });
+        filtered.sort((a, b) => {
+            if (rankBy === 'success') return b.rate - a.rate || b.avgVibe - a.avgVibe || a.slot - b.slot;
+            if (rankBy === 'vibe') return b.avgVibe - a.avgVibe || b.rate - a.rate || a.slot - b.slot;
+            if (rankBy === 'time') return a.avgTime - b.avgTime || b.rate - a.rate || a.slot - b.slot;
+            return a.slot - b.slot;
+        });
+        return filtered.map(({ model }) => model.model_id);
+    }, [allTrials, evaluation.models, modelSearch, rankBy, results?.models, unseenOnly]);
+
+    const visibleTrials = useMemo(() => {
+        const visibleSet = new Set(visibleModelIds);
+        return allTrials.filter((trial) => {
+            if (!visibleSet.has(trial.model_id)) return false;
+            if (selectedModelId && trial.model_id !== selectedModelId) return false;
+            if (trialResultFilter !== 'all' && trial.result !== trialResultFilter) return false;
+            if (trialSceneFilter !== 'all' && trial.scene_id !== trialSceneFilter) return false;
+            return true;
+        });
+    }, [allTrials, selectedModelId, trialResultFilter, trialSceneFilter, visibleModelIds]);
 
     const onRunAgain = async () => {
         const draft = await runAgain.mutateAsync({ params: { path: { project_id, evaluation_id } } });
+        const state: SetupLocationState = { sceneSetChange: draft.scene_set };
+        navigate(newEvaluationUrl(project_id, { draftId: draft.id }), { state });
+    };
+    const onResetToDraft = async () => {
+        setIsEditingSetup(false);
+        const draft = await resetToDraft.mutateAsync({ params: { path: { project_id, evaluation_id } } });
         const state: SetupLocationState = { sceneSetChange: draft.scene_set };
         navigate(newEvaluationUrl(project_id, { draftId: draft.id }), { state });
     };
@@ -448,6 +752,8 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
         await remove.mutateAsync({ params: { path: { project_id, evaluation_id }, query: { recordings: 'keep' } } });
         navigate(paths.project.evaluations.index({ project_id }));
     };
+
+    const openPos = open !== null ? visibleTrials.findIndex((t) => t.index === open.index) : -1;
 
     return (
         <div className={classes.page}>
@@ -485,45 +791,113 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                     >
                         Show in lineage
                     </Button>
-                    {isUnfinished ? (
+                    <Button variant='secondary' onPress={() => void onRunAgain()}>
+                        <Icon>
+                            <Copy />
+                        </Icon>
+                        <Text>Clone &amp; edit</Text>
+                    </Button>
+                    {isUnfinished && (
                         <Button variant='accent' href={paths.project.evaluations.run({ project_id, evaluation_id })}>
                             Resume
-                        </Button>
-                    ) : (
-                        <Button variant='secondary' onPress={() => void onRunAgain()}>
-                            <Icon>
-                                <Refresh />
-                            </Icon>
-                            <Text>Run again</Text>
                         </Button>
                     )}
                     <MenuTrigger>
                         <ActionButton isQuiet aria-label='More'>
                             <MoreMenu />
                         </ActionButton>
-                        <Menu onAction={(key) => key === 'delete' && setIsDeleting(true)}>
+                        <Menu
+                            onAction={(key) => {
+                                if (key === 'clone') {
+                                    void onRunAgain();
+                                } else if (key === 'edit-setup') {
+                                    setIsEditingSetup(true);
+                                } else if (key === 'delete') {
+                                    setIsDeleting(true);
+                                }
+                            }}
+                        >
+                            <Item key='clone'>Clone &amp; edit</Item>
+                            <Item key='edit-setup'>Edit setup…</Item>
                             <Item key='delete'>Delete…</Item>
                         </Menu>
                     </MenuTrigger>
                 </div>
             </header>
             <section className={classes.card}>
-                <Grid evaluation={evaluation} results={results?.models ?? []} onOpen={setOpen} />
+                <Grid
+                    evaluation={evaluation}
+                    results={results?.models ?? []}
+                    rankBy={rankBy}
+                    onRankBy={setRankBy}
+                    modelSearch={modelSearch}
+                    onModelSearch={setModelSearch}
+                    unseenOnly={unseenOnly}
+                    onUnseenOnly={setUnseenOnly}
+                    selectedModelId={selectedModelId}
+                    onSelectModel={setSelectedModelId}
+                    visibleModelIds={visibleModelIds}
+                    onOpen={setOpen}
+                />
             </section>
-            <h2 className={classes.section}>
-                Trials <span className={classes.muted}>{evaluation.n_scored} scored</span>
-            </h2>
+            <div className={classes.trialsHead}>
+                <h2 className={classes.section}>
+                    Trials <span className={classes.muted}>{evaluation.n_scored} scored</span>
+                </h2>
+                <div className={classes.trialFilters}>
+                    <Picker
+                        aria-label='Filter trials by result'
+                        width='size-1600'
+                        selectedKey={trialResultFilter}
+                        onSelectionChange={(key) =>
+                            key !== null && setTrialResultFilter(key as 'all' | 'success' | 'fail')
+                        }
+                        items={[
+                            { id: 'all', label: 'All results' },
+                            { id: 'success', label: 'Success only' },
+                            { id: 'fail', label: 'Fail only' },
+                        ]}
+                    >
+                        {(item) => <Item key={item.id}>{item.label}</Item>}
+                    </Picker>
+                    {evaluation.scenes.length > 1 && (
+                        <Picker
+                            aria-label='Filter trials by scene'
+                            width='size-2000'
+                            selectedKey={trialSceneFilter}
+                            onSelectionChange={(key) => key !== null && setTrialSceneFilter(String(key))}
+                            items={[
+                                { id: 'all', label: 'All scenes' },
+                                ...evaluation.scenes.map((scene, idx) => ({
+                                    id: scene.id,
+                                    label: `Scene ${idx + 1} · ${scene.name}`,
+                                })),
+                            ]}
+                        >
+                            {(item) => <Item key={item.id}>{item.label}</Item>}
+                        </Picker>
+                    )}
+                </div>
+            </div>
             <section className={classes.card}>
-                <Trials evaluation={evaluation} onOpen={setOpen} />
+                <Trials evaluation={evaluation} trials={visibleTrials} onOpen={setOpen} />
             </section>
             <DialogContainer onDismiss={() => setOpen(null)}>
                 {open !== null && (
                     <TrialSheet
                         evaluation={evaluation}
-                        trial={(evaluation.trials ?? [])[open.index] ?? open}
+                        trial={allTrials[open.index] ?? open}
+                        hasPrev={openPos > 0}
+                        hasNext={openPos >= 0 && openPos < visibleTrials.length - 1}
+                        onStep={(delta) => {
+                            const next = visibleTrials[openPos + delta];
+                            if (next) {
+                                setOpen(next);
+                            }
+                        }}
                         close={() => setOpen(null)}
                         onEdit={() => {
-                            setEditing((evaluation.trials ?? [])[open.index] ?? open);
+                            setEditing(allTrials[open.index] ?? open);
                             setOpen(null);
                         }}
                     />
@@ -532,6 +906,26 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
             <DialogContainer onDismiss={() => setEditing(null)}>
                 {editing !== null && (
                     <TrialEditorDialog evaluation={evaluation} trial={editing} close={() => setEditing(null)} />
+                )}
+            </DialogContainer>
+            <DialogContainer onDismiss={() => setIsEditingSetup(false)}>
+                {isEditingSetup && (
+                    <AlertDialog
+                        title='Edit this evaluation’s setup?'
+                        variant='destructive'
+                        primaryActionLabel='Delete results & edit'
+                        secondaryActionLabel='Clone instead'
+                        cancelLabel='Cancel'
+                        onPrimaryAction={() => void onResetToDraft()}
+                        onSecondaryAction={() => {
+                            setIsEditingSetup(false);
+                            void onRunAgain();
+                        }}
+                    >
+                        {`Changing parameters deletes this evaluation’s trial results (${evaluation.n_scored} ` +
+                            `scored). Recorded episodes (${recorded}) stay in Datasets. Choose “Clone instead” to ` +
+                            'keep this evaluation intact.'}
+                    </AlertDialog>
                 )}
             </DialogContainer>
             <DialogContainer onDismiss={() => setIsDeleting(false)}>

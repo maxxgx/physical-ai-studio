@@ -2,9 +2,9 @@ from db.schema import EvaluationDB, EvaluationLabelDB, EvaluationTrialDB, SceneS
 from repositories.mappers.base_mapper_interface import IBaseMapper
 from schemas.evaluation import Evaluation, EvaluationLabel, EvaluationTrial, SceneSet, normal_label_name
 
-_ANNOTATIONS = {"index", "label_ids", "notes", "editable"}
-"""Trial fields not in its own columns (``label_ids``), written only with the labels (``notes``), or worked out on
-read (``editable``)."""
+_ANNOTATIONS = {"index", "label_ids", "notes", "vibe_score", "editable"}
+"""Trial fields not in its own columns (``label_ids``), written only with the labels (``notes``, ``vibe_score``),
+or worked out on read (``editable``)."""
 
 _TRIAL_JSON = {"start_pose_offset", "runtime"}
 """Trial fields stored as JSON."""
@@ -43,7 +43,9 @@ class EvaluationTrialMapper(IBaseMapper):
         fields = db_schema.model_dump(mode="python", exclude=_ANNOTATIONS | _TRIAL_JSON)
         fields.update(db_schema.model_dump(mode="json", include=_TRIAL_JSON))
         fields["model_id"] = str(db_schema.model_id)
-        return EvaluationTrialDB(position=db_schema.index, notes=db_schema.notes, **fields)
+        return EvaluationTrialDB(
+            position=db_schema.index, notes=db_schema.notes, vibe_score=db_schema.vibe_score, **fields
+        )
 
     @staticmethod
     def from_schema(model: EvaluationTrialDB, label_order: dict[str, int] | None = None) -> EvaluationTrial:
@@ -51,7 +53,13 @@ class EvaluationTrialMapper(IBaseMapper):
         order = label_order or {}
         label_ids = sorted((link.label_id for link in model.label_links), key=lambda i: (order.get(i, len(order)), i))
         return EvaluationTrial.model_validate(
-            {"index": model.position, "notes": model.notes, "label_ids": label_ids, **fields}
+            {
+                "index": model.position,
+                "notes": model.notes,
+                "vibe_score": model.vibe_score,
+                "label_ids": label_ids,
+                **fields,
+            }
         )
 
 

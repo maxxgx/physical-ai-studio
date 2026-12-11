@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useState } from 'react';
+import { CSSProperties, ReactNode, useEffect, useState } from 'react';
 
 import { Button, Checkbox, Icon, ProgressCircle, Text } from '@geti-ui/ui';
 import { AlertCircle, Checkmark, Close, Edit, Play, Refresh } from '@geti-ui/ui/icons';
@@ -12,6 +12,7 @@ import { useRuntimeSession } from '../../runtime-session/runtime-session-provide
 import { useRobotSimulationLaunch } from '../../simulation/robot-simulation';
 import { errorMessage } from '../api';
 import { formatDuration, trialSeconds } from '../format';
+import { LabelChip } from '../label-chip';
 import { ScoreDots } from '../score-dots';
 import { SlotSwatch } from '../slot-swatch';
 import {
@@ -97,7 +98,7 @@ export const Who = ({ evaluation, trial }: { evaluation: SchemaEvaluation; trial
 
 const Key = ({ children }: { children: ReactNode }) => <kbd className={classes.kbd}>{children}</kbd>;
 
-/** "04 saved · Success · 0:29", with Edit [E] and Note [N] while the server lets it change. */
+/** "04 saved · Success · 0:29", with Episode link, Edit [E] and Note [N] while the server lets it change. */
 export const SavedBar = ({
     evaluation,
     onEdit,
@@ -107,6 +108,7 @@ export const SavedBar = ({
     onEdit: (trial: SchemaEvaluationTrial) => void;
     onNote: (trial: SchemaEvaluationTrial) => void;
 }) => {
+    const { project_id } = useProjectId();
     const trial = latestScored(evaluation);
     if (trial === null) {
         return null;
@@ -120,6 +122,14 @@ export const SavedBar = ({
     ]
         .filter(Boolean)
         .join(' · ');
+    const episodeUrl =
+        evaluation.dataset_id && trial.episode_index != null
+            ? paths.project.datasets.recordingEpisode({
+                  project_id,
+                  dataset_id: evaluation.dataset_id,
+                  episode_index: String(trial.episode_index),
+              })
+            : null;
     return (
         <div className={classes.saved} data-testid='saved-bar'>
             <span className={clsx(classes.mark, trial.result === 'success' ? classes.ok : classes.fail)} aria-hidden>
@@ -129,6 +139,17 @@ export const SavedBar = ({
                 <b>{trialNumber(trial.index)}</b> saved · {text}
             </span>
             <span className={classes.spacer} />
+            {episodeUrl && (
+                <a
+                    href={episodeUrl}
+                    target='_blank'
+                    rel='noreferrer'
+                    className={classes.linkButton}
+                    title='Open episode in dataset viewer (new tab)'
+                >
+                    Ep {trial.episode_index! + 1} ↗
+                </a>
+            )}
             {trial.editable && (
                 <>
                     <button type='button' className={classes.linkButton} onClick={() => onEdit(trial)}>
@@ -384,6 +405,16 @@ export interface PanelProps {
     onNote: (trial: SchemaEvaluationTrial) => void;
     /** Under Start: how far from the start pose the trial will start (it warns, it doesn't gate). */
     startNote?: string | null;
+    /** Custom Start handler (e.g. auto-move real arm to start pose before starting). Defaults to ``run.startTrial``. */
+    onStartTrial?: () => void;
+    /** Escape hatch when auto-reset is pending: start from current pose without moving first. */
+    onStartFromCurrentPose?: () => void;
+    /** Whether Start will auto-move the arm to start pose before starting. */
+    willMoveToStart?: boolean;
+    /** Whether the arm is currently auto-moving to start pose as part of starting a trial. */
+    isMovingToStart?: boolean;
+    /** Cancel an in-progress auto-move before the trial starts. */
+    onCancelMoveToStart?: () => void;
     /** Shown while stopping (still stopping, ending the session, leaving once held). */
     stoppingBanner?: ReactNode;
     /** End session… (a Start left its episode open: only ending the session clears it). */
@@ -437,6 +468,44 @@ const StopButton = ({ run, busy, label }: { run: RunController; busy: boolean; l
         </button>
     );
 
+const VIBE_LEVELS: { score: number; label: string; color: string }[] = [
+    { score: 1, label: '1 · Rough', color: '#e34850' },
+    { score: 2, label: '2 · Hesitant', color: '#e68619' },
+    { score: 3, label: '3 · Okay', color: '#d8b400' },
+    { score: 4, label: '4 · Good', color: '#378ef0' },
+    { score: 5, label: '5 · Smooth', color: '#26ab66' },
+];
+
+const VibePicker = ({ trial, run }: { trial: SchemaEvaluationTrial; run: RunController }) => {
+    const current = trial.vibe_score ?? null;
+    const currentMeta = VIBE_LEVELS.find((v) => v.score === current);
+    return (
+        <div className={classes.vibeBox} role='group' aria-label='Vibe score'>
+            <div className={classes.vibeHead}>
+                <span>Vibe score</span>
+                <span>{currentMeta ? currentMeta.label : 'Optional (1–5)'}</span>
+            </div>
+            <div className={classes.vibeRow}>
+                {VIBE_LEVELS.map(({ score, color }) => (
+                    <button
+                        key={score}
+                        type='button'
+                        className={classes.vibeBtn}
+                        style={{ '--vibe-tone': color } as CSSProperties}
+                        aria-pressed={current === score}
+                        onClick={(event) => {
+                            event.currentTarget.blur();
+                            run.setVibeScore(current === score ? null : score);
+                        }}
+                    >
+                        {score}
+                    </button>
+                ))}
+            </div>
+        </div>
+    );
+};
+
 const Labels = ({
     evaluation,
     trial,
@@ -455,19 +524,12 @@ const Labels = ({
         <div className={classes.labels} role='group' aria-label='Labels'>
             <span className={classes.cap}>Labels</span>
             {labels.map((label) => (
-                <button
+                <LabelChip
                     key={label.id}
-                    type='button'
-                    className={classes.label}
-                    aria-pressed={on.has(label.id)}
-                    onClick={(event) => {
-                        event.currentTarget.blur();
-                        run.toggleLabel(label.id, !on.has(label.id));
-                    }}
-                >
-                    {label.name}
-                    {label.key && <Key>{label.key.toUpperCase()}</Key>}
-                </button>
+                    label={label}
+                    isOn={on.has(label.id)}
+                    onToggle={() => run.toggleLabel(label.id, !on.has(label.id))}
+                />
             ))}
         </div>
     );
@@ -525,7 +587,7 @@ const finishedParts = (project_id: string, evaluation: SchemaEvaluation, panel: 
                     <Icon>
                         <Refresh />
                     </Icon>
-                    <Text>Run again</Text>
+                    <Text>Clone &amp; edit</Text>
                 </Button>
             </>
         ),
@@ -595,42 +657,70 @@ export const RunPanel = (panel: PanelProps) => {
                     )}
                 </>
             ),
-            bottom:
-                panel.isCovered && ready ? (
-                    <button type='button' className={classes.start} onClick={panel.onUncover}>
-                        Back to live cameras
-                        <Key>Space</Key>
-                    </button>
-                ) : (
-                    <button
-                        type='button'
-                        className={classes.start}
-                        disabled={!ready || run.isWaitingForSave}
-                        aria-busy={run.isWaitingForSave || undefined}
-                        onClick={(event) => {
-                            event.currentTarget.blur();
+            bottom: panel.isMovingToStart ? (
+                <button
+                    type='button'
+                    className={classes.stop}
+                    onClick={() => panel.onCancelMoveToStart?.()}
+                >
+                    <span className={classes.stopSquare} aria-hidden />
+                    Cancel move &amp; hold
+                    <Key>Esc</Key>
+                </button>
+            ) : panel.isCovered && ready ? (
+                <button type='button' className={classes.start} onClick={panel.onUncover}>
+                    Back to live cameras
+                    <Key>Space</Key>
+                </button>
+            ) : (
+                <button
+                    type='button'
+                    className={classes.start}
+                    disabled={!ready || run.isWaitingForSave}
+                    aria-busy={run.isWaitingForSave || undefined}
+                    onClick={(event) => {
+                        event.currentTarget.blur();
+                        if (panel.onStartTrial) {
+                            panel.onStartTrial();
+                        } else {
                             void run.startTrial();
-                        }}
-                    >
-                        {run.isWaitingForSave ? (
-                            <ProgressCircle size='S' isIndeterminate aria-hidden />
-                        ) : (
-                            <Play aria-hidden />
-                        )}
-                        Start trial {trialNumber(trial.index)}
-                        <Key>Space</Key>
-                    </button>
-                ),
+                        }
+                    }}
+                >
+                    {run.isWaitingForSave ? (
+                        <ProgressCircle size='S' isIndeterminate aria-hidden />
+                    ) : (
+                        <Play aria-hidden />
+                    )}
+                    {panel.willMoveToStart
+                        ? `Move & start trial ${trialNumber(trial.index)}`
+                        : `Start trial ${trialNumber(trial.index)}`}
+                    <Key>Space</Key>
+                </button>
+            ),
         };
-        if (ready && panel.startNote && !panel.isCovered) {
-            parts.bottom = (
-                <>
-                    {parts.bottom}
-                    <span className={classes.startWarn} data-testid='start-note'>
-                        {panel.startNote}
-                    </span>
-                </>
-            );
+        if (ready && !panel.isCovered && !panel.isMovingToStart) {
+            if (panel.startNote || panel.onStartFromCurrentPose) {
+                parts.bottom = (
+                    <>
+                        {parts.bottom}
+                        {panel.startNote && (
+                            <span className={classes.startWarn} data-testid='start-note'>
+                                {panel.startNote}
+                            </span>
+                        )}
+                        {panel.willMoveToStart && panel.onStartFromCurrentPose && (
+                            <button
+                                type='button'
+                                className={classes.skipResetLink}
+                                onClick={panel.onStartFromCurrentPose}
+                            >
+                                Start from current pose (skip reset)
+                            </button>
+                        )}
+                    </>
+                );
+            }
         }
     } else if (trial !== null) {
         const busy = phase.kind !== 'running';
@@ -690,6 +780,7 @@ export const RunPanel = (panel: PanelProps) => {
                               <h3 className={classes.subtitle}>Trial {trialNumber(trial.index)}</h3>
                               <Who evaluation={evaluation} trial={trial} />
                               <div className={classes.pushDown}>
+                                  <VibePicker trial={trial} run={run} />
                                   <Labels evaluation={evaluation} trial={trial} run={run} />
                               </div>
                           </>

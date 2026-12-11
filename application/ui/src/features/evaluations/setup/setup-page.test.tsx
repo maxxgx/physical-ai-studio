@@ -155,7 +155,7 @@ describe('SetupPage', () => {
         expect(await within(labels).findByText('W is the Dropped key')).toBeInTheDocument();
         expect(within(labels).getByRole('button', { name: 'Edit Wrong box' })).toHaveAttribute('data-problem', 'true');
         expect(
-            within(screen.getByRole('complementary', { name: 'Summary' })).getByText('That robot is gone')
+            within(screen.getByRole('region', { name: 'Environment' })).getByText('That robot is gone')
         ).toBeInTheDocument();
     });
 

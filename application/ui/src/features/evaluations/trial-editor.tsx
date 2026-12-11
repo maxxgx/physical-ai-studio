@@ -49,6 +49,7 @@ export const TrialEditorDialog = ({
     const [result, setResult] = useState<TrialResult | null>(trial.result ?? null);
     const [labelIds, setLabelIds] = useState<string[]>(opened);
     const [notes, setNotes] = useState(trial.notes ?? '');
+    const [vibe, setVibe] = useState<number | null>(trial.vibe_score ?? null);
     const [error, setError] = useState<string | null>(null);
     const save = $api.useMutation('post', RESULT, {
         meta: { awaits: evaluationInvalidates(project_id, evaluation_id) },
@@ -60,6 +61,7 @@ export const TrialEditorDialog = ({
     const add_label_ids = labelIds.filter((id) => !opened.includes(id));
     const remove_label_ids = opened.filter((id) => !labelIds.includes(id));
     const notesChanged = notes !== (trial.notes ?? '');
+    const vibeChanged = vibe !== (trial.vibe_score ?? null);
     // An unchanged result on a scored trial is left out (null): a correction made elsewhere since must stand.
     const resultChanged = result !== trial.result || trial.status !== 'scored';
 
@@ -77,6 +79,7 @@ export const TrialEditorDialog = ({
                     add_label_ids,
                     remove_label_ids,
                     ...(notesChanged ? { notes } : {}),
+                    ...(vibeChanged ? { vibe_score: vibe } : {}),
                 },
             });
             close();
@@ -118,6 +121,20 @@ export const TrialEditorDialog = ({
                                 isOn={labelIds.includes(label.id)}
                                 onToggle={() => toggle(label.id)}
                             />
+                        ))}
+                    </div>
+                </div>
+                <div className={shared.editorSection} role='group' aria-label='Vibe score'>
+                    <Text UNSAFE_className={shared.editorLabel}>Vibe score (optional)</Text>
+                    <div className={shared.chips}>
+                        {[1, 2, 3, 4, 5].map((score) => (
+                            <Button
+                                key={score}
+                                variant={vibe === score ? 'accent' : 'secondary'}
+                                onPress={() => setVibe(vibe === score ? null : score)}
+                            >
+                                {String(score)}
+                            </Button>
                         ))}
                     </div>
                 </div>

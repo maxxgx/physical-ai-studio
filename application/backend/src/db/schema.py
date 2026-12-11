@@ -385,6 +385,8 @@ class EvaluationTrialDB(Base):
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     """Goes up with every write of the trial or its labels: a client keeps the newer of two copies it holds."""
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    vibe_score: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    """Optional 1-5 subjective quality ('vibe') score set by the operator during or after the trial."""
     episode_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ended_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -96,9 +96,13 @@ export const SubmittedDraft = ({
                         {body.control?.execution?.mode === 'rtc'
                             ? `RTC (horizon ${body.control.execution.execution_horizon ?? 25}, weight ${
                                   body.control.execution.max_guidance_weight ?? 5
+                              }, latency ${
+                                  body.control.execution.initial_latency_s != null
+                                      ? `${body.control.execution.initial_latency_s} s`
+                                      : 'auto'
                               })`
                             : body.control?.execution?.mode === 'async'
-                              ? 'Asynchronous'
+                              ? `Asynchronous (threshold ${body.control.execution.request_threshold ?? 0.5})`
                               : 'Synchronous'}
                     </dd>
                     <dt>Labels</dt>

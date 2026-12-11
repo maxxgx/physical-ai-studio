@@ -20,6 +20,7 @@ from db.schema import EvaluationDB, EvaluationDraftDB, ProjectEnvironmentDB
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType
 from repositories.mappers import DatasetMapper
 from repositories.mappers.evaluation_mapper import EvaluationMapper
+from runtime_session.model import export_supports_rtc
 from schemas.dataset import Dataset, DatasetOrigin
 from schemas.evaluation import (
     MAX_MODELS,
@@ -40,7 +41,6 @@ from schemas.evaluation_draft import (
     SceneSetSource,
     SnapshotSource,
 )
-from runtime_session.model import export_supports_rtc
 from services.evaluation_schedule import build_schedule
 from services.evaluation_service import EvaluationService, evaluation_labels, now
 from services.model_service import ModelService
@@ -459,9 +459,15 @@ class EvaluationDraftService:
 
     # Run again
 
-    async def run_again(self, project_id: UUID, evaluation_id: UUID) -> RunAgainDraft:
+    async def run_again(
+        self, project_id: UUID, evaluation_id: UUID, *, clear_clone_of: bool = False
+    ) -> RunAgainDraft:
         """A new draft cloning the evaluation: its scenes as run, models with their format and device, robot,
         schedule, time limit, labels and control.
+
+        When ``clear_clone_of`` is True (used by ``reset_to_draft`` before deleting the source evaluation), the draft
+        points to the live ``SceneSetSource`` when the set still exists (since the snapshot evaluation is being
+        removed) and leaves ``clone_of`` as ``None``.
 
         Raises:
             ResourceNotFoundError: No such evaluation in the project.
@@ -469,6 +475,15 @@ class EvaluationDraftService:
         source = await EvaluationService(self.session).get_evaluation(project_id, evaluation_id)
         devices = {model.device for model in source.models}
         device = devices.pop() if len(devices) == 1 else "auto"
+        set_change = await self._set_change(project_id, source)
+        scene_source: SceneSetSource | SnapshotSource | None
+        if clear_clone_of:
+            origin_id = source.scene_set_origin_id or (str(source.scene_set_id) if source.scene_set_id else None)
+            scene_source = (
+                SceneSetSource(scene_set_id=UUID(origin_id)) if origin_id and set_change.now is not None else None
+            )
+        else:
+            scene_source = SnapshotSource(evaluation_id=source.id)
         body = EvaluationDraftBody(
             models=[
                 DraftModel(
@@ -480,7 +495,7 @@ class EvaluationDraftService:
                 for model in source.models
             ],
             device=device,
-            scenes=SnapshotSource(evaluation_id=source.id),
+            scenes=scene_source,
             environment_id=source.environment_id,
             trials_per_scene=source.trials_per_scene,
             order=source.order,
@@ -491,10 +506,10 @@ class EvaluationDraftService:
                 if label.builtin != "timeout"
             ],
             control=source.control,
-            clone_of=source.id,
+            clone_of=None if clear_clone_of else source.id,
         )
         draft = await self.save(project_id, uuid4(), body)
-        return RunAgainDraft(**draft.model_dump(), scene_set=await self._set_change(project_id, source))
+        return RunAgainDraft(**draft.model_dump(), scene_set=set_change)
 
     async def _set_change(self, project_id: UUID, source: Evaluation) -> SceneSetChange:
         """The set as it is now against the scenes the evaluation ran; any difference (a pose too) is a change."""

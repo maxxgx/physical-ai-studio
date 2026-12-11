@@ -1,4 +1,4 @@
-import { CSSProperties, useEffect, useState } from 'react';
+import { CSSProperties, useEffect, useRef, useState } from 'react';
 
 import {
     ActionButton,
@@ -49,6 +49,7 @@ import classes from './run-page.module.css';
 const ASK_AGAIN = new Set(['takeover_bound_exceeded', 'readings_stale', 'environment_mismatch']);
 
 const RUN_AGAIN = '/api/projects/{project_id}/evaluations/{evaluation_id}/run-again';
+const RESET_TO_DRAFT = '/api/projects/{project_id}/evaluations/{evaluation_id}/reset-to-draft';
 const RESET_SCENE = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/reset-scene';
 
 /** While the model drives or a start, stop or save is unresolved, the page is guarded: no Results, no ⋮ exits. */
@@ -381,7 +382,9 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                 ? 'leader'
                 : 'held';
     const runAgain = $api.useMutation('post', RUN_AGAIN);
+    const resetToDraft = $api.useMutation('post', RESET_TO_DRAFT);
     const resetArm = $api.useMutation('post', RESET_SCENE);
+    const [isEditingSetup, setIsEditingSetup] = useState(false);
     const guarded = isGuarded(run.phase);
     const trials = evaluation.trials ?? [];
     const notRun = trials.filter((trial) => trial.status === 'pending').length;
@@ -416,7 +419,8 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
         !leave.isInhibited;
     const [takeoverError, setTakeoverError] = useState<string | null>(null);
     const [isTakingOver, setIsTakingOver] = useState(false);
-    const [isConfirmingResetArm, setIsConfirmingResetArm] = useState(false);
+    const [isMovingToStart, setIsMovingToStart] = useState(false);
+    const moveCancelRef = useRef(false);
     const [resetArmError, setResetArmError] = useState<{ trial: string; message: string } | null>(null);
     const between = run.phase.kind === 'between';
     const trialKey = run.trial ? `${run.trial.index}:${run.trial.attempt ?? 0}` : '';
@@ -445,14 +449,14 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
             ? poseOffsets(readings.observation, trialScene(evaluation, run.trial), armJoints)
             : null;
     const startOffset = poseOffset && poseOffset.length > 0 ? Math.round(Math.abs(poseOffset[0].delta)) : null;
-    const onConfirmResetArm = async () => {
+    const willMoveToStart = isRealArm && startOffset !== null && startOffset > WITHIN_DEG;
+
+    const moveFollowerToStartPose = async (): Promise<boolean> => {
         if (!run.trial || !state?.session_id) {
-            return;
+            return false;
         }
-        setIsConfirmingResetArm(false);
         setResetArmError(null);
         try {
-            // If teleop happens to be driving the arm, hold first so reset-scene can move the follower smoothly.
             if (isLeaderInControl) {
                 const held = await send({ command: 'set_control', control: null });
                 if (!held.ok) {
@@ -460,20 +464,47 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                         trial: trialKey,
                         message: held.error?.message ?? 'Could not hold the arm before resetting',
                     });
-                    return;
+                    return false;
                 }
             }
             await resetArm.mutateAsync({
                 params: { path: { project_id, evaluation_id: evaluation.id ?? '', index: run.trial.index } },
                 body: { session_id: state.session_id, arm: true, objects: false },
             });
+            return true;
         } catch (error) {
             setResetArmError({
                 trial: trialKey,
                 message: errorMessage(error, 'Could not move the arm to start pose'),
             });
+            return false;
         }
     };
+
+    const onStartTrial = async () => {
+        if (!isReady || isMovingToStart) {
+            return;
+        }
+        if (!willMoveToStart) {
+            await run.startTrial();
+            return;
+        }
+        moveCancelRef.current = false;
+        setIsMovingToStart(true);
+        const moved = await moveFollowerToStartPose();
+        setIsMovingToStart(false);
+        if (!moved || moveCancelRef.current) {
+            return;
+        }
+        await run.startTrial();
+    };
+
+    const onCancelMoveToStart = () => {
+        moveCancelRef.current = true;
+        void send({ command: 'set_control', control: null });
+        setIsMovingToStart(false);
+    };
+
     const isReady = isReadyToStart(run, armReady);
     const latest = latestScored(evaluation);
     const editable =
@@ -494,10 +525,18 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
             : {};
     useRunKeys({
         // While Results cover the cameras, Space only uncovers them; the next one starts.
-        space: isResultsOpen ? () => setResultsOpen(false) : isReady ? () => void run.startTrial() : undefined,
+        space: isResultsOpen
+            ? () => setResultsOpen(false)
+            : isReady && !isMovingToStart
+              ? () => void onStartTrial()
+              : undefined,
         success: isRunning ? () => void run.scoreTrial('success') : undefined,
         fail: isRunning ? () => void run.scoreTrial('fail') : undefined,
-        stop: isRunning || run.phase.kind === 'starting' ? () => void run.abortTrial() : undefined,
+        stop: isMovingToStart
+            ? onCancelMoveToStart
+            : isRunning || run.phase.kind === 'starting'
+              ? () => void run.abortTrial()
+              : undefined,
         edit: editable ? () => setEditing(editable) : undefined,
         note: editable ? () => setEditing(editable) : undefined,
         // The operator's word on the scene: never a measurement of the arm's pose.
@@ -508,6 +547,15 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
 
     const onRunAgain = async () => {
         const draft = await runAgain.mutateAsync({
+            params: { path: { project_id, evaluation_id: evaluation.id ?? '' } },
+        });
+        const handover: SetupLocationState = { sceneSetChange: draft.scene_set };
+        navigate(newEvaluationUrl(project_id, { draftId: draft.id }), { state: handover });
+    };
+
+    const onResetToDraft = async () => {
+        setIsEditingSetup(false);
+        const draft = await resetToDraft.mutateAsync({
             params: { path: { project_id, evaluation_id: evaluation.id ?? '' } },
         });
         const handover: SetupLocationState = { sceneSetChange: draft.scene_set };
@@ -553,11 +601,29 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                         <MoreMenu />
                     </ActionButton>
                     <Menu
-                        disabledKeys={guarded ? ['leave', 'finish'] : run.phase.kind === 'finished' ? ['finish'] : []}
-                        onAction={(key) => (key === 'leave' ? leave.request(null) : setIsFinishing(true))}
+                        disabledKeys={
+                            guarded || isMovingToStart
+                                ? ['leave', 'finish', 'clone', 'edit-setup']
+                                : run.phase.kind === 'finished'
+                                  ? ['finish']
+                                  : []
+                        }
+                        onAction={(key) => {
+                            if (key === 'leave') {
+                                leave.request(null);
+                            } else if (key === 'finish') {
+                                setIsFinishing(true);
+                            } else if (key === 'clone') {
+                                void onRunAgain();
+                            } else if (key === 'edit-setup') {
+                                setIsEditingSetup(true);
+                            }
+                        }}
                     >
                         <Item key='leave'>Leave, resume later</Item>
                         <Item key='finish'>Finish early…</Item>
+                        <Item key='clone'>Clone &amp; edit</Item>
+                        <Item key='edit-setup'>Edit setup…</Item>
                     </Menu>
                 </MenuTrigger>
             </WorkspaceHeader>
@@ -582,8 +648,8 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                                 scene={trialScene(evaluation, run.trial)}
                                 isLeaderInControl={isLeaderInControl}
                                 onTakeOverNow={() => setIsTakingOver(true)}
-                                onResetArm={() => setIsConfirmingResetArm(true)}
-                                isResettingArm={resetArm.isPending}
+                                onResetArm={() => void moveFollowerToStartPose()}
+                                isResettingArm={resetArm.isPending || isMovingToStart}
                                 resetArmError={activeResetArmError}
                                 onReconnect={() => void send({ command: 'reload_environment' })}
                                 alignment={readings.alignment}
@@ -595,9 +661,14 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                             />
                         ) : undefined
                     }
+                    willMoveToStart={willMoveToStart}
+                    isMovingToStart={isMovingToStart}
+                    onStartTrial={() => void onStartTrial()}
+                    onStartFromCurrentPose={() => void run.startTrial()}
+                    onCancelMoveToStart={onCancelMoveToStart}
                     startNote={
-                        startOffset !== null && startOffset > WITHIN_DEG
-                            ? `Starts ${startOffset}° from the start pose · recorded`
+                        willMoveToStart && startOffset !== null
+                            ? `Moves arm to start pose (${startOffset}°), then starts · Esc cancels`
                             : null
                     }
                     isCovered={isResultsOpen}
@@ -635,21 +706,23 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     </AlertDialog>
                 )}
             </DialogContainer>
-            <DialogContainer onDismiss={() => setIsConfirmingResetArm(false)}>
-                {isConfirmingResetArm && !leave.isInhibited && (
+            <DialogContainer onDismiss={() => setIsEditingSetup(false)}>
+                {isEditingSetup && (
                     <AlertDialog
-                        title='Reset arm to start pose?'
-                        variant='confirmation'
-                        primaryActionLabel='Move arm'
+                        title='Edit this evaluation’s setup?'
+                        variant='destructive'
+                        primaryActionLabel='Delete results & edit'
+                        secondaryActionLabel='Clone instead'
                         cancelLabel='Cancel'
-                        onPrimaryAction={() => void onConfirmResetArm()}
+                        onPrimaryAction={() => void onResetToDraft()}
+                        onSecondaryAction={() => {
+                            setIsEditingSetup(false);
+                            void onRunAgain();
+                        }}
                     >
-                        {startOffset !== null
-                            ? `The arm will move smoothly to Scene ${
-                                  run.trial ? sceneNumber(evaluation, run.trial.scene_id) : ''
-                              }’s start pose (up to ${startOffset}°). Make sure the workspace is clear.`
-                            : 'The arm will move smoothly to the scene’s saved start pose. ' +
-                              'Make sure the workspace is clear.'}
+                        {`Changing parameters deletes this evaluation’s trial results (${evaluation.n_scored} ` +
+                            'scored). Recorded episodes remain in Datasets. Use “Clone instead” to keep this ' +
+                            'evaluation intact.'}
                     </AlertDialog>
                 )}
             </DialogContainer>

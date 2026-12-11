@@ -325,6 +325,19 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         });
     };
 
+    const setVibeScore = (vibe_score: number | null) => {
+        if (phase.kind !== 'running' || trial === null) {
+            return;
+        }
+        void annotate.mutateAsync({
+            params: path(trial.index),
+            body: {
+                attempt: trial.attempt ?? 0,
+                vibe_score,
+            },
+        });
+    };
+
     const skipModel = async (model_id: string) => {
         await skip.mutateAsync({ params: { path: { project_id, evaluation_id, model_id } } });
         setLoad(null);
@@ -361,6 +374,7 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         /** The stop request in flight, if any: what a leave waits for. */
         pendingStop: () => stopping.current,
         toggleLabel,
+        setVibeScore,
         skipModel,
         finishEarly,
     };

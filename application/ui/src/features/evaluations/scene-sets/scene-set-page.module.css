@@ -261,10 +261,24 @@
 .robot {
     display: inline-flex;
     align-items: center;
-    gap: var(--spectrum-global-dimension-size-75);
-    padding-left: var(--spectrum-global-dimension-size-125);
-    border-radius: 999px;
+    gap: var(--spectrum-global-dimension-size-100);
+    padding: 3px 6px 3px var(--spectrum-global-dimension-size-125);
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    border: 1px solid color-mix(in srgb, var(--spectrum-global-color-blue-500) 45%, var(--spectrum-global-color-gray-400));
     background: var(--spectrum-global-color-gray-200);
+}
+
+.robot[data-empty='true'] {
+    border-color: color-mix(in srgb, #e68619 75%, transparent);
+    background: color-mix(in srgb, #e68619 12%, var(--spectrum-global-color-gray-200));
+}
+
+.robotLabel {
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--spectrum-global-color-gray-700);
 }
 
 .dot {

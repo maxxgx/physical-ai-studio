@@ -88,6 +88,100 @@
     font-size: var(--spectrum-global-dimension-font-size-75);
 }
 
+/* Environment card at top of Setup */
+.envCard {
+    border-color: color-mix(in srgb, var(--spectrum-global-color-blue-500) 45%, var(--spectrum-global-color-gray-300));
+    background: linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--spectrum-global-color-blue-500) 7%, transparent),
+        var(--spectrum-global-color-gray-100) 72%
+    );
+}
+
+.envCard[data-empty='true'] {
+    border-color: color-mix(in srgb, #e68619 65%, var(--spectrum-global-color-gray-300));
+    background: linear-gradient(
+        180deg,
+        color-mix(in srgb, #e68619 10%, transparent),
+        var(--spectrum-global-color-gray-100) 75%
+    );
+}
+
+.envBadge {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    font-weight: 600;
+    background: color-mix(in srgb, var(--spectrum-global-color-blue-500) 18%, transparent);
+    color: var(--spectrum-global-color-blue-700);
+}
+
+.envBadge[data-tone='warn'] {
+    background: color-mix(in srgb, #e68619 20%, transparent);
+    color: #f5a54a;
+}
+
+.fieldHead {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: var(--spectrum-global-dimension-size-50);
+}
+
+.fieldHead .fieldLabel {
+    margin-bottom: 0;
+}
+
+.rtcBox {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-125);
+    padding: var(--spectrum-global-dimension-size-125);
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    background: var(--spectrum-global-color-gray-75);
+}
+
+.latencyRow {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--spectrum-global-dimension-size-100);
+    align-items: center;
+}
+
+.colorSwatches {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+}
+
+.colorSwatch {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    background: var(--tone);
+    cursor: pointer;
+    padding: 0;
+}
+
+.colorSwatch[aria-pressed='true'] {
+    border-color: var(--spectrum-global-color-gray-900);
+    box-shadow: 0 0 0 2px var(--spectrum-global-color-blue-500);
+}
+
+.labelDot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--tone, var(--spectrum-global-color-gray-500));
+    flex: none;
+}
+
 /* Models */
 .modelHead,
 .modelRow {

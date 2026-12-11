@@ -16,12 +16,15 @@ import {
     TextField,
 } from '@geti-ui/ui';
 import { Add, TimeSmall } from '@geti-ui/ui/icons';
+import { clsx } from 'clsx';
 
 import { SchemaDraftProblem, SchemaEvaluationSummary, SchemaLabelWrite } from '../../../api/openapi-spec';
 import { evaluationWhen, formatWhen } from '../format';
+import { LABEL_COLORS, LabelColor, nextColor } from '../labels';
 import { labelKeyClash, labelNameClash } from '../run-keys';
 import { DraftBody } from './use-evaluation-draft';
 
+import shared from '../evaluations.module.css';
 import classes from './setup-page.module.css';
 
 /** The label being edited: a copy until Done. ``index`` is ``null`` for a new one. */
@@ -29,6 +32,7 @@ interface Editing {
     index: number | null;
     name: string;
     key: string;
+    color: LabelColor;
 }
 
 const LabelEditor = ({
@@ -46,6 +50,7 @@ const LabelEditor = ({
 }) => {
     const [name, setName] = useState(editing.name);
     const [key, setKey] = useState(editing.key);
+    const [color, setColor] = useState<LabelColor>(editing.color);
     const others = labels.filter((_, index) => index !== editing.index);
     const candidate = { name, key: key || null };
     const nameProblem = name.trim() === '' ? null : labelNameClash(candidate, others);
@@ -74,6 +79,21 @@ const LabelEditor = ({
                     validationState={keyProblem ? 'invalid' : undefined}
                     errorMessage={keyProblem ?? undefined}
                 />
+                <div style={{ marginTop: 12 }}>
+                    <span className={classes.fieldLabel}>Color</span>
+                    <div className={classes.colorSwatches} role='group' aria-label='Label color'>
+                        {LABEL_COLORS.map((swatch) => (
+                            <button
+                                key={swatch}
+                                type='button'
+                                aria-label={`Color ${swatch}`}
+                                aria-pressed={color === swatch}
+                                className={clsx(classes.colorSwatch, shared[`label_${swatch}`])}
+                                onClick={() => setColor(swatch)}
+                            />
+                        ))}
+                    </div>
+                </div>
             </Content>
             <ButtonGroup>
                 {editing.index !== null && (
@@ -87,7 +107,7 @@ const LabelEditor = ({
                 <Button
                     variant='accent'
                     isDisabled={!canSave}
-                    onPress={() => onDone({ name: name.trim(), key: key === '' ? null : key, color: null })}
+                    onPress={() => onDone({ name: name.trim(), key: key === '' ? null : key, color })}
                 >
                     {editing.index === null ? 'Add' : 'Done'}
                 </Button>
@@ -119,20 +139,27 @@ export const LabelsCard = ({
     const setLabels = (next: SchemaLabelWrite[]) => update((current) => ({ ...current, labels: next }));
     const firstProblem = labels.map((_, index) => labelProblem(problems, index)).find((problem) => problem !== null);
 
+    const colorOf = (label: SchemaLabelWrite, index: number): LabelColor =>
+        label.color ?? LABEL_COLORS[index % LABEL_COLORS.length];
+
     const chip = (label: SchemaLabelWrite, index: number) => {
         const problem = labelProblem(problems, index) ?? labelKeyClash(label, labels);
+        const chipColor = colorOf(label, index);
         return (
             <DialogTrigger
                 key={`${label.name}-${index}`}
                 type='popover'
                 isOpen={editing?.index === index}
-                onOpenChange={(isOpen) => setEditing(isOpen ? { index, name: label.name, key: label.key ?? '' } : null)}
+                onOpenChange={(isOpen) =>
+                    setEditing(isOpen ? { index, name: label.name, key: label.key ?? '', color: chipColor } : null)
+                }
             >
                 <ActionButton
-                    UNSAFE_className={classes.label}
+                    UNSAFE_className={clsx(classes.label, shared[`label_${chipColor}`])}
                     data-problem={problem !== null}
                     aria-label={`Edit ${label.name}`}
                 >
+                    <span className={classes.labelDot} aria-hidden />
                     <span>{label.name}</span>
                     {label.key && <kbd>{label.key.toUpperCase()}</kbd>}
                 </ActionButton>
@@ -176,10 +203,10 @@ export const LabelsCard = ({
                                 setLabels(
                                     source.labels
                                         .filter((label) => !label.builtin)
-                                        .map(({ name, key: labelKey }) => ({
+                                        .map(({ name, key: labelKey, color }) => ({
                                             name,
                                             key: labelKey ?? null,
-                                            color: null,
+                                            color: color ?? null,
                                         }))
                                 );
                             }
@@ -202,7 +229,18 @@ export const LabelsCard = ({
                 <DialogTrigger
                     type='popover'
                     isOpen={editing?.index === null}
-                    onOpenChange={(isOpen) => setEditing(isOpen ? { index: null, name: '', key: '' } : null)}
+                    onOpenChange={(isOpen) =>
+                        setEditing(
+                            isOpen
+                                ? {
+                                      index: null,
+                                      name: '',
+                                      key: '',
+                                      color: nextColor(labels.map((label, idx) => colorOf(label, idx))),
+                                  }
+                                : null
+                        )
+                    }
                 >
                     <ActionButton isQuiet>
                         <Icon>
