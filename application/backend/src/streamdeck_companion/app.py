@@ -188,6 +188,24 @@ class Controller:
 
     # -- the deck ------------------------------------------------------------------------------------
 
+    async def on_session_summary(self, summary: dict[str, Any] | None) -> None:
+        """Seed minimal session metadata from ``/api/runtime/sessions/ws`` before the first bus ``state`` arrives.
+
+        Allows EVAL mode to find and drive the active evaluation immediately even if the Studio server
+        does not implement ``get_state`` on the Zenoh bus.
+        """
+        if summary is None:
+            return
+        if self.state is None:
+            self.state = {
+                "session_id": summary.get("session_id"),
+                "project_id": summary.get("project_id"),
+                "environment": (
+                    {"name": summary.get("environment_name")} if summary.get("environment_name") else None
+                ),
+            }
+            self.draw()
+
     def set_eval_snapshot(self, found: tuple[str, str, dict[str, Any]] | None) -> None:
         if found is None:
             if self.eval_snapshot is not None:
@@ -936,7 +954,9 @@ async def follow_sessions(controller: Controller, urls: list[str], wanted: str |
                 (url, sess) for url, sess_list in latest_by_url.items() for sess in sess_list
             ]
             chosen_id = pick_session([s for _, s in combined], wanted)
-            chosen_url = next((u for u, s in combined if s.get("session_id") == chosen_id), None)
+            chosen_pair = next(((u, s) for u, s in combined if s.get("session_id") == chosen_id), None)
+            chosen_url = chosen_pair[0] if chosen_pair else None
+            chosen_summary = chosen_pair[1] if chosen_pair else None
             if current is not None and (current[0] != chosen_id or current[1] != chosen_url or current[2].done()):
                 current[2].cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -947,6 +967,7 @@ async def follow_sessions(controller: Controller, urls: list[str], wanted: str |
             if chosen_id is not None and chosen_url is not None and current is None:
                 controller.task_lookup = http_task_lookup(chosen_url)
                 controller.eval_client = EvalClient(chosen_url)
+                await controller.on_session_summary(chosen_summary)
                 logger.info("Following session {} on {}", chosen_id, chosen_url)
                 current = (chosen_id, chosen_url, asyncio.create_task(follow_session(controller, chosen_id)))
 
