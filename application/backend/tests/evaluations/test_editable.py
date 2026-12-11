@@ -46,10 +46,14 @@ async def test_the_latest_result_is_editable_until_the_next_start(session, runne
     await _score(runner, seeded, evaluation, 1, "success")
     await _until(lambda: runner.running_trial(evaluation.id) is None)
     read = await _read(db_factory, seeded, evaluation)
-    assert [trial.editable for trial in read.trials] == [False, True, *([False] * (len(read.trials) - 2))]
-    with pytest.raises(EvaluationError) as refused:
-        await _score(runner, seeded, evaluation, 0, "fail")
-    assert refused.value.error_code == "trial_locked"
+    # Between trials, all previously scored trials can be edited (labels, vibe, score, note) or re-run.
+    assert [trial.editable for trial in read.trials] == [True, True, *([False] * (len(read.trials) - 2))]
+    updated_first = await _score(runner, seeded, evaluation, 0, "fail")
+    assert updated_first.result == "fail"
+    # Re-running an earlier scored trial resets it back to pending.
+    rerun = await runner.reset_trial(seeded.project_id, evaluation.id, 0, updated_first.attempt)
+    assert rerun.status == "pending"
+    assert rerun.result is None
     async with db_factory() as db:
         noted = await EvaluationService(db).annotate_trial(
             seeded.project_id, evaluation.id, 1, TrialAnnotation(attempt=1, notes="clean")

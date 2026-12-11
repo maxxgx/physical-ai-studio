@@ -95,6 +95,8 @@ def test_eval_keys_between_and_running_with_one_tap_labels() -> None:
     assert len(keys) == 8
     assert keys[0].label == "START" and not keys[0].enabled
     assert keys[1].label == "SCENE RDY" and keys[1].enabled
+    # Between trials: key 2 is GO START
+    assert keys[2].label == "GO START" and keys[2].enabled
     assert [keys[4].label, keys[5].label, keys[6].label] == ["Grasp slip", "Recovered", "Slow"]
 
     # Scene ready unlocks MOVE+GO
@@ -131,6 +133,15 @@ async def test_streamdeck_plus_vibe_dial_and_one_tap_label_and_start() -> None:
     ctrl.set_eval_snapshot(("proj-1", "eval-1", _sample_eval(running=False)))
     assert ctrl.mode == "eval"
     assert len(deck.touchscreens) >= 1
+
+    # Press GO START (key 2) -> reset-scene without starting trial
+    await ctrl.press(2)
+    assert client.calls[-1] == (
+        "POST",
+        "/api/projects/proj-1/evaluations/eval-1/trials/0/reset-scene",
+        {"session_id": "sess-1", "arm": True, "objects": False},
+    )
+    client.calls.clear()
 
     # Press SCENE RDY (key 1), then MOVE+GO (key 0) -> prepare -> reset-scene -> start
     await ctrl.press(1)

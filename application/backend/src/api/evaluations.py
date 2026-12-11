@@ -440,7 +440,7 @@ async def abort_trial(
 async def reset_trial(
     project_id: UUID, evaluation_id: UUID, index: int, reset: TrialAttempt, runner: EvaluationRunnerDep
 ) -> EvaluationTrial:
-    """Run an unscored attempt again (Prepare retry); a running one's episode is discarded. Never a scored trial."""
+    """Reset a trial back to pending to re-run it (works for unscored or previously scored trials)."""
     if reset.attempt is None:
         raise EvaluationError("Send the attempt to run again.", error_code="attempt_required", http_status=400)
     return await runner.reset_trial(project_id, evaluation_id, index, reset.attempt)

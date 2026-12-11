@@ -481,6 +481,43 @@ class Controller:
             return Ack(False, "No trial in hand")
         idx = int(trial["index"])
 
+        if cmd == "eval:go_start":
+            if not session_id:
+                return Ack(False, "No live session")
+            self._move_cancelled = False
+            snap.moving = True
+            self.draw()
+            if self.requester is not None and logic.control_type(self.state) == "teleop":
+                await self.requester(logic.HOLD)
+            ok_mv, mv = await client.post(
+                f"{base}/trials/{idx}/reset-scene",
+                {"session_id": session_id, "arm": True, "objects": False},
+                timeout_s=30.0,
+            )
+            snap.moving = False
+            self.draw()
+            if self._move_cancelled:
+                return Ack(False, "Move cancelled")
+            return Ack(True) if ok_mv else Ack(False, str(mv))
+
+        if cmd == "eval:rerun_prev":
+            prev = snap.editable_trial()
+            if prev is None:
+                return Ack(False, "No previous trial to rerun")
+            p_idx = int(prev["index"])
+            p_att = int(prev.get("attempt") or 0)
+            if p_att < 1:
+                return Ack(False, "Previous trial has not run")
+            ok_rs, rs = await client.post(f"{base}/trials/{p_idx}/reset", {"attempt": p_att}, timeout_s=30.0)
+            if not ok_rs:
+                return Ack(False, str(rs))
+            snap.scene_ready = False
+            snap.scene_ready_key = ""
+            if (fresh := await client.refresh(snap.project_id, snap.evaluation_id)) is not None:
+                snap.evaluation = fresh
+            self.draw()
+            return Ack(True)
+
         if cmd == "eval:start":
             if not session_id:
                 return Ack(False, "No live session")

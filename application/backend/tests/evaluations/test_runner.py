@@ -183,7 +183,7 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
         [slip, regrasp],
         "Bumped the box",
     )
-    # Edit [E] corrects the latest trial by its index: result and note at once; the older one is locked.
+    # Edit [E] corrects any previously scored trial between trials (labels, score, note).
     async with db_factory() as db:
         corrected = await EvaluationService(db).trial_scored(
             seeded.project_id, done, done.trials[1], TrialScore(result="success", notes="Fell out after", attempt=1)
@@ -194,12 +194,6 @@ async def test_each_trial_runs_its_model_records_one_episode_with_the_prompt_and
         "Fell out after",
         1,
     )
-    with pytest.raises(EvaluationError) as locked:
-        async with db_factory() as db:
-            await EvaluationService(db).trial_scored(
-                seeded.project_id, done, done.trials[0], TrialScore(result="fail", attempt=1)
-            )
-    assert locked.value.error_code == "trial_locked"
     async with db_factory() as db:
         results = await EvaluationService(db).results(seeded.project_id, evaluation.id)
     assert [(m.name, m.n, m.successes) for m in results.models] == [("F", 1, 1), ("H", 1, 1)]

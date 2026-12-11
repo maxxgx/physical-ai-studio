@@ -614,8 +614,7 @@ class EvaluationService:
         return await self._read_trial(project_id, evaluation_id, index)
 
     async def _check_editable(self, project_id: UUID, evaluation_id: UUID, index: int) -> None:
-        """Refuse changing a result unless it is the latest, with no Start since. A trial that stopped without a
-        result can always get its first one (the time limit's save failed, say).
+        """Refuse changing a scored trial while another trial is actively running.
 
         Raises:
             EvaluationError: ``trial_locked`` (409).
@@ -624,7 +623,7 @@ class EvaluationService:
         trial = fresh.trials[index]
         if trial.status == "scored" and not trial.editable:
             raise EvaluationError(
-                f"Trial {index} is locked: only the latest result can change, until the next trial starts.",
+                f"Trial {index} is locked while another trial is running.",
                 error_code="trial_locked",
             )
 
@@ -774,8 +773,8 @@ class EvaluationService:
     async def trial_reset(self, project_id: UUID, evaluation_id: UUID, trial: EvaluationTrial) -> EvaluationTrial:
         """Back to pending, to run again; an episode it recorded stays in the dataset, no longer linked.
 
-        An attempt that ran and was not scored (aborted, or interrupted when its session closed) counts in
-        ``aborts``; its labels and note go with it.
+        Works for both unscored (aborted/interrupted) and previously scored trials. If the evaluation was
+        marked ``finished``, re-opens it to ``running`` so the reset trial can be run.
         """
         aborted = trial.status in {"running", "stopped"} and trial.result is None
         pending = EvaluationTrial(
@@ -787,9 +786,9 @@ class EvaluationService:
             aborts=trial.aborts + aborted,
             attempt=trial.attempt,
         )
-        pending.revision = await self._evaluations(project_id).save_trial(
-            evaluation_id, pending, clear_annotations=True
-        )
+        repo = self._evaluations(project_id)
+        pending.revision = await repo.save_trial(evaluation_id, pending, clear_annotations=True)
+        await repo.set_fields(evaluation_id, status="running", finished_at=None, finished_early=False)
         return pending
 
 

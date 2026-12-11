@@ -966,7 +966,12 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
             </DialogContainer>
             <DialogContainer onDismiss={() => setEditing(null)}>
                 {editing !== null && (
-                    <TrialEditorDialog evaluation={evaluation} trial={editing} close={() => setEditing(null)} />
+                    <TrialEditorDialog
+                        evaluation={evaluation}
+                        trial={editing}
+                        close={() => setEditing(null)}
+                        onRerun={() => navigate(paths.project.evaluations.run({ project_id, evaluation_id }))}
+                    />
                 )}
             </DialogContainer>
             <DialogContainer onDismiss={() => setIsEditingSetup(false)}>

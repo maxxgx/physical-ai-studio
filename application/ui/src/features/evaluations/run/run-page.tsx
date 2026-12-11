@@ -164,15 +164,18 @@ const QueueTile = ({
     trial,
     isCurrent,
     phase,
+    onEdit,
 }: {
     evaluation: SchemaEvaluation;
     trial: SchemaEvaluationTrial;
     isCurrent: boolean;
     phase: RunPhase;
+    onEdit?: (trial: SchemaEvaluationTrial) => void;
 }) => {
     const model = trialModel(evaluation, trial);
     const timeout = evaluation.labels.find((label) => label.builtin === 'timeout');
     const seconds = trialSeconds(trial);
+    const canEdit = onEdit !== undefined && trial.editable && (phase.kind === 'between' || phase.kind === 'finished');
     const right =
         trial.status === 'scored'
             ? timeout && (trial.label_ids ?? []).includes(timeout.id)
@@ -189,14 +192,8 @@ const QueueTile = ({
                   : isCurrent && phase.kind === 'stopping'
                     ? 'Stopping'
                     : '';
-    return (
-        <div
-            className={clsx(classes.tile, slotClass(slotOf(evaluation, trial.model_id)))}
-            data-current={isCurrent}
-            data-status={trial.status}
-            title={`${model?.name ?? ''} · Scene ${sceneNumber(evaluation, trial.scene_id)}`}
-            data-testid={`queue-${trialNumber(trial.index)}`}
-        >
+    const inner = (
+        <>
             <span className={classes.tileTop}>
                 <b>{trialNumber(trial.index)}</b>
                 <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />
@@ -211,12 +208,50 @@ const QueueTile = ({
                     </span>
                 )}
             </span>
+        </>
+    );
+    const title = canEdit
+        ? `${model?.name ?? ''} · Scene ${sceneNumber(evaluation, trial.scene_id)} — click to edit labels or re-run`
+        : `${model?.name ?? ''} · Scene ${sceneNumber(evaluation, trial.scene_id)}`;
+    if (canEdit) {
+        return (
+            <button
+                type='button'
+                className={clsx(classes.tile, slotClass(slotOf(evaluation, trial.model_id)))}
+                style={{ cursor: 'pointer', textAlign: 'start', font: 'inherit' }}
+                data-current={isCurrent}
+                data-status={trial.status}
+                title={title}
+                data-testid={`queue-${trialNumber(trial.index)}`}
+                onClick={() => onEdit(trial)}
+            >
+                {inner}
+            </button>
+        );
+    }
+    return (
+        <div
+            className={clsx(classes.tile, slotClass(slotOf(evaluation, trial.model_id)))}
+            data-current={isCurrent}
+            data-status={trial.status}
+            title={title}
+            data-testid={`queue-${trialNumber(trial.index)}`}
+        >
+            {inner}
         </div>
     );
 };
 
-/** The trial queue: number, model, scene and result of every trial, docked under the cameras. */
-const Queue = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunController }) => (
+/** The trial queue: number, model, scene and result of every trial; click any scored tile to edit or re-run. */
+const Queue = ({
+    evaluation,
+    run,
+    onEdit,
+}: {
+    evaluation: SchemaEvaluation;
+    run: RunController;
+    onEdit: (trial: SchemaEvaluationTrial) => void;
+}) => (
     <div className={classes.queue} aria-label='Trials'>
         {(evaluation.trials ?? []).map((trial) => (
             <QueueTile
@@ -225,6 +260,7 @@ const Queue = ({ evaluation, run }: { evaluation: SchemaEvaluation; run: RunCont
                 trial={trial}
                 phase={run.phase}
                 isCurrent={run.trial?.index === trial.index && run.phase.kind !== 'finished'}
+                onEdit={onEdit}
             />
         ))}
     </div>
@@ -634,7 +670,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     ) : (
                         <Stage evaluation={evaluation} run={run} alignment={alignment} />
                     )}
-                    <Queue evaluation={evaluation} run={run} />
+                    <Queue evaluation={evaluation} run={run} onEdit={setEditing} />
                 </div>
                 <RunPanel
                     evaluation={evaluation}

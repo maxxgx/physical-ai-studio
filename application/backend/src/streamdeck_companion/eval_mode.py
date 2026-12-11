@@ -102,11 +102,18 @@ class EvalSnapshot:
         return bool(key) and self.scene_ready and self.scene_ready_key == key
 
     def editable_trial(self) -> dict[str, Any] | None:
-        """The running trial, or the latest editable trial right after scoring (for Vibe/label tweaks)."""
+        """The running trial, or the latest ended editable trial (for Vibe/label/rerun)."""
         trial = self.current_trial()
         if trial is not None and self.phase() == "running":
             return trial
-        for t in self.evaluation.get("trials") or []:
+        ended = [
+            t
+            for t in (self.evaluation.get("trials") or [])
+            if t.get("editable") and t.get("status") in {"stopped", "scored"} and t.get("ended_at")
+        ]
+        if ended:
+            return max(ended, key=lambda t: str(t.get("ended_at") or ""))
+        for t in reversed(self.evaluation.get("trials") or []):
             if t.get("editable"):
                 return t
         return None
@@ -261,7 +268,8 @@ def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> li
         empty = Key("", DISABLED)
         return [done, empty, empty, hold, *_label_row_keys(snapshot, snapshot.editable_trial()), arms_tab]
 
-    # BETWEEN TRIALS: top row = MOVE+GO, SCENE RDY, (empty), HOLD; bottom row = labels (for latest editable) + ARMS
+    # Between trials: key 2 (index 2) is GO START (smooth move to scene start pose),
+    # and bottom keys 4..6 are one-tap labels for the previous/editable trial.
     idx = int(trial.get("index", 0))
     ready = snapshot.is_scene_ready()
     scene_num, scene = snapshot.trial_scene(trial)
@@ -286,8 +294,33 @@ def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> li
         live=ready,
         detail=f"Scene {scene_num}" if scene_num else ("Ready" if ready else "Press"),
     )
-    empty = Key("", DISABLED)
-    return [start_key, scene_key, empty, hold, *_label_row_keys(snapshot, snapshot.editable_trial()), arms_tab]
+    go_start_key = (
+        Key(
+            "GO START",
+            HOLDING,
+            ({"command": "eval:go_start"},),
+            icon="home",
+            detail=f"S{scene_num}" if scene_num else "Pose",
+            done="At start pose",
+        )
+        if has_pose
+        else Key("GO START", DISABLED, icon="home", reason="Scene has no saved start pose")
+    )
+    prev_trial = snapshot.editable_trial()
+    rerun_key = (
+        Key(
+            f"RERUN T{int(prev_trial['index']) + 1:02d}",
+            DISCARD,
+            ({"command": "eval:rerun_prev"},),
+            icon="stop",
+            hold_s=0.6,
+            detail="Hold",
+            done=f"Re-running T{int(prev_trial['index']) + 1:02d}",
+        )
+        if prev_trial is not None
+        else arms_tab
+    )
+    return [start_key, scene_key, go_start_key, hold, *_label_row_keys(snapshot, prev_trial), rerun_key]
 
 
 def eval_screen_lines(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> tuple[str, str]:

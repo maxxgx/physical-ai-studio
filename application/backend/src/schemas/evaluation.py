@@ -496,7 +496,10 @@ class Evaluation(EvaluationSummary):
         self.next_trial = next((trial.index for trial in self.trials if trial.status == "pending"), None)
         editable = latest_editable(self.trials)
         for trial in self.trials:
-            trial.editable = trial.index == editable
+            # Any ended trial can be edited (labels, vibe, score, note) when no trial is currently running.
+            trial.editable = (editable is not None and trial.status in {"stopped", "scored"}) or (
+                trial.index == editable
+            )
         self.model_scores = model_scores(self.models, self.trials)
         return self
 

@@ -1178,18 +1178,23 @@ class EvaluationRunner:
         return trial.model_copy(update={"held_at": held.held_at})
 
     async def reset_trial(self, project_id: UUID, evaluation_id: UUID, index: int, attempt: int) -> EvaluationTrial:
-        """Run ``attempt`` again (Prepare retry): an unscored attempt that ran (interrupted, stopped, or running).
+        """Run ``attempt`` again: works for an unscored attempt OR a previously scored trial (re-run).
 
-        A scored trial is never reset: its result stands and the evaluation may be finished.
+        Refused if another trial in the evaluation is currently running.
 
         Raises:
-            EvaluationError: The trial is scored, has not run, or another attempt started (409).
+            EvaluationError: Another trial is running, the trial has not run, or another attempt started (409).
         """
         async with self._locks[evaluation_id]:
             _evaluation, trial = await self._read(project_id, evaluation_id, index)
-            if trial.attempt != attempt or trial.status not in {"running", "stopped"}:
+            if trial.attempt != attempt or trial.status not in {"running", "stopped", "scored"}:
                 raise _not_abortable(trial, attempt)
             running = self._running.get(evaluation_id)
+            if running is not None and running.index != index:
+                raise EvaluationError(
+                    f"Trial {running.index} is running; stop it before re-running another trial.",
+                    error_code="trial_running",
+                )
             if trial.status == "running" and running is not None and running.index == index:
                 if running.phase != "running":
                     raise EvaluationError(f"Trial {index} is stopping already.", error_code="trial_stopping")

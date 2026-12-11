@@ -25,6 +25,7 @@ import { trialModel, trialNumber, trialScene } from './run/run-model';
 import shared from './evaluations.module.css';
 
 const RESULT = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/result';
+const RESET_TRIAL = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}/reset';
 
 /**
  * The result, labels and note of one attempt of one trial, frozen when the editor opens: never "whichever trial is
@@ -37,10 +38,13 @@ export const TrialEditorDialog = ({
     evaluation,
     trial,
     close,
+    onRerun,
 }: {
     evaluation: SchemaEvaluation;
     trial: SchemaEvaluationTrial;
     close: () => void;
+    /** Optional callback invoked after resetting this trial back to pending so it can be re-run. */
+    onRerun?: () => void;
 }) => {
     const { project_id } = useProjectId();
     const evaluation_id = evaluation.id ?? '';
@@ -52,6 +56,9 @@ export const TrialEditorDialog = ({
     const [vibe, setVibe] = useState<number | null>(trial.vibe_score ?? null);
     const [error, setError] = useState<string | null>(null);
     const save = $api.useMutation('post', RESULT, {
+        meta: { awaits: evaluationInvalidates(project_id, evaluation_id) },
+    });
+    const resetTrial = $api.useMutation('post', RESET_TRIAL, {
         meta: { awaits: evaluationInvalidates(project_id, evaluation_id) },
     });
 
@@ -85,6 +92,23 @@ export const TrialEditorDialog = ({
             close();
         } catch (failure) {
             setError(errorMessage(failure, 'The trial was not saved.'));
+        }
+    };
+
+    const rerun = async () => {
+        if (attempt < 1) {
+            return;
+        }
+        setError(null);
+        try {
+            await resetTrial.mutateAsync({
+                params: { path: { project_id, evaluation_id, index: trial.index } },
+                body: { attempt },
+            });
+            close();
+            onRerun?.();
+        } catch (failure) {
+            setError(errorMessage(failure, 'Could not reset this trial to re-run.'));
         }
     };
 
@@ -146,6 +170,11 @@ export const TrialEditorDialog = ({
                 )}
             </Content>
             <ButtonGroup>
+                {attempt >= 1 && (trial.status === 'scored' || trial.status === 'stopped') && (
+                    <Button variant='negative' isPending={resetTrial.isPending} onPress={() => void rerun()}>
+                        Re-run trial
+                    </Button>
+                )}
                 <Button variant='secondary' onPress={close}>
                     Cancel
                 </Button>
