@@ -692,9 +692,19 @@
 .saved {
     display: flex;
     align-items: center;
-    gap: var(--spectrum-global-dimension-size-100);
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: var(--spectrum-global-color-gray-75);
+    border: 1px solid var(--spectrum-global-color-gray-300);
     font-size: var(--spectrum-global-dimension-font-size-75);
     color: var(--spectrum-global-color-gray-800);
+}
+
+.saved > span:nth-child(2) {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .saved b {
@@ -712,10 +722,17 @@
     border: none;
     background: none;
     padding: 0;
-    color: var(--spectrum-global-color-blue-600);
+    color: #7ab8ff;
     fill: currentColor;
     font: inherit;
+    text-decoration: none;
+    white-space: nowrap;
+    flex: none;
     cursor: pointer;
+}
+
+.linkButton:hover {
+    text-decoration: underline;
 }
 
 .labels {
@@ -746,6 +763,9 @@
 
 .pushDown {
     margin-top: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--spectrum-global-dimension-size-150);
 }
 
 .score {
@@ -770,11 +790,23 @@
 }
 
 .scoreButton.ok {
-    border-color: color-mix(in srgb, #2d9d78 60%, transparent);
+    border-color: color-mix(in srgb, #26ab66 65%, transparent);
+    background: color-mix(in srgb, #26ab66 22%, var(--spectrum-global-color-gray-100));
+    color: #5ce09a;
+}
+
+.scoreButton.ok:hover:not(:disabled) {
+    background: color-mix(in srgb, #26ab66 34%, var(--spectrum-global-color-gray-100));
 }
 
 .scoreButton.fail {
-    border-color: color-mix(in srgb, #e68619 60%, transparent);
+    border-color: color-mix(in srgb, #e34850 65%, transparent);
+    background: color-mix(in srgb, #e34850 20%, var(--spectrum-global-color-gray-100));
+    color: #ff858c;
+}
+
+.scoreButton.fail:hover:not(:disabled) {
+    background: color-mix(in srgb, #e34850 32%, var(--spectrum-global-color-gray-100));
 }
 
 .scoreButton .kbd {

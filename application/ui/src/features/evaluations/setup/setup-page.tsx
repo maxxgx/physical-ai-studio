@@ -179,6 +179,9 @@ const EnvironmentCard = ({
     const selected = environments.find(({ id }) => id === body.environment_id);
     const robotProblem = problemsFor(problems, 'environment_id').find((item) => item.code !== 'no_environment');
     const isEmpty = !body.environment_id;
+    const robotsCount = selected?.robots?.length ?? 0;
+    const camerasCount = selected?.cameras?.length ?? 0;
+    const hasLeader = (selected?.robots ?? []).some((robot) => robot.tele_operator.type === 'robot');
 
     return (
         <section
@@ -188,14 +191,21 @@ const EnvironmentCard = ({
         >
             <div className={classes.cardHead}>
                 <h3 className={classes.cardTitle}>Environment</h3>
-                <span className={classes.envBadge} data-tone={isEmpty ? 'warn' : undefined}>
+                <span className={classes.envBadge} data-tone={isEmpty ? 'warn' : 'ok'}>
                     {selected ? 'Selected' : 'Required'}
                 </span>
+                {selected && (
+                    <span className={classes.muted}>
+                        {robotsCount > 0 ? `${robotsCount} robot${robotsCount === 1 ? '' : 's'}` : null}
+                        {robotsCount > 0 && camerasCount > 0 ? ' · ' : null}
+                        {camerasCount > 0 ? `${camerasCount} camera${camerasCount === 1 ? '' : 's'}` : null}
+                    </span>
+                )}
             </div>
             <Picker
-                label='Robot'
+                aria-label='Robot'
                 width='100%'
-                placeholder='Pick a robot'
+                placeholder='Pick a robot environment…'
                 items={environments}
                 selectedKey={body.environment_id ?? null}
                 onSelectionChange={(key) =>
@@ -206,6 +216,17 @@ const EnvironmentCard = ({
             >
                 {(environment) => <Item key={environment.id}>{environment.name}</Item>}
             </Picker>
+            {selected ? (
+                hasLeader && (
+                    <div className={classes.envMeta}>
+                        <span>Leader arm configured (optional manual control)</span>
+                    </div>
+                )
+            ) : (
+                <div className={classes.envMeta}>
+                    Pick the robot environment you want to evaluate on before starting.
+                </div>
+            )}
         </section>
     );
 };

@@ -90,19 +90,19 @@
 
 /* Environment card at top of Setup */
 .envCard {
-    border-color: color-mix(in srgb, var(--spectrum-global-color-blue-500) 45%, var(--spectrum-global-color-gray-300));
+    border-color: color-mix(in srgb, #378ef0 48%, var(--spectrum-global-color-gray-300));
     background: linear-gradient(
         180deg,
-        color-mix(in srgb, var(--spectrum-global-color-blue-500) 7%, transparent),
-        var(--spectrum-global-color-gray-100) 72%
+        color-mix(in srgb, #378ef0 9%, transparent),
+        var(--spectrum-global-color-gray-100) 74%
     );
 }
 
 .envCard[data-empty='true'] {
-    border-color: color-mix(in srgb, #e68619 65%, var(--spectrum-global-color-gray-300));
+    border-color: color-mix(in srgb, #e68619 70%, var(--spectrum-global-color-gray-300));
     background: linear-gradient(
         180deg,
-        color-mix(in srgb, #e68619 10%, transparent),
+        color-mix(in srgb, #e68619 12%, transparent),
         var(--spectrum-global-color-gray-100) 75%
     );
 }
@@ -110,18 +110,39 @@
 .envBadge {
     display: inline-flex;
     align-items: center;
-    height: 20px;
-    padding: 0 8px;
+    gap: 5px;
+    height: 21px;
+    padding: 0 9px;
     border-radius: 999px;
     font-size: var(--spectrum-global-dimension-font-size-50);
     font-weight: 600;
-    background: color-mix(in srgb, var(--spectrum-global-color-blue-500) 18%, transparent);
-    color: var(--spectrum-global-color-blue-700);
+    background: color-mix(in srgb, #378ef0 20%, transparent);
+    color: #8bc1ff;
+}
+
+.envBadge[data-tone='ok'] {
+    background: color-mix(in srgb, #26ab66 18%, transparent);
+    color: #5ce09a;
 }
 
 .envBadge[data-tone='warn'] {
     background: color-mix(in srgb, #e68619 20%, transparent);
-    color: #f5a54a;
+    color: #f6b05c;
+}
+
+.envMeta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: var(--spectrum-global-dimension-size-100);
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    color: var(--spectrum-global-color-gray-700);
+}
+
+.envMeta b {
+    color: var(--spectrum-global-color-gray-900);
+    font-weight: 600;
 }
 
 .fieldHead {
@@ -339,16 +360,23 @@
 .label {
     display: inline-flex;
     align-items: center;
-    gap: var(--spectrum-global-dimension-size-75);
+    gap: 6px;
     height: 28px;
-    padding: 0 var(--spectrum-global-dimension-size-75) 0 var(--spectrum-global-dimension-size-125);
-    border: 1px solid var(--spectrum-global-color-gray-400);
-    border-radius: 14px;
-    background: transparent;
+    padding: 0 8px 0 10px;
+    border: 1px solid color-mix(in srgb, var(--tone, var(--spectrum-global-color-gray-500)) 55%, var(--spectrum-global-color-gray-400));
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--tone, transparent) 16%, var(--spectrum-global-color-gray-200));
     color: var(--spectrum-global-color-gray-900);
     font: inherit;
     font-size: var(--spectrum-global-dimension-font-size-75);
+    font-weight: 600;
     cursor: pointer;
+    transition: border-color 0.12s, filter 0.12s;
+}
+
+.label:hover {
+    border-color: var(--tone-strong, var(--spectrum-global-color-gray-700));
+    filter: brightness(1.08);
 }
 
 .label[data-problem='true'] {
@@ -411,32 +439,47 @@
 }
 
 .stepper {
-    display: inline-grid;
-    grid-template-columns: 32px 44px 32px;
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) 32px;
+    width: 100%;
     align-items: center;
-    height: 32px;
+    height: 34px;
     border: 1px solid var(--spectrum-global-color-gray-400);
     border-radius: var(--spectrum-alias-border-radius-regular);
+    background: var(--spectrum-global-color-gray-50);
     overflow: hidden;
 }
 
 .stepper button {
     height: 100%;
     border: none;
-    background: var(--spectrum-global-color-gray-200);
+    background: transparent;
     color: var(--spectrum-global-color-gray-900);
     cursor: pointer;
     font: inherit;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.stepper button:hover:not(:disabled) {
+    background: var(--spectrum-global-color-gray-200);
 }
 
 .stepper button:disabled {
-    opacity: 0.4;
+    opacity: 0.38;
     cursor: default;
 }
 
 .stepper output {
-    text-align: center;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    border-left: 1px solid var(--spectrum-global-color-gray-300);
+    border-right: 1px solid var(--spectrum-global-color-gray-300);
     font-variant-numeric: tabular-nums;
+    font-weight: 500;
 }
 
 .orders {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { CSSProperties, useEffect, useMemo, useState } from 'react';
 
 import {
     ActionButton,
@@ -46,6 +46,18 @@ import classes from './results-view.module.css';
 
 const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
 const RESET_TO_DRAFT = `${EVALUATION}/reset-to-draft`;
+
+const VIBE_COLORS: Record<number, string> = {
+    1: '#ff7e85',
+    2: '#f6b05c',
+    3: '#f5d842',
+    4: '#7ab8ff',
+    5: '#5ce09a',
+};
+
+const vibeStyle = (score: number): CSSProperties => ({
+    '--vibe-tone': VIBE_COLORS[Math.min(5, Math.max(1, Math.round(score)))] ?? '#7ab8ff',
+}) as CSSProperties;
 
 /** How often, and how many times, a missing trial still is asked for again before it reads "No preview". */
 export const THUMBNAIL_RETRY = { ms: 5000, times: 24 };
@@ -258,7 +270,9 @@ const TrialSheet = ({
                         <dt>Vibe</dt>
                         <dd>
                             {trial.vibe_score != null ? (
-                                <span className={classes.vibePill}>{trial.vibe_score}/5</span>
+                                <span className={classes.vibePill} style={vibeStyle(trial.vibe_score)}>
+                                    {trial.vibe_score}/5
+                                </span>
                             ) : (
                                 '—'
                             )}
@@ -367,6 +381,8 @@ const Grid = ({
     onModelSearch,
     unseenOnly,
     onUnseenOnly,
+    vibe4Only,
+    onVibe4Only,
     selectedModelId,
     onSelectModel,
     visibleModelIds,
@@ -380,6 +396,8 @@ const Grid = ({
     onModelSearch: (value: string) => void;
     unseenOnly: boolean;
     onUnseenOnly: (value: boolean) => void;
+    vibe4Only: boolean;
+    onVibe4Only: (value: boolean) => void;
     selectedModelId: string | null;
     onSelectModel: (modelId: string | null) => void;
     visibleModelIds: string[];
@@ -426,6 +444,14 @@ const Grid = ({
                     >
                         Unseen set only
                     </button>
+                    <button
+                        type='button'
+                        className={classes.filterChip}
+                        aria-pressed={vibe4Only}
+                        onClick={() => onVibe4Only(!vibe4Only)}
+                    >
+                        Vibe ≥ 4.0
+                    </button>
                     {selectedModelId && (
                         <button
                             type='button'
@@ -436,6 +462,9 @@ const Grid = ({
                             Clear model filter ✕
                         </button>
                     )}
+                    <span className={classes.filterHint}>
+                        {`Showing ${rows.length} of ${evaluation.models.length} · click a model to filter trials`}
+                    </span>
                 </div>
             )}
             <table className={classes.grid} aria-label='Results'>
@@ -455,16 +484,28 @@ const Grid = ({
                             </th>
                         ))}
                         <th className={classes.scoreHead}>Success</th>
-                        <th className={classes.scoreHead}>Vibe</th>
+                        <th className={classes.scoreHead}>Avg Vibe</th>
+                        <th className={classes.scoreHead}>Avg Time</th>
                     </tr>
                 </thead>
                 <tbody>
                     {rows.map((model, rankIndex) => {
                         const own = trials.filter((trial) => trial.model_id === model.model_id);
+                        const scoredOwn = own.filter((trial) => trial.status === 'scored');
+                        const pct =
+                            scoredOwn.length > 0
+                                ? Math.round(
+                                      (100 * scoredOwn.filter((t) => t.result === 'success').length) / scoredOwn.length
+                                  )
+                                : null;
                         const vibes = own
                             .map((t) => t.vibe_score)
                             .filter((v): v is number => typeof v === 'number');
                         const avgVibe = avgNumber(vibes);
+                        const times = scoredOwn
+                            .map((t) => trialSeconds(t))
+                            .filter((s): s is number => s !== null);
+                        const avgSec = avgNumber(times);
                         const trained = results.find((result) => result.model_id === model.model_id)?.trained_on_set;
                         const isSelected = selectedModelId === model.model_id;
                         return (
@@ -538,14 +579,26 @@ const Grid = ({
                                     );
                                 })}
                                 <td>
-                                    <ModelScore trials={own} finishedEarly={!!evaluation.finished_early} />
+                                    <span className={classes.rateWrap}>
+                                        {pct !== null && (
+                                            <span className={classes.rateTrack} aria-hidden>
+                                                <i style={{ width: `${pct}%` }} />
+                                            </span>
+                                        )}
+                                        <ModelScore trials={own} finishedEarly={!!evaluation.finished_early} />
+                                    </span>
                                 </td>
                                 <td>
                                     {avgVibe !== null ? (
-                                        <span className={classes.vibePill}>{avgVibe.toFixed(1)}</span>
+                                        <span className={classes.vibePill} style={vibeStyle(avgVibe)}>
+                                            {avgVibe.toFixed(1)}
+                                        </span>
                                     ) : (
                                         <span className={classes.muted}>—</span>
                                     )}
+                                </td>
+                                <td className={classes.muted}>
+                                    {avgSec !== null ? formatDuration(avgSec) : '—'}
                                 </td>
                             </tr>
                         );
@@ -628,7 +681,9 @@ const Trials = ({
                             </td>
                             <td>
                                 {trial.vibe_score != null ? (
-                                    <span className={classes.vibePill}>{trial.vibe_score}/5</span>
+                                    <span className={classes.vibePill} style={vibeStyle(trial.vibe_score)}>
+                                        {trial.vibe_score}/5
+                                    </span>
                                 ) : (
                                     <span className={classes.muted}>—</span>
                                 )}
@@ -674,9 +729,10 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
     const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
     const [isDeleting, setIsDeleting] = useState(false);
     const [isEditingSetup, setIsEditingSetup] = useState(false);
-    const [rankBy, setRankBy] = useState<ModelRankBy>('slot');
+    const [rankBy, setRankBy] = useState<ModelRankBy>('success');
     const [modelSearch, setModelSearch] = useState('');
     const [unseenOnly, setUnseenOnly] = useState(false);
+    const [vibe4Only, setVibe4Only] = useState(false);
     const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
     const [trialResultFilter, setTrialResultFilter] = useState<'all' | 'success' | 'fail'>('all');
     const [trialSceneFilter, setTrialSceneFilter] = useState<string>('all');
@@ -708,11 +764,14 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
             const avgTime = avgNumber(times) ?? Number.POSITIVE_INFINITY;
             return { model, slot, rate, avgVibe, avgTime };
         });
-        const filtered = scoredMeta.filter(({ model }) => {
+        const filtered = scoredMeta.filter(({ model, avgVibe }) => {
             if (q && !model.name.toLowerCase().includes(q) && !formatText(model).toLowerCase().includes(q)) {
                 return false;
             }
             if (unseenOnly && trainedIds.has(model.model_id)) {
+                return false;
+            }
+            if (vibe4Only && avgVibe < 4) {
                 return false;
             }
             return true;
@@ -724,7 +783,7 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
             return a.slot - b.slot;
         });
         return filtered.map(({ model }) => model.model_id);
-    }, [allTrials, evaluation.models, modelSearch, rankBy, results?.models, unseenOnly]);
+    }, [allTrials, evaluation.models, modelSearch, rankBy, results?.models, unseenOnly, vibe4Only]);
 
     const visibleTrials = useMemo(() => {
         const visibleSet = new Set(visibleModelIds);
@@ -834,6 +893,8 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                     onModelSearch={setModelSearch}
                     unseenOnly={unseenOnly}
                     onUnseenOnly={setUnseenOnly}
+                    vibe4Only={vibe4Only}
+                    onVibe4Only={setVibe4Only}
                     selectedModelId={selectedModelId}
                     onSelectModel={setSelectedModelId}
                     visibleModelIds={visibleModelIds}
