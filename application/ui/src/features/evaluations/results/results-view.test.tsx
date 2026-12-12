@@ -234,4 +234,69 @@ describe('Results', () => {
         await userEvent.click(within(dialog).getByRole('button', { name: 'Delete, keep recordings' }));
         await waitFor(() => expect(deletes).toEqual(['?recordings=keep']));
     });
+
+    it('opens the Ghost Replay comparison dialog for scenes with 2+ recorded trials', async () => {
+        const twoModels = [
+            ...MODELS,
+            {
+                model_id: 'model-b',
+                backend: 'openvino',
+                device: 'auto',
+                variant: 'original' as const,
+                name: 'Variant B 30k',
+            },
+        ];
+        server.use(
+            http.get('/api/dataset/{dataset_id}', () =>
+                HttpResponse.json({
+                    id: 'dataset-eval',
+                    name: 'Eval recordings',
+                    environment_id: null,
+                    read_only: false,
+                } as never)
+            ),
+            http.get('/api/dataset/{dataset_id}/episodes/{episode_index}', ({ params }) =>
+                HttpResponse.json({
+                    episode_index: Number(params.episode_index),
+                    length: 150,
+                    fps: 30,
+                    tasks: ['Pour vial'],
+                    actions: [
+                        [10, 20],
+                        [15, 25],
+                    ],
+                    action_keys: ['left_elbow.pos', 'right_elbow.pos'],
+                    videos: {
+                        'observation.images.overhead': { start: 0, end: 5, path: 'videos/overhead.mp4' },
+                    },
+                })
+            )
+        );
+        renderResults(
+            evaluationOf(
+                [
+                    SCORED(0, { model_id: 'model-a', scene_id: 's1', episode_index: 0, result: 'success' }),
+                    SCORED(1, { model_id: 'model-b', scene_id: 's1', episode_index: 1, result: 'fail' }),
+                    SCORED(2, { model_id: 'model-a', scene_id: 's2', episode_index: 2, result: 'success' }),
+                ],
+                { models: twoModels, status: 'finished' }
+            ),
+            [
+                getMockedModelResult({ model_id: 'model-a' }),
+                getMockedModelResult({ model_id: 'model-b' }),
+            ]
+        );
+
+        const compareBtn = await screen.findByRole('button', { name: 'Ghost replay Scene 1' });
+        expect(compareBtn).toHaveTextContent('Ghost replay (2)');
+        expect(screen.queryByRole('button', { name: 'Ghost replay Scene 2' })).not.toBeInTheDocument();
+
+        await userEvent.click(compareBtn);
+        const dialog = await screen.findByRole('dialog');
+        expect(within(dialog).getByTestId('scene-ghost-replay')).toBeInTheDocument();
+        expect(await within(dialog).findByText('pi05 SPS (s26c)')).toBeInTheDocument();
+        expect(within(dialog).getByText('Variant B 30k')).toBeInTheDocument();
+        expect(within(dialog).getByRole('button', { name: 'Motion Diff' })).toHaveAttribute('aria-pressed', 'true');
+        expect(within(dialog).getByLabelText('Highlight behavior')).toHaveValue('solo');
+    });
 });

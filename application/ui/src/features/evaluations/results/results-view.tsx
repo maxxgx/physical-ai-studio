@@ -41,7 +41,9 @@ import { SetupLocationState } from '../setup/setup-page';
 import { SlotSwatch } from '../slot-swatch';
 import { TrialEditorDialog } from '../trial-editor';
 import { newEvaluationUrl } from '../urls';
+import { SceneGhostReplayDialog, sceneRecordedTrials } from './scene-ghost-replay';
 
+import ghostClasses from './scene-ghost-replay.module.css';
 import classes from './results-view.module.css';
 
 const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
@@ -387,6 +389,7 @@ const Grid = ({
     onSelectModel,
     visibleModelIds,
     onOpen,
+    onCompareScene,
 }: {
     evaluation: SchemaEvaluation;
     results: SchemaModelResult[];
@@ -402,6 +405,7 @@ const Grid = ({
     onSelectModel: (modelId: string | null) => void;
     visibleModelIds: string[];
     onOpen: (trial: SchemaEvaluationTrial) => void;
+    onCompareScene: (sceneIndex: number) => void;
 }) => {
     const { project_id } = useProjectId();
     const trials = evaluation.trials ?? [];
@@ -472,17 +476,32 @@ const Grid = ({
                     <tr>
                         {evaluation.models.length > 1 && <th>#</th>}
                         <th />
-                        {evaluation.scenes.map((scene, index) => (
-                            <th key={scene.id} className={classes.sceneHead}>
-                                {scene.photo ? (
-                                    <img src={scenePhotoUrl(project_id, scene.photo)} alt='' />
-                                ) : (
-                                    <span className={classes.noPhoto} />
-                                )}
-                                <b>Scene {index + 1}</b>
-                                <span>{scene.name}</span>
-                            </th>
-                        ))}
+                        {evaluation.scenes.map((scene, index) => {
+                            const recordedCount = evaluation.dataset_id
+                                ? sceneRecordedTrials(evaluation, scene.id ?? '').length
+                                : 0;
+                            return (
+                                <th key={scene.id} className={classes.sceneHead}>
+                                    {scene.photo ? (
+                                        <img src={scenePhotoUrl(project_id, scene.photo)} alt='' />
+                                    ) : (
+                                        <span className={classes.noPhoto} />
+                                    )}
+                                    <b>Scene {index + 1}</b>
+                                    <span>{scene.name}</span>
+                                    {recordedCount >= 2 && (
+                                        <button
+                                            type='button'
+                                            className={ghostClasses.compareButton}
+                                            onClick={() => onCompareScene(index)}
+                                            aria-label={`Ghost replay Scene ${index + 1}`}
+                                        >
+                                            {`Ghost replay (${recordedCount})`}
+                                        </button>
+                                    )}
+                                </th>
+                            );
+                        })}
                         <th className={classes.scoreHead}>Success</th>
                         <th className={classes.scoreHead}>Avg Vibe</th>
                         <th className={classes.scoreHead}>Avg Time</th>
@@ -726,6 +745,7 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
         params: { path: { project_id } },
     });
     const [open, setOpen] = useState<SchemaEvaluationTrial | null>(null);
+    const [compareSceneIdx, setCompareSceneIdx] = useState<number | null>(null);
     const [editing, setEditing] = useState<SchemaEvaluationTrial | null>(null);
     const [isDeleting, setIsDeleting] = useState(false);
     const [isEditingSetup, setIsEditingSetup] = useState(false);
@@ -899,6 +919,7 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                     onSelectModel={setSelectedModelId}
                     visibleModelIds={visibleModelIds}
                     onOpen={setOpen}
+                    onCompareScene={setCompareSceneIdx}
                 />
             </section>
             <div className={classes.trialsHead}>
@@ -943,6 +964,16 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
             <section className={classes.card}>
                 <Trials evaluation={evaluation} trials={visibleTrials} onOpen={setOpen} />
             </section>
+            <DialogContainer onDismiss={() => setCompareSceneIdx(null)}>
+                {compareSceneIdx !== null && evaluation.scenes[compareSceneIdx] !== undefined && (
+                    <SceneGhostReplayDialog
+                        evaluation={evaluation}
+                        scene={evaluation.scenes[compareSceneIdx]}
+                        sceneIndex={compareSceneIdx}
+                        close={() => setCompareSceneIdx(null)}
+                    />
+                )}
+            </DialogContainer>
             <DialogContainer onDismiss={() => setOpen(null)}>
                 {open !== null && (
                     <TrialSheet
