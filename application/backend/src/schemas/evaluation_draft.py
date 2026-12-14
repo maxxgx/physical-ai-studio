@@ -14,7 +14,7 @@ from uuid import UUID  # noqa: TC003 - pydantic resolves annotations at runtime
 from pydantic import BaseModel, ConfigDict, Field
 
 from schemas.base import UTCDatetime
-from schemas.evaluation import MAX_LABELS, EvaluationControl, LabelWrite, ScheduleOrder
+from schemas.evaluation import MAX_LABELS, EvaluationControl, LabelColor, LabelWrite, ScheduleOrder
 from schemas.model_export import VariantId
 from schemas.runtime_session import ExecutionConfig
 
@@ -26,6 +26,9 @@ class DraftModel(BaseModel):
     backend: str
     variant: VariantId = "original"
     device: str | None = Field(None, description="None runs it on the draft's ``device``")
+    color: LabelColor | None = Field(
+        None, description="Optional custom colour for this model; None uses the default slot colour"
+    )
     execution: ExecutionConfig | None = Field(
         None,
         description="Per-model execution override; None runs it with the draft's ``control.execution``",

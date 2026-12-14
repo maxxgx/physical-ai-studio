@@ -98,8 +98,49 @@ export const derivePhase = (evaluation: SchemaEvaluation, inFlight: InFlight): R
     return next === null ? { kind: 'finished' } : { kind: 'between', trial: next };
 };
 
-export const trialModel = (evaluation: SchemaEvaluation, trial: SchemaEvaluationTrial | null | undefined) =>
-    trial ? evaluation.models.find((model) => model.model_id === trial.model_id) : undefined;
+export const trialSlot = (evaluation: SchemaEvaluation, trial: SchemaEvaluationTrial | null | undefined): number => {
+    if (!trial) {
+        return 0;
+    }
+    if (trial.model_slot != null && trial.model_slot >= 0 && trial.model_slot < evaluation.models.length) {
+        return trial.model_slot;
+    }
+    return Math.max(
+        0,
+        evaluation.models.findIndex((model) => model.model_id === trial.model_id)
+    );
+};
+
+export const trialModel = (evaluation: SchemaEvaluation, trial: SchemaEvaluationTrial | null | undefined) => {
+    if (!trial) {
+        return undefined;
+    }
+    if (trial.model_slot != null && trial.model_slot >= 0 && trial.model_slot < evaluation.models.length) {
+        return evaluation.models[trial.model_slot];
+    }
+    return evaluation.models.find((model) => model.model_id === trial.model_id);
+};
+
+/** Whether ``trial`` belongs to ``evaluation.models[slot]``. */
+export const trialBelongsToSlot = (
+    evaluation: SchemaEvaluation,
+    trial: SchemaEvaluationTrial,
+    slot: number
+): boolean => trialSlot(evaluation, trial) === slot;
+
+/** Display name for one model entry: adds execution mode suffix when the same model appears in multiple slots. */
+export const modelDisplayName = (evaluation: Pick<SchemaEvaluation, 'models' | 'control'>, slot: number): string => {
+    const model = evaluation.models[slot];
+    if (!model) {
+        return '';
+    }
+    const duplicates = evaluation.models.filter((other) => other.model_id === model.model_id).length > 1;
+    if (!duplicates) {
+        return model.name;
+    }
+    const mode = model.execution?.mode ?? evaluation.control?.execution?.mode ?? 'sync';
+    return `${model.name} (${executionModeShort(mode)})`;
+};
 
 /** A model's slot in this evaluation: its pick order. */
 export const slotOf = (evaluation: SchemaEvaluation, model_id: string) =>

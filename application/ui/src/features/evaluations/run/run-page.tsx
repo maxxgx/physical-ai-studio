@@ -29,13 +29,23 @@ import { EvaluationNotFound } from '../list/evaluations-layout';
 import { cameraPhoto, frameReference, sceneCameras, useSceneAlignment } from '../scene-camera';
 import { ScoreDots } from '../score-dots';
 import { SetupLocationState } from '../setup/setup-page';
-import { slotClass, SlotSwatch } from '../slot-swatch';
+import { slotClass, slotStyle, SlotSwatch } from '../slot-swatch';
 import { TrialEditorDialog } from '../trial-editor';
 import { newEvaluationUrl } from '../urls';
 import { isNotFound, useEvaluationId } from '../use-evaluation-id';
 import { useWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
 import { ArmSteps, poseOffsets, TAKEOVER_MAX_DEG, takeoverJump, useArmReadings, WITHIN_DEG } from './arm-card';
-import { latestScored, RunPhase, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from './run-model';
+import {
+    latestScored,
+    modelDisplayName,
+    RunPhase,
+    sceneNumber,
+    trialBelongsToSlot,
+    trialModel,
+    trialNumber,
+    trialScene,
+    trialSlot,
+} from './run-model';
 import { ArmPillKind, isReadyToStart, RunPanel, useIsSimulatedRobot } from './run-panel';
 import { TakeoverDialog } from './takeover-dialog';
 import { LeaveController, useLeave } from './use-leave';
@@ -192,12 +202,15 @@ const QueueTile = ({
                   : isCurrent && phase.kind === 'stopping'
                     ? 'Stopping'
                     : '';
+    const slot = trialSlot(evaluation, trial);
+    const displayName = modelDisplayName(evaluation, slot);
+    const tileSlotStyle = model?.color ? slotStyle(slot, model.color) : undefined;
     const inner = (
         <>
             <span className={classes.tileTop}>
                 <b>{trialNumber(trial.index)}</b>
-                <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />
-                <span className={classes.tileModel}>{model?.name}</span>
+                <SlotSwatch slot={slot} color={model?.color} />
+                <span className={classes.tileModel}>{displayName}</span>
             </span>
             <span className={classes.tileBottom}>
                 <span>Scene {sceneNumber(evaluation, trial.scene_id)}</span>
@@ -211,14 +224,14 @@ const QueueTile = ({
         </>
     );
     const title = canEdit
-        ? `${model?.name ?? ''} · Scene ${sceneNumber(evaluation, trial.scene_id)} — click to edit labels or re-run`
-        : `${model?.name ?? ''} · Scene ${sceneNumber(evaluation, trial.scene_id)}`;
+        ? `${displayName} · Scene ${sceneNumber(evaluation, trial.scene_id)} — click to edit labels or re-run`
+        : `${displayName} · Scene ${sceneNumber(evaluation, trial.scene_id)}`;
     if (canEdit) {
         return (
             <button
                 type='button'
-                className={clsx(classes.tile, slotClass(slotOf(evaluation, trial.model_id)))}
-                style={{ cursor: 'pointer', textAlign: 'start', font: 'inherit' }}
+                className={clsx(classes.tile, slotClass(slot))}
+                style={{ cursor: 'pointer', textAlign: 'start', font: 'inherit', ...tileSlotStyle }}
                 data-current={isCurrent}
                 data-status={trial.status}
                 title={title}
@@ -231,7 +244,8 @@ const QueueTile = ({
     }
     return (
         <div
-            className={clsx(classes.tile, slotClass(slotOf(evaluation, trial.model_id)))}
+            className={clsx(classes.tile, slotClass(slot))}
+            style={tileSlotStyle}
             data-current={isCurrent}
             data-status={trial.status}
             title={title}
@@ -292,13 +306,13 @@ const ResultsSoFar = ({ evaluation, onClose }: { evaluation: SchemaEvaluation; o
                     </tr>
                 </thead>
                 <tbody>
-                    {evaluation.models.map((model) => {
-                        const own = trials.filter((trial) => trial.model_id === model.model_id);
+                    {evaluation.models.map((model, slot) => {
+                        const own = trials.filter((trial) => trialBelongsToSlot(evaluation, trial, slot));
                         const done = own.filter((trial) => trial.status === 'scored');
                         return (
-                            <tr key={model.model_id}>
+                            <tr key={`${model.model_id}-${slot}`}>
                                 <th>
-                                    <SlotSwatch slot={slotOf(evaluation, model.model_id)} /> {model.name}
+                                    <SlotSwatch slot={slot} color={model.color} /> {modelDisplayName(evaluation, slot)}
                                 </th>
                                 {evaluation.scenes.map((scene) => (
                                     <td key={scene.id}>
@@ -639,7 +653,7 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                     <Menu
                         disabledKeys={
                             guarded || isMovingToStart
-                                ? ['leave', 'finish', 'clone', 'edit-setup']
+                                ? ['leave', 'finish', 'edit', 'clone', 'reset-draft']
                                 : run.phase.kind === 'finished'
                                   ? ['finish']
                                   : []
@@ -649,17 +663,20 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
                                 leave.request(null);
                             } else if (key === 'finish') {
                                 setIsFinishing(true);
+                            } else if (key === 'edit') {
+                                navigate(newEvaluationUrl(project_id, { editId: evaluation.id ?? '' }));
                             } else if (key === 'clone') {
                                 void onRunAgain();
-                            } else if (key === 'edit-setup') {
+                            } else if (key === 'reset-draft') {
                                 setIsEditingSetup(true);
                             }
                         }}
                     >
                         <Item key='leave'>Leave, resume later</Item>
                         <Item key='finish'>Finish early…</Item>
+                        <Item key='edit'>Edit setup</Item>
                         <Item key='clone'>Clone &amp; edit</Item>
-                        <Item key='edit-setup'>Edit setup…</Item>
+                        <Item key='reset-draft'>Reset &amp; delete results…</Item>
                     </Menu>
                 </MenuTrigger>
             </WorkspaceHeader>

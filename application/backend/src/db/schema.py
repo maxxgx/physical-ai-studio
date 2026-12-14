@@ -372,6 +372,8 @@ class EvaluationTrialDB(Base):
     """The trial's index in the schedule."""
     model_id: Mapped[str] = mapped_column(Text, nullable=False)
     """No foreign key: the trial keeps its model's id after the model is deleted."""
+    model_slot: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    """Index into ``Evaluation.models`` (0..3) for multi-slot same-model runs; null falls back to model_id."""
     scene_id: Mapped[str] = mapped_column(String(64), nullable=False)
     repeat: Mapped[int] = mapped_column(Integer, nullable=False)
     prompt: Mapped[str] = mapped_column(Text, nullable=False)

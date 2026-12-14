@@ -1,4 +1,18 @@
-import { ActionButton, Icon, Item, Picker, Text, Tooltip, TooltipTrigger } from '@geti-ui/ui';
+import { CSSProperties } from 'react';
+
+import {
+    ActionButton,
+    Content,
+    Dialog,
+    DialogTrigger,
+    Heading,
+    Icon,
+    Item,
+    Picker,
+    Text,
+    Tooltip,
+    TooltipTrigger,
+} from '@geti-ui/ui';
 import { Add, Close } from '@geti-ui/ui/icons';
 
 import {
@@ -9,7 +23,8 @@ import {
 } from '../../../api/openapi-spec';
 import { defaultBackend } from '../../models/backend-selection/backend-selection';
 import { INFERENCE_BACKENDS } from '../../models/inference-backends';
-import { SlotSwatch } from '../slot-swatch';
+import { LABEL_COLORS, LabelColor } from '../labels';
+import { COLOR_HEX, SlotSwatch } from '../slot-swatch';
 import { DraftBody } from './use-evaluation-draft';
 
 import classes from './setup-page.module.css';
@@ -55,6 +70,22 @@ const executionOverride = (
     };
 };
 
+/** Pick a distinct execution mode when adding the same model a second time so comparing Sync vs RTC is one click. */
+const nextExecutionForDuplicate = (
+    existing: SchemaDraftModel[],
+    modelId: string,
+    shared: SchemaExecutionConfig | undefined
+): SchemaExecutionConfig | null => {
+    const sameModel = existing.filter((m) => m.model_id === modelId);
+    if (sameModel.length === 0) {
+        return null;
+    }
+    const defaultMode = shared?.mode ?? 'sync';
+    const usedModes = new Set(sameModel.map((m) => m.execution?.mode ?? defaultMode));
+    const candidate = (['rtc', 'sync', 'async'] as const).find((m) => !usedModes.has(m));
+    return candidate ? executionOverride(candidate, shared) : null;
+};
+
 /** The model as a draft lists it: its default format, original weights, the draft's device and execution. */
 export const draftModel = (model: SchemaModel): SchemaDraftModel => ({
     model_id: model.id ?? '',
@@ -63,11 +94,57 @@ export const draftModel = (model: SchemaModel): SchemaDraftModel => ({
         : (model.available_backends.at(0) ?? defaultBackend),
     variant: 'original',
     device: null,
+    color: null,
     execution: null,
 });
 
 export const problemsFor = (problems: SchemaDraftProblem[], field: string) =>
     problems.filter((problem) => problem.field === field || problem.field.startsWith(`${field}[`));
+
+const ModelColorPicker = ({
+    slot,
+    name,
+    color,
+    onChange,
+}: {
+    slot: number;
+    name: string;
+    color: LabelColor | null | undefined;
+    onChange: (next: LabelColor | null) => void;
+}) => (
+    <DialogTrigger type='popover'>
+        <ActionButton
+            isQuiet
+            UNSAFE_className={classes.modelColorButton}
+            aria-label={`Color of ${name}`}
+        >
+            <SlotSwatch slot={slot} color={color} />
+        </ActionButton>
+        {(close) => (
+            <Dialog size='S'>
+                <Heading>Model color</Heading>
+                <Content>
+                    <div className={classes.colorSwatches} role='group' aria-label={`Color palette for ${name}`}>
+                        {LABEL_COLORS.map((tone) => (
+                            <button
+                                key={tone}
+                                type='button'
+                                className={classes.colorSwatch}
+                                style={{ '--tone': COLOR_HEX[tone] } as CSSProperties}
+                                aria-label={tone}
+                                aria-pressed={color === tone}
+                                onClick={() => {
+                                    onChange(tone);
+                                    close();
+                                }}
+                            />
+                        ))}
+                    </div>
+                </Content>
+            </Dialog>
+        )}
+    </DialogTrigger>
+);
 
 const ModelRow = ({
     slot,
@@ -104,9 +181,15 @@ const ModelRow = ({
             className={classes.modelRowWrap}
             data-problem={problem !== null}
             data-testid={`model-row-${choice.model_id}`}
+            data-slot={slot}
         >
             <div className={classes.modelRowInner}>
-                <SlotSwatch slot={slot} />
+                <ModelColorPicker
+                    slot={slot}
+                    name={name}
+                    color={choice.color}
+                    onChange={(color) => onChange({ ...choice, color })}
+                />
                 <div style={{ minWidth: 0 }}>
                     <span className={classes.modelName} title={name}>
                         {name}
@@ -165,7 +248,7 @@ const ModelRow = ({
     );
 };
 
-/** The models to compare, in pick order (their slot colours), and a way to add one. */
+/** The models to compare, in pick order (their slot colours); same model allowed for Sync vs RTC comparison. */
 export const ModelsCard = ({
     body,
     models,
@@ -181,8 +264,19 @@ export const ModelsCard = ({
     const byId = new Map(models.map((model) => [model.id, model]));
     const isFull = picked.length >= MAX_MODELS;
     const sharedExecution = body.control?.execution;
-    const add = (model: SchemaModel | undefined) =>
-        model && update((current) => ({ ...current, models: [...(current.models ?? []), draftModel(model)] }));
+    const add = (model: SchemaModel | undefined) => {
+        if (!model) {
+            return;
+        }
+        update((current) => {
+            const existing = current.models ?? [];
+            const nextExec = nextExecutionForDuplicate(existing, model.id ?? '', current.control?.execution);
+            return {
+                ...current,
+                models: [...existing, { ...draftModel(model), execution: nextExec }],
+            };
+        });
+    };
     const parents = [
         ...new Set(
             picked
@@ -212,7 +306,7 @@ export const ModelsCard = ({
                         const model = byId.get(choice.model_id);
                         return (
                             <ModelRow
-                                key={choice.model_id}
+                                key={`${choice.model_id}-${index}`}
                                 slot={index}
                                 choice={choice}
                                 model={model}
@@ -222,17 +316,15 @@ export const ModelsCard = ({
                                 onChange={(changed) =>
                                     update((current) => ({
                                         ...current,
-                                        models: (current.models ?? []).map((other) =>
-                                            other.model_id === changed.model_id ? changed : other
+                                        models: (current.models ?? []).map((other, idx) =>
+                                            idx === index ? changed : other
                                         ),
                                     }))
                                 }
                                 onRemove={() =>
                                     update((current) => ({
                                         ...current,
-                                        models: (current.models ?? []).filter(
-                                            (other) => other.model_id !== choice.model_id
-                                        ),
+                                        models: (current.models ?? []).filter((_, idx) => idx !== index),
                                     }))
                                 }
                             />
@@ -255,22 +347,25 @@ export const ModelsCard = ({
                             isDisabled={isFull}
                             items={models}
                             disabledKeys={models
-                                .filter(
-                                    (model) =>
-                                        model.available_backends.length === 0 ||
-                                        picked.some((choice) => choice.model_id === model.id)
-                                )
+                                .filter((model) => model.available_backends.length === 0)
                                 .map((model) => model.id ?? '')}
                             selectedKey={null}
                             onSelectionChange={(key) => add(models.find((model) => model.id === key))}
                         >
-                            {(model) => (
-                                <Item key={model.id} textValue={model.name}>
-                                    {`${model.name} · ${model.policy.toUpperCase()}${
-                                        model.available_backends.length === 0 ? ' · no export' : ''
-                                    }`}
-                                </Item>
-                            )}
+                            {(model) => {
+                                const alreadyAdded = picked.some((choice) => choice.model_id === model.id);
+                                return (
+                                    <Item key={model.id} textValue={model.name}>
+                                        {`${model.name} · ${model.policy.toUpperCase()}${
+                                            model.available_backends.length === 0
+                                                ? ' · no export'
+                                                : alreadyAdded
+                                                  ? ' · compare execution'
+                                                  : ''
+                                        }`}
+                                    </Item>
+                                );
+                            }}
                         </Picker>
                     </div>
                     <Tooltip>Up to {MAX_MODELS} models</Tooltip>

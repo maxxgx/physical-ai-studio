@@ -15,7 +15,9 @@ import { Add, Remove } from '@geti-ui/ui/icons';
 
 import { SchemaExecutionConfig, SchemaModel } from '../../../api/openapi-spec';
 import { countSceneChanges, countSwaps, distinctOrders, ORDER_LABELS, planSchedule, ScheduleOrder } from '../schedule';
+import { LabelColor } from '../labels';
 import { SlotSwatch } from '../slot-swatch';
+import { executionModeShort } from './models-card';
 import { DraftBody } from './use-evaluation-draft';
 
 import classes from './setup-page.module.css';
@@ -107,10 +109,12 @@ const Stepper = ({
 /** The order of trials: scene by scene, the models in sequence ("s26c → r15"), three scenes then "N more". */
 const Schedule = ({
     names,
+    colors,
     plan,
     sceneCount,
 }: {
     names: string[];
+    colors: (LabelColor | null | undefined)[];
     plan: ReturnType<typeof planSchedule>;
     sceneCount: number;
 }) => {
@@ -138,7 +142,7 @@ const Schedule = ({
                         {sequence.map(({ modelIndex, count }, index) => (
                             <span key={index} className={classes.scheduleModel}>
                                 {index > 0 && <span aria-hidden>→</span>}
-                                <SlotSwatch slot={modelIndex} />
+                                <SlotSwatch slot={modelIndex} color={colors[modelIndex]} />
                                 {names[modelIndex]}
                                 {count > 1 && <span className={classes.muted}>×{count}</span>}
                             </span>
@@ -177,6 +181,7 @@ export const SummaryCard = ({
     notice = null,
     isStarting,
     onStart,
+    submitLabel = 'Start evaluation',
     runSettings,
 }: {
     body: DraftBody;
@@ -189,11 +194,21 @@ export const SummaryCard = ({
     notice?: string | null;
     isStarting: boolean;
     onStart: () => void;
+    /** Primary submit button label ("Start evaluation" for a new draft, "Save changes" when editing). */
+    submitLabel?: string;
     /** Run again: the control loop the copied run used. */
     runSettings: ReactNode;
 }) => {
     const picked = body.models ?? [];
-    const names = picked.map(({ model_id }) => models.find((model) => model.id === model_id)?.name ?? '—');
+    const control = body.control ?? DEFAULT_CONTROL;
+    const execution = control.execution ?? DEFAULT_CONTROL.execution;
+    const mode: SchemaExecutionConfig['mode'] = execution.mode ?? 'sync';
+    const names = picked.map((entry) => {
+        const baseName = models.find((model) => model.id === entry.model_id)?.name ?? '—';
+        const isDup = picked.filter((o) => o.model_id === entry.model_id).length > 1;
+        return isDup ? `${baseName} (${executionModeShort(entry.execution?.mode ?? mode)})` : baseName;
+    });
+    const colors = picked.map((entry) => entry.color);
     const perScene = body.trials_per_scene ?? 1;
     const timeLimit = body.time_limit_s ?? null;
     const orders = distinctOrders(sceneCount, picked.length, perScene);
@@ -201,10 +216,10 @@ export const SummaryCard = ({
     const plan = planSchedule(sceneCount, picked.length, perScene, order);
     const total = plan.length;
     const device = deviceSelection(body);
-    const control = body.control ?? DEFAULT_CONTROL;
-    const execution = control.execution ?? DEFAULT_CONTROL.execution;
-    const mode: SchemaExecutionConfig['mode'] = execution.mode ?? 'sync';
-    const hasAsyncModel = mode === 'async' || picked.some((m) => m.execution?.mode === 'async');
+    const hasThresholdModel =
+        mode === 'sync' ||
+        mode === 'async' ||
+        picked.some((m) => m.execution?.mode === 'sync' || m.execution?.mode === 'async');
     const hasRtcModel = mode === 'rtc' || picked.some((m) => m.execution?.mode === 'rtc');
     const horizon = execution.execution_horizon ?? 25;
     const guidance = execution.max_guidance_weight ?? 5;
@@ -297,7 +312,7 @@ export const SummaryCard = ({
                                 </button>
                             ))}
                         </div>
-                        <Schedule names={names} plan={plan} sceneCount={sceneCount} />
+                        <Schedule names={names} colors={colors} plan={plan} sceneCount={sceneCount} />
                         <span className={classes.muted}>
                             {changesText(countSwaps(plan.map((run) => run.modelIndex)), countSceneChanges(plan))}
                         </span>
@@ -360,19 +375,20 @@ export const SummaryCard = ({
                         {(item) => <Item key={item.id}>{item.label}</Item>}
                     </Picker>
                 </div>
-                {hasAsyncModel && (
+                {hasThresholdModel && (
                     <div className={classes.rtcBox}>
                         <Stepper
                             label='Request threshold'
                             help={{
-                                title: 'Request threshold (0–1)',
+                                title: 'Request threshold (0–1, Sync & Async)',
                                 body:
-                                    'Requests the next chunk once this fraction of the current chunk remains in ' +
-                                    'the queue. Higher values request earlier to prevent pauses.',
+                                    'Re-infers once this fraction of the current action chunk remains in the queue ' +
+                                    '(used by both Synchronous and Asynchronous execution). Set to 0.00 to drain the ' +
+                                    'entire chunk before requesting the next one; 0.50 re-infers halfway through.',
                             }}
                             value={requestThreshold}
                             text={requestThreshold.toFixed(2)}
-                            min={0.05}
+                            min={0}
                             max={0.95}
                             step={0.05}
                             onChange={(value) => updateExecution({ request_threshold: value })}
@@ -497,7 +513,7 @@ export const SummaryCard = ({
                             isPending={isStarting}
                             onPress={onStart}
                         >
-                            Start evaluation
+                            {submitLabel}
                         </Button>
                     </div>
                     <Tooltip>{why ?? ''}</Tooltip>

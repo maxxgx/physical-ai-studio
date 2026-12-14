@@ -269,10 +269,44 @@ class EvaluationModel(BaseModel):
     device: str = "auto"
     variant: VariantId = "original"
     name: str = Field("", description="Filled in from the model when the evaluation is created")
+    color: LabelColor | None = Field(
+        None,
+        description="Optional custom colour for this model slot; None uses the default slot palette",
+    )
     execution: ExecutionConfig | None = Field(
         None,
         description="Per-model execution override; None uses the evaluation's shared ``control.execution``",
     )
+
+
+def model_entry_key(model: EvaluationModel, default_execution: ExecutionConfig) -> tuple[object, ...]:
+    """Identity key for one model entry: the same model may appear more than once if its execution/export differs."""
+    eff = model.execution or default_execution
+    return (
+        model.model_id,
+        model.backend,
+        model.variant,
+        model.device,
+        eff.mode,
+        eff.request_threshold,
+        eff.execution_horizon,
+        eff.max_guidance_weight,
+        eff.initial_latency_s,
+    )
+
+
+def trial_matches_slot(trial: EvaluationTrial, slot: int, model: EvaluationModel) -> bool:
+    """Whether ``trial`` belongs to ``models[slot]`` (using ``model_slot`` when set, else legacy ``model_id``)."""
+    if trial.model_slot is not None:
+        return trial.model_slot == slot
+    return trial.model_id == model.model_id
+
+
+def trial_model_entry(models: list[EvaluationModel], trial: EvaluationTrial) -> EvaluationModel:
+    """Resolve the ``EvaluationModel`` entry for ``trial`` (by ``model_slot`` when set, else ``model_id``)."""
+    if trial.model_slot is not None and 0 <= trial.model_slot < len(models):
+        return models[trial.model_slot]
+    return next(m for m in models if m.model_id == trial.model_id)
 
 
 class EvaluationControl(BaseModel):
@@ -337,13 +371,14 @@ class EvaluationCreate(BaseModel):
     operator: Annotated[str, Field(max_length=255)] = ""
     notes: str = ""
 
-    @field_validator("models")
-    @classmethod
-    def _unique_models(cls, models: list[EvaluationModel]) -> list[EvaluationModel]:
-        ids = [model.model_id for model in models]
-        if len(set(ids)) != len(ids):
-            raise ValueError("A model can be evaluated only once per evaluation")
-        return models
+    @model_validator(mode="after")
+    def _unique_models(self) -> EvaluationCreate:
+        keys = [model_entry_key(model, self.control.execution) for model in self.models]
+        if len(set(keys)) != len(keys):
+            raise ValueError(
+                "Duplicate model with the same format and execution settings; pick a different execution mode"
+            )
+        return self
 
     @field_validator("labels")
     @classmethod
@@ -383,6 +418,10 @@ class TrialRuntime(BaseModel):
 class EvaluationTrial(BaseModel):
     index: int
     model_id: UUID
+    model_slot: int | None = Field(
+        None,
+        description="Index into Evaluation.models (0..3) so the same model can run with different executions",
+    )
     scene_id: str
     repeat: int
     """Which trial of this model on this scene (0-based)."""
@@ -517,7 +556,7 @@ def model_scores(models: list[EvaluationModel], trials: list[EvaluationTrial]) -
     """Each model's score in pick order (its slot): scored trials, successes, trials planned to run, skipped."""
     scores = []
     for slot, model in enumerate(models):
-        mine = [trial for trial in trials if trial.model_id == model.model_id]
+        mine = [trial for trial in trials if trial_matches_slot(trial, slot, model)]
         scored = [trial for trial in mine if trial.status == "scored" and trial.result is not None]
         skipped = sum(trial.status == "skipped" for trial in mine)
         scores.append(
@@ -667,6 +706,7 @@ class SuccessStats(BaseModel):
 
 class ModelSceneResult(SuccessStats):
     model_id: UUID
+    slot: int | None = None
     scene_id: str
     skipped: int = 0
     """Trials skipped (their model was skipped); never part of ``n`` or ``planned`` runs."""
@@ -674,6 +714,7 @@ class ModelSceneResult(SuccessStats):
 
 class ModelResult(SuccessStats):
     model_id: UUID
+    slot: int | None = None
     name: str
     trained_on_set: bool = False
     """The model was trained on recordings of this evaluation's scene set."""

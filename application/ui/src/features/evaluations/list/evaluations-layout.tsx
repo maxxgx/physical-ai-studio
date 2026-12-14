@@ -40,11 +40,13 @@ const EvaluationCard = ({ project_id, evaluation }: { project_id: string; evalua
                 </span>
                 <span className={classes.cardSet}>{evaluation.scene_set_name || evaluation.name}</span>
                 {(evaluation.model_scores ?? []).map((score) => {
-                    const model = evaluation.models.find(({ model_id }) => model_id === score.model_id);
+                    const model =
+                        evaluation.models[score.slot] ??
+                        evaluation.models.find(({ model_id }) => model_id === score.model_id);
                     const planned = score.planned - score.skipped;
                     return (
-                        <span key={score.model_id} className={classes.cardModel}>
-                            <SlotSwatch slot={score.slot} />
+                        <span key={`${score.model_id}-${score.slot}`} className={classes.cardModel}>
+                            <SlotSwatch slot={score.slot} color={model?.color} />
                             <span className={classes.cardModelName}>{model?.name}</span>
                             <ScoreDots
                                 successes={score.successes}

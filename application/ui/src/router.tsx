@@ -116,10 +116,12 @@ export const router = createBrowserRouter([
                 path: paths.project.models.inference.pattern,
                 element: <Inference />,
             },
-            // The Evaluate workspace: the run and the scene set editor share its one live session.
+            // The Evaluate workspace: setup, scene set editor, and run share one live session so returning from
+            // scene setup to setup (or starting a run) never tears down the robot connection or drops torque.
             {
                 element: <EvaluateWorkspaceLayout />,
                 children: [
+                    { path: paths.project.evaluations.new.pattern, element: <SetupPage /> },
                     { path: paths.project.evaluations.run.pattern, element: <RunPage /> },
                     { path: paths.project.evaluations.sceneSet.pattern, element: <SceneSetPage /> },
                 ],
@@ -177,10 +179,6 @@ export const router = createBrowserRouter([
                     {
                         path: paths.project.models.index.pattern,
                         element: <Models />,
-                    },
-                    {
-                        path: paths.project.evaluations.new.pattern,
-                        element: <SetupPage />,
                     },
                     {
                         path: paths.project.evaluations.index.pattern,

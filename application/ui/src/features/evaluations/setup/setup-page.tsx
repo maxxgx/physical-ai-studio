@@ -18,10 +18,12 @@ import {
 } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
 import { useProjectId } from '../../projects/use-project';
-import { errorCode, errorMessage, useEvaluations } from '../api';
+import { useOptionalRuntimeSession } from '../../runtime-session/runtime-session-provider';
+import { errorCode, errorMessage, evaluationInvalidates, useEvaluation, useEvaluations } from '../api';
 import { evaluationWhen, formatWhen } from '../format';
 import { labelKeyClash, labelNameClash } from '../run-keys';
-import { newEvaluationUrl, readDraftId, readModelIds, withDraftId } from '../urls';
+import { newEvaluationUrl, readDraftId, readEditId, readModelIds, withDraftId } from '../urls';
+import { useOptionalWorkspaceRobot, WorkspaceHeader } from '../workspace/evaluate-workspace';
 import { LabelsCard } from './labels-card';
 import { draftModel, MAX_MODELS, ModelsCard, problemsFor } from './models-card';
 import { ScenesCard, useDraftScenes } from './scenes-card';
@@ -33,6 +35,37 @@ import classes from './setup-page.module.css';
 
 const DRAFTS = '/api/projects/{project_id}/evaluation-drafts/{draft_id}';
 const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
+const EVALUATION_SETUP = '/api/projects/{project_id}/evaluations/{evaluation_id}/setup';
+
+/** Convert an existing evaluation into an editable DraftBody for in-place editing. */
+export const evaluationToDraftBody = (evaluation: SchemaEvaluation): DraftBody => {
+    const devices = new Set(evaluation.models.map((m) => m.device));
+    const sharedDevice = devices.size === 1 ? ([...devices][0] ?? 'auto') : 'auto';
+    const sharedExec = evaluation.control?.execution;
+    return {
+        models: evaluation.models.map((m) => ({
+            model_id: m.model_id,
+            backend: m.backend,
+            variant: m.variant ?? 'original',
+            device: m.device === sharedDevice ? null : m.device,
+            color: m.color ?? null,
+            execution:
+                m.execution && JSON.stringify(m.execution) !== JSON.stringify(sharedExec) ? m.execution : null,
+        })),
+        device: sharedDevice,
+        scenes: { source: 'snapshot', evaluation_id: evaluation.id ?? '' },
+        environment_id: evaluation.environment_id ?? null,
+        trials_per_scene: evaluation.trials_per_scene,
+        order: evaluation.order,
+        time_limit_s: evaluation.time_limit_s ?? null,
+        labels: evaluation.labels
+            .filter((lbl) => lbl.builtin !== 'timeout')
+            .map((lbl) => ({ name: lbl.name, color: lbl.color, key: lbl.key ?? null })),
+        control: evaluation.control,
+        clone_of: null,
+        notes: evaluation.notes ?? '',
+    };
+};
 
 /** What Run again hands setup along with the draft: how the scene set changed since that run. */
 export interface SetupLocationState {
@@ -170,11 +203,13 @@ const EnvironmentCard = ({
     environments,
     problems,
     update,
+    sessionConnected,
 }: {
     body: DraftBody;
     environments: SchemaEnvironmentOutput[];
     problems: SchemaDraftProblem[];
     update: (change: (body: DraftBody) => DraftBody) => void;
+    sessionConnected?: boolean;
 }) => {
     const selected = environments.find(({ id }) => id === body.environment_id);
     const robotProblem = problemsFor(problems, 'environment_id').find((item) => item.code !== 'no_environment');
@@ -192,7 +227,7 @@ const EnvironmentCard = ({
             <div className={classes.cardHead}>
                 <h3 className={classes.cardTitle}>Environment</h3>
                 <span className={classes.envBadge} data-tone={isEmpty ? 'warn' : 'ok'}>
-                    {selected ? 'Selected' : 'Required'}
+                    {sessionConnected ? 'Connected · holding' : selected ? 'Selected' : 'Required'}
                 </span>
                 {selected && (
                     <span className={classes.muted}>
@@ -235,10 +270,13 @@ const DraftEditor = ({
     draft,
     draftId,
     models,
+    editEvaluation,
 }: {
     draft: DraftState & { body: DraftBody };
     draftId: string;
     models: SchemaModel[];
+    /** When set, saves changes directly to this existing evaluation (keeping completed trials intact). */
+    editEvaluation?: SchemaEvaluation;
 }) => {
     const { project_id } = useProjectId();
     const navigate = useNavigate();
@@ -259,7 +297,26 @@ const DraftEditor = ({
             copied,
             sceneSets.find(({ id }) => id === originSetId)
         );
+    const workspaceRobot = useOptionalWorkspaceRobot();
+    const runtimeSession = useOptionalRuntimeSession();
+    const sessionConnected = runtimeSession?.state?.environment != null;
+
+    // Keep any already-connected workspace robot synced when the user switches environment in Setup.
+    // Don't auto-connect an unloaded robot just by visiting Setup; only preserve/follow an active session
+    // (e.g. when returning from Scene Set setup so the follower arm keeps holding torque).
+    useEffect(() => {
+        if (workspaceRobot && workspaceRobot.environmentId !== null && body.environment_id) {
+            if (workspaceRobot.environmentId !== body.environment_id) {
+                workspaceRobot.setEnvironmentId(body.environment_id);
+            }
+        }
+    }, [workspaceRobot, body.environment_id]);
     const start = $api.useMutation('post', `${DRAFTS}/start`);
+    const updateSetup = $api.useMutation('put', EVALUATION_SETUP, {
+        meta: {
+            awaits: editEvaluation?.id ? evaluationInvalidates(project_id, editEvaluation.id) : [],
+        },
+    });
     const starting = useRef(false);
     // Back from the scene editor with the set just saved: that set, picked by the operator there.
     const [search, setSearch] = useSearchParams();
@@ -282,13 +339,26 @@ const DraftEditor = ({
     );
 
     const onStart = async () => {
-        // One Start per press, however fast the clicks; the draft id makes a repeat return the same evaluation.
+        // One Start/Save per press, however fast the clicks; the draft id makes a repeat return the same evaluation.
         if (starting.current || whyNotStartable(body, models, scenes.length) !== null) {
             return;
         }
         starting.current = true;
         setStartError(null);
         try {
+            if (editEvaluation?.id) {
+                const updated = await updateSetup.mutateAsync({
+                    params: { path: { project_id, evaluation_id: editEvaluation.id } },
+                    body,
+                });
+                const hasPending = (updated.trials ?? []).some((t) => t.status === 'pending');
+                navigate(
+                    hasPending
+                        ? paths.project.evaluations.run({ project_id, evaluation_id: editEvaluation.id })
+                        : paths.project.evaluations.show({ project_id, evaluation_id: editEvaluation.id })
+                );
+                return;
+            }
             // Start only the setup on screen: an edit the server has not acknowledged would start an older draft.
             const body_hash = await flush();
             if (body_hash === null) {
@@ -302,13 +372,13 @@ const DraftEditor = ({
             });
             navigate(paths.project.evaluations.run({ project_id, evaluation_id: evaluation.id ?? '' }));
         } catch (error) {
-            if (errorCode(error) === 'draft_consumed') {
+            if (!editEvaluation && errorCode(error) === 'draft_consumed') {
                 // Used by an evaluation since deleted: this draft never starts again; Duplicate makes a new one.
                 draft.markConsumed();
                 starting.current = false;
                 return;
             }
-            if (errorCode(error) === 'draft_changed') {
+            if (!editEvaluation && errorCode(error) === 'draft_changed') {
                 // Saved elsewhere since (another tab): take the server's setup, say what changed, start nothing.
                 const changed = await draft.reload();
                 const parts = changed === null ? [] : changedParts(changed.before, changed.after);
@@ -320,7 +390,10 @@ const DraftEditor = ({
             if (refused !== null) {
                 setProblems(refused);
             }
-            setStartError(refused?.[0]?.message ?? errorMessage(error, 'The evaluation did not start'));
+            setStartError(
+                refused?.[0]?.message ??
+                    errorMessage(error, editEvaluation ? 'Could not save changes' : 'The evaluation did not start')
+            );
             starting.current = false;
         }
     };
@@ -328,14 +401,24 @@ const DraftEditor = ({
     return (
         <div className={classes.grid}>
             <div className={classes.column}>
-                <EnvironmentCard body={body} environments={environments} problems={problems} update={update} />
+                <EnvironmentCard
+                    body={body}
+                    environments={environments}
+                    problems={problems}
+                    update={update}
+                    sessionConnected={sessionConnected}
+                />
                 <ModelsCard body={body} models={models} problems={problems} update={update} />
                 <ScenesCard
                     project_id={project_id}
                     body={body}
                     problems={problems}
                     update={update}
-                    returnTo={newEvaluationUrl(project_id, { draftId })}
+                    returnTo={
+                        editEvaluation?.id
+                            ? newEvaluationUrl(project_id, { editId: editEvaluation.id })
+                            : newEvaluationUrl(project_id, { draftId })
+                    }
                     defaultPrompt={defaultPrompt}
                     change={sceneSetChange}
                     originSetId={originSetId}
@@ -349,11 +432,64 @@ const DraftEditor = ({
                 update={update}
                 why={why}
                 notice={notice}
-                isStarting={start.isPending}
+                isStarting={start.isPending || updateSetup.isPending}
                 onStart={() => void onStart()}
+                submitLabel={editEvaluation ? 'Save changes' : 'Start evaluation'}
                 runSettings={<RunSettings body={body} from={copied} />}
             />
         </div>
+    );
+};
+
+const SetupForExisting = ({ evaluationId, models }: { evaluationId: string; models: SchemaModel[] }) => {
+    const { project_id } = useProjectId();
+    const { data: evaluation, isPending } = useEvaluation(project_id, evaluationId);
+    const [body, setBody] = useState<DraftBody | null>(null);
+    const [problems, setProblems] = useState<SchemaDraftProblem[]>([]);
+    const seededId = useRef<string | null>(null);
+
+    useEffect(() => {
+        if (evaluation && seededId.current !== evaluation.id) {
+            seededId.current = evaluation.id ?? evaluationId;
+            setBody(evaluationToDraftBody(evaluation));
+        }
+    }, [evaluation, evaluationId]);
+
+    const update = useCallback((change: (current: DraftBody) => DraftBody) => {
+        setProblems([]);
+        setBody((current) => (current ? change(current) : current));
+    }, []);
+
+    if (isPending || !evaluation || body === null) {
+        return <Loading mode='inline' />;
+    }
+
+    const localDraft: DraftState & { body: DraftBody } = {
+        body,
+        problems,
+        submittedEvaluationId: null,
+        isConsumed: false,
+        saveError: null,
+        update,
+        flush: async () => '',
+        reload: async () => null,
+        setProblems,
+        markConsumed: () => undefined,
+    };
+
+    const scoredCount = evaluation.n_scored ?? 0;
+    return (
+        <>
+            <div className={classes.top}>
+                <h1 className={classes.title}>Edit evaluation</h1>
+                <span className={classes.chip}>
+                    {scoredCount > 0
+                        ? `${scoredCount} scored trial${scoredCount === 1 ? '' : 's'} will be kept`
+                        : 'No trials scored yet'}
+                </span>
+            </div>
+            <DraftEditor draft={localDraft} draftId='' models={models} editEvaluation={evaluation} />
+        </>
     );
 };
 
@@ -424,27 +560,48 @@ export const SetupPage = () => {
         params: { path: { project_id } },
     });
     const urlDraftId = readDraftId(search);
-    const [created] = useState(() => (urlDraftId === null ? { id: uuidv4(), modelIds: readModelIds(search) } : null));
+    const editId = readEditId(search);
+    const [created] = useState(() =>
+        urlDraftId === null && editId === null ? { id: uuidv4(), modelIds: readModelIds(search) } : null
+    );
     const draftId = urlDraftId ?? created?.id ?? '';
     const isNew = created !== null && draftId === created.id;
     const seed = useCallback(() => seedBody(models, created?.modelIds ?? []), [models, created]);
 
     useEffect(() => {
-        if (urlDraftId === null && created !== null) {
+        if (urlDraftId === null && editId === null && created !== null) {
             setSearch(withDraftId(search, created.id), { replace: true });
         }
-    }, [urlDraftId, created, search, setSearch]);
+    }, [urlDraftId, editId, created, search, setSearch]);
+
+    const workspaceRobot = useOptionalWorkspaceRobot();
+    const runtimeSession = useOptionalRuntimeSession();
+    const isConnected = runtimeSession?.state?.environment != null;
+    const backHref = editId
+        ? paths.project.evaluations.show({ project_id, evaluation_id: editId })
+        : paths.project.evaluations.index({ project_id });
 
     return (
         <div className={classes.page}>
+            {workspaceRobot !== null && (
+                <WorkspaceHeader
+                    backHref={backHref}
+                    title={editId ? 'Edit evaluation' : 'New evaluation'}
+                    subtitle={isConnected ? 'Robot connected · holding pose' : undefined}
+                />
+            )}
             <div className={classes.wrap}>
                 <Breadcrumbs>
                     <Item key='evaluations' href={paths.project.evaluations.index({ project_id })}>
                         Evaluations
                     </Item>
-                    <Item key='new'>New</Item>
+                    <Item key={editId ? 'edit' : 'new'}>{editId ? 'Edit' : 'New'}</Item>
                 </Breadcrumbs>
-                <SetupForDraft key={draftId} draftId={draftId} isNew={isNew} seed={seed} models={models} />
+                {editId ? (
+                    <SetupForExisting key={editId} evaluationId={editId} models={models} />
+                ) : (
+                    <SetupForDraft key={draftId} draftId={draftId} isNew={isNew} seed={seed} models={models} />
+                )}
             </div>
         </div>
     );

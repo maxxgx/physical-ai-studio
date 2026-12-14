@@ -60,7 +60,7 @@ const useReturnTo = () => {
 const withSavedSet = (returnTo: string, scene_set_id: string) => {
     const [path, query = ''] = returnTo.split('?');
     const search = new URLSearchParams(query);
-    if (search.has('draft')) {
+    if (search.has('draft') || search.has('edit')) {
         search.set('set', scene_set_id);
     }
     const next = search.toString();

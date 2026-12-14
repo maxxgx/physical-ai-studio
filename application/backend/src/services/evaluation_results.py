@@ -13,7 +13,14 @@ import math
 from collections import Counter
 from typing import TYPE_CHECKING
 
-from schemas.evaluation import INTERRUPTED_BY, EvaluationResults, ModelResult, ModelSceneResult, SuccessStats
+from schemas.evaluation import (
+    INTERRUPTED_BY,
+    EvaluationResults,
+    ModelResult,
+    ModelSceneResult,
+    SuccessStats,
+    trial_matches_slot,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -76,28 +83,35 @@ def evaluation_results(evaluation: Evaluation, trained_on_set: Collection[UUID] 
     """Success per model and scene, and per model over every scene; ``trained_on_set``: the models trained on
     recordings of this evaluation's scene set."""
 
-    def trials_of(model_id: UUID, scene_id: str | None = None) -> list[EvaluationTrial]:
-        return [t for t in evaluation.trials if t.model_id == model_id and (scene_id is None or t.scene_id == scene_id)]
+    def trials_of(slot: int, scene_id: str | None = None) -> list[EvaluationTrial]:
+        model = evaluation.models[slot]
+        return [
+            t
+            for t in evaluation.trials
+            if trial_matches_slot(t, slot, model) and (scene_id is None or t.scene_id == scene_id)
+        ]
 
     cells = [
         ModelSceneResult(
             model_id=model.model_id,
+            slot=slot,
             scene_id=scene.id,
-            skipped=_skipped(trials_of(model.model_id, scene.id)),
-            **_stats(trials_of(model.model_id, scene.id)).model_dump(),
+            skipped=_skipped(trials_of(slot, scene.id)),
+            **_stats(trials_of(slot, scene.id)).model_dump(),
         )
-        for model in evaluation.models
+        for slot, model in enumerate(evaluation.models)
         for scene in evaluation.scenes
     ]
     models = [
         ModelResult(
             model_id=model.model_id,
+            slot=slot,
             name=model.name,
             trained_on_set=model.model_id in trained_on_set,
-            skipped=_skipped(trials_of(model.model_id)),
-            not_run=_not_run(trials_of(model.model_id)),
-            **_stats(trials_of(model.model_id)).model_dump(),
+            skipped=_skipped(trials_of(slot)),
+            not_run=_not_run(trials_of(slot)),
+            **_stats(trials_of(slot)).model_dump(),
         )
-        for model in evaluation.models
+        for slot, model in enumerate(evaluation.models)
     ]
     return EvaluationResults(evaluation_id=evaluation.id, cells=cells, models=models)

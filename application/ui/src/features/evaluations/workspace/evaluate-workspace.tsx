@@ -27,6 +27,9 @@ export const useWorkspaceRobot = () => {
     return context;
 };
 
+/** Optional variant for pages that may render standalone in tests outside ``EvaluateWorkspaceLayout``. */
+export const useOptionalWorkspaceRobot = () => useContext(WorkspaceRobotContext);
+
 /** The saved environment's draft, once read; ``null`` until a page picks one. */
 const useEnvironmentDraft = (project_id: string, environmentId: string | null) => {
     const { data: environment } = $api.useQuery(
@@ -69,8 +72,9 @@ const WorkspaceSession = () => {
 };
 
 /**
- * The Evaluate workspace: the run page and the scene set editor, which share the one live session. It stays mounted
- * while moving between them, and while the robot changes, so the session (and the arm's hold) outlives the page.
+ * The Evaluate workspace: setup, the scene set editor, and the run page share one live session. It stays mounted
+ * while moving between them (e.g. Scene Set -> Back to Setup -> Start -> Run), so the session and the arm's hold
+ * never drop between steps.
  */
 export const EvaluateWorkspaceLayout = () => (
     <WorkspaceRobotProvider>

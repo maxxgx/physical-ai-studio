@@ -20,7 +20,8 @@ import { useProjectId } from '../projects/use-project';
 import { errorMessage, evaluationInvalidates } from './api';
 import { LabelChip } from './label-chip';
 import { editableLabels, TrialResult } from './labels';
-import { trialModel, trialNumber, trialScene } from './run/run-model';
+import { modelDisplayName, trialNumber, trialScene, trialSlot } from './run/run-model';
+import { SlotSwatch } from './slot-swatch';
 
 import shared from './evaluations.module.css';
 
@@ -113,11 +114,14 @@ export const TrialEditorDialog = ({
     };
 
     const scene = trialScene(evaluation, trial)?.name;
-    const model = trialModel(evaluation, trial)?.name;
+    const slot = trialSlot(evaluation, trial);
+    const model = evaluation.models[slot];
+    const displayName = modelDisplayName(evaluation, slot);
     return (
         <Dialog size='M'>
             <Heading>
-                Trial {trialNumber(trial.index)} · {scene} · {model}
+                <SlotSwatch slot={slot} color={model?.color} /> Trial {trialNumber(trial.index)} · {scene} ·{' '}
+                {displayName}
             </Heading>
             <Divider />
             <Content>

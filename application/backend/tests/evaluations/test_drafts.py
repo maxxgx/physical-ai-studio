@@ -467,3 +467,122 @@ def test_per_model_execution_override_validates_rtc_per_model_and_roundtrips_on_
     assert c_body["models"][0]["execution"] is None
     assert c_body["models"][1]["execution"]["mode"] == "sync"
 
+
+def test_same_model_with_different_execution_and_colors(client, seeded, monkeypatch) -> None:
+    """The same model can be added twice when execution mode differs, and each entry keeps its chosen color."""
+    from services import evaluation_drafts
+
+    monkeypatch.setattr(evaluation_drafts, "export_supports_rtc", lambda _path: True)
+    model_id = seeded.model_ids[0]
+    set_id = _set(client, seeded)
+
+    # Same model twice with identical effective execution -> rejected as duplicate_model.
+    dup = _put(
+        client,
+        seeded,
+        _body(
+            seeded,
+            set_id,
+            models=[
+                {"model_id": str(model_id), "backend": "torch", "variant": "original", "color": "teal"},
+                {"model_id": str(model_id), "backend": "torch", "variant": "original", "color": "orange"},
+            ],
+            control={"hz": 30, "execution": {"mode": "sync", "request_threshold": 0.25}, "grace_s": 3},
+        ),
+    ).json()
+    assert [(p["field"], p["code"]) for p in dup["problems"]] == [("models[1]", "duplicate_model")]
+
+    # Same model twice with Sync vs RTC -> allowed, each trial carries its model_slot (0 or 1) and colors roundtrip.
+    draft_id = uuid4()
+    body = _body(
+        seeded,
+        set_id,
+        models=[
+            {"model_id": str(model_id), "backend": "torch", "variant": "original", "color": "teal"},
+            {
+                "model_id": str(model_id),
+                "backend": "torch",
+                "variant": "original",
+                "color": "orange",
+                "execution": {"mode": "rtc", "execution_horizon": 25},
+            },
+        ],
+        control={"hz": 30, "execution": {"mode": "sync", "request_threshold": 0.25}, "grace_s": 3},
+    )
+    good = _put(client, seeded, body, draft_id).json()
+    assert good["problems"] == []
+    started = _start(client, seeded, str(draft_id), good["body_hash"])
+    assert started.status_code == 201
+    ev = started.json()
+    assert [m["color"] for m in ev["models"]] == ["teal", "orange"]
+    assert ev["control"]["execution"]["request_threshold"] == 0.25
+    slots = [t["model_slot"] for t in ev["trials"]]
+    assert sorted(slots) == [0, 0, 1, 1]
+    assert len(ev["model_scores"]) == 2
+    assert [s["slot"] for s in ev["model_scores"]] == [0, 1]
+
+
+def test_edit_existing_evaluation_in_place_preserves_scored_trials(client, db, seeded, monkeypatch) -> None:
+    """PUT /evaluations/{id}/setup edits settings & schedule in place without wiping already-scored trials."""
+    from services import evaluation_drafts
+
+    monkeypatch.setattr(evaluation_drafts, "export_supports_rtc", lambda _path: True)
+    m0, m1 = seeded.model_ids
+    set_id = _set(client, seeded)
+
+    draft_id = uuid4()
+    body = _body(
+        seeded,
+        set_id,
+        models=[{"model_id": str(m0), "backend": "torch", "variant": "original", "color": "blue"}],
+        trials_per_scene=1,
+        control={"hz": 30, "execution": {"mode": "sync", "request_threshold": 0.5}, "grace_s": 3},
+    )
+    saved = _put(client, seeded, body, draft_id).json()
+    ev = _start(client, seeded, str(draft_id), saved["body_hash"]).json()
+    ev_id = ev["id"]
+    assert len(ev["trials"]) == 2  # 1 model x 2 scenes
+
+    # Mark trial 0 as scored directly in DB to simulate a completed trial before editing.
+    from sqlalchemy import update as sa_update
+
+    from db.schema import EvaluationTrialDB
+
+    async def _mark_scored() -> None:
+        async with db() as session:
+            await session.execute(
+                sa_update(EvaluationTrialDB)
+                .where(EvaluationTrialDB.evaluation_id == ev_id, EvaluationTrialDB.position == 0)
+                .values(status="scored", result="success", attempt=1, episode_index=0, vibe_score=5, notes="great")
+            )
+            await session.commit()
+
+    asyncio.run(_mark_scored())
+
+    # Edit setup in place: change color, lower sync request_threshold, add m1, bump time_limit_s.
+    edited_body = {
+        **body,
+        "models": [
+            {"model_id": str(m0), "backend": "torch", "variant": "original", "color": "green"},
+            {"model_id": str(m1), "backend": "torch", "variant": "original", "color": "purple"},
+        ],
+        "time_limit_s": 90,
+        "control": {"hz": 30, "execution": {"mode": "sync", "request_threshold": 0.1}, "grace_s": 3},
+    }
+    resp = client.put(f"/api/projects/{seeded.project_id}/evaluations/{ev_id}/setup", json=edited_body)
+    assert resp.status_code == 200, resp.text
+    updated = resp.json()
+    assert updated["id"] == ev_id
+    assert [m["color"] for m in updated["models"]] == ["green", "purple"]
+    assert updated["time_limit_s"] == 90
+    assert updated["control"]["execution"]["request_threshold"] == 0.1
+    assert len(updated["trials"]) == 4  # 2 models x 2 scenes
+    scored = [t for t in updated["trials"] if t["status"] == "scored"]
+    assert len(scored) == 1
+    assert scored[0]["result"] == "success"
+    assert scored[0]["vibe_score"] == 5
+    assert scored[0]["notes"] == "great"
+    assert scored[0]["episode_index"] == 0
+    assert updated["status"] == "running"
+
+

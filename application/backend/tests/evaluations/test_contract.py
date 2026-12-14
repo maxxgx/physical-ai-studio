@@ -156,7 +156,7 @@ def test_drafts(spec) -> None:
         "notes",
     }
     assert _enum(body["order"]) == {"blocked", "same", "abba"}
-    assert set(_props(spec, "DraftModel")) == {"model_id", "backend", "variant", "device"}
+    assert set(_props(spec, "DraftModel")) == {"model_id", "backend", "variant", "device", "color", "execution"}
     assert _enum(_props(spec, "SceneSetSource")["source"]) == {"set"}
     assert _enum(_props(spec, "SnapshotSource")["source"]) == {"snapshot"}
     assert set(_props(spec, "EvaluationControl")) == {"hz", "execution", "grace_s"}

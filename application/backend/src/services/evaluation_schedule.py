@@ -30,18 +30,26 @@ def build_schedule(
     """Every trial of the evaluation, indexed in the order they run."""
     if trials_per_scene < 1:
         raise ValueError("trials_per_scene must be at least 1")
-    runs: list[tuple[Scene, UUID, int]] = []
+    indexed_models = list(enumerate(model_ids))
+    runs: list[tuple[Scene, int, UUID, int]] = []
     for scene_number, scene in enumerate(scenes):
         if order in {"blocked", "same"}:
-            models = model_ids if order == "same" or scene_number % 2 == 0 else list(reversed(model_ids))
-            runs += [(scene, model, repeat) for model in models for repeat in range(trials_per_scene)]
+            models = indexed_models if order == "same" or scene_number % 2 == 0 else list(reversed(indexed_models))
+            runs += [(scene, slot, model, repeat) for slot, model in models for repeat in range(trials_per_scene)]
         elif order == "abba":
             for repeat in range(trials_per_scene):
-                models = model_ids if repeat % 2 == 0 else list(reversed(model_ids))
-                runs += [(scene, model, repeat) for model in models]
+                models = indexed_models if repeat % 2 == 0 else list(reversed(indexed_models))
+                runs += [(scene, slot, model, repeat) for slot, model in models]
         else:
             raise ValueError(f"Unknown schedule order {order!r}")
     return [
-        EvaluationTrial(index=index, model_id=model, scene_id=scene.id, repeat=repeat, prompt=scene.prompt)
-        for index, (scene, model, repeat) in enumerate(runs)
+        EvaluationTrial(
+            index=index,
+            model_id=model,
+            model_slot=slot,
+            scene_id=scene.id,
+            repeat=repeat,
+            prompt=scene.prompt,
+        )
+        for index, (scene, slot, model, repeat) in enumerate(runs)
     ]

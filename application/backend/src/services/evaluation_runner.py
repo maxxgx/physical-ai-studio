@@ -45,6 +45,7 @@ from schemas.evaluation import (
     SceneStart,
     TrialRuntime,
     TrialScore,
+    trial_model_entry,
 )
 from schemas.runtime_session import ExpectedModel, LoadDatasetCommand, LoadModelCommand, StartModelEpisodeCommand
 from services.dataset_service import DatasetService
@@ -347,7 +348,7 @@ class EvaluationRunner:
             dataset_id = evaluation.dataset_id
             if dataset_id is None:
                 raise EvaluationError("The evaluation's recording was deleted.", error_code="dataset_missing")
-            model = next(m for m in evaluation.models if m.model_id == trial.model_id)
+            model = trial_model_entry(evaluation.models, trial)
             self._preparing[evaluation_id] = LiveTrial(
                 index=index, attempt=trial.attempt, session_id=session_id, phase="preparing", since=_now()
             )
@@ -412,9 +413,7 @@ class EvaluationRunner:
         )
         if next_trial is None:
             return
-        entry = next((m for m in evaluation.models if m.model_id == next_trial.model_id), None)
-        if entry is None:
-            return
+        entry = trial_model_entry(evaluation.models, next_trial)
         try:
             async with self._db() as db:
                 next_model = await ModelService(db).get_model_by_id(entry.model_id)
@@ -491,7 +490,7 @@ class EvaluationRunner:
     ) -> EvaluationTrial:
         """Hold the evaluation's lock, with the session reserved."""
         self._check_session(session, evaluation)
-        model = next(m for m in evaluation.models if m.model_id == trial.model_id)
+        model = trial_model_entry(evaluation.models, trial)
         state = session.state()
         dataset_id = evaluation.dataset_id
         if dataset_id is None or state.dataset is None or state.dataset.dataset_id != dataset_id:
@@ -557,7 +556,7 @@ class EvaluationRunner:
         *,
         prepared: _Prepared,
     ) -> EvaluationTrial:
-        model = next(m for m in evaluation.models if m.model_id == trial.model_id)
+        model = trial_model_entry(evaluation.models, trial)
         command = StartModelEpisodeCommand(
             dataset_id=running.dataset_id,
             episode_id=running.episode_id,

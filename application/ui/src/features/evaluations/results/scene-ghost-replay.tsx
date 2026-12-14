@@ -10,7 +10,8 @@ import { useProjectId } from '../../projects/use-project';
 import { isUnavailableRobot } from '../../robots/robot-types';
 import { scenePhotoUrl } from '../api';
 import { formatDuration, trialSeconds } from '../format';
-import { slotOf, trialModel, trialNumber } from '../run/run-model';
+import { modelDisplayName, trialNumber, trialSlot } from '../run/run-model';
+import { resolveSlotHex } from '../slot-swatch';
 import {
     CameraBlendMode,
     computeTargetWeights,
@@ -18,7 +19,6 @@ import {
     GhostCameraRollout,
     pickRolloutAtCameraPixel,
     renderGhostCameraCanvas,
-    slotHexColor,
 } from './ghost-replay-engine';
 import { GhostRobotTrack, MultiGhostRobotViewer } from './ghost-robot-viewer';
 
@@ -96,7 +96,7 @@ export const SceneGhostReplayDialog = ({ evaluation, scene, sceneIndex, close }:
     const sceneTrials = useMemo(() => {
         const list = sceneRecordedTrials(evaluation, scene.id ?? '');
         return [...list].sort(
-            (a, b) => slotOf(evaluation, a.model_id) - slotOf(evaluation, b.model_id) || a.index - b.index
+            (a, b) => trialSlot(evaluation, a) - trialSlot(evaluation, b) || a.index - b.index
         );
     }, [evaluation, scene.id]);
 
@@ -149,30 +149,30 @@ export const SceneGhostReplayDialog = ({ evaluation, scene, sceneIndex, close }:
 
     // Build stable rollout descriptors for each recorded trial on this scene
     const rollouts = useMemo(() => {
-        const countByModel = new Map<string, number>();
+        const countBySlot = new Map<number, number>();
         for (const t of sceneTrials) {
-            countByModel.set(t.model_id, (countByModel.get(t.model_id) ?? 0) + 1);
+            const slot = trialSlot(evaluation, t);
+            countBySlot.set(slot, (countBySlot.get(slot) ?? 0) + 1);
         }
-        const seenModel = new Map<string, number>();
+        const seenSlot = new Map<number, number>();
         return sceneTrials.map((trial, idx) => {
             const ep = episodes[idx];
-            const slot = slotOf(evaluation, trial.model_id);
-            const model = trialModel(evaluation, trial);
-            const runNum = (seenModel.get(trial.model_id) ?? 0) + 1;
-            seenModel.set(trial.model_id, runNum);
-            const multiRun = (countByModel.get(trial.model_id) ?? 0) > 1;
-            const displayName = multiRun
-                ? `${model?.name ?? `Trial ${trialNumber(trial.index)}`} (#${runNum})`
-                : (model?.name ?? `Trial ${trialNumber(trial.index)}`);
+            const slot = trialSlot(evaluation, trial);
+            const model = evaluation.models[slot];
+            const baseName = modelDisplayName(evaluation, slot) || `Trial ${trialNumber(trial.index)}`;
+            const runNum = (seenSlot.get(slot) ?? 0) + 1;
+            seenSlot.set(slot, runNum);
+            const multiRun = (countBySlot.get(slot) ?? 0) > 1;
+            const displayName = multiRun ? `${baseName} (#${runNum})` : baseName;
             const durationS = ep && ep.fps > 0 ? ep.length / ep.fps : (trialSeconds(trial) ?? 0);
             return {
                 id: `trial-${trial.index}`,
                 trial,
                 episode: ep,
                 slot,
-                color: slotHexColor(slot),
+                color: resolveSlotHex(slot, model?.color),
                 name: displayName,
-                shortName: shortLabel(model?.name ?? `T${trialNumber(trial.index)}`),
+                shortName: shortLabel(baseName),
                 resultLabel: resultLabel(trial),
                 durationS,
                 labels: evaluation.labels.filter((l) => (trial.label_ids ?? []).includes(l.id)),

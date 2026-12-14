@@ -33,7 +33,15 @@ import { evaluationInvalidates, scenePhotoUrl, useEvaluationResults } from '../a
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { LabelTag } from '../label-chip';
 import { jointName } from '../run/arm-card';
-import { isInterrupted, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from '../run/run-model';
+import {
+    isInterrupted,
+    modelDisplayName,
+    sceneNumber,
+    trialBelongsToSlot,
+    trialNumber,
+    trialScene,
+    trialSlot,
+} from '../run/run-model';
 import { ORDER_LABELS } from '../schedule';
 import { ScoreDots } from '../score-dots';
 import { backendLabel, executionModeShort } from '../setup/models-card';
@@ -258,8 +266,11 @@ const TrialSheet = ({
                     <dl className={classes.facts}>
                         <dt>Model</dt>
                         <dd>
-                            <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />{' '}
-                            {trialModel(evaluation, trial)?.name}
+                            <SlotSwatch
+                                slot={trialSlot(evaluation, trial)}
+                                color={evaluation.models[trialSlot(evaluation, trial)]?.color}
+                            />{' '}
+                            {modelDisplayName(evaluation, trialSlot(evaluation, trial))}
                         </dd>
                         <dt>Scene</dt>
                         <dd>{`Scene ${sceneNumber(evaluation, trial.scene_id)} · ${scene?.name ?? ''}`}</dd>
@@ -390,9 +401,9 @@ const Grid = ({
     onUnseenOnly,
     vibe4Only,
     onVibe4Only,
-    selectedModelId,
-    onSelectModel,
-    visibleModelIds,
+    selectedSlot,
+    onSelectSlot,
+    visibleSlots,
     onOpen,
     onCompareScene,
 }: {
@@ -406,18 +417,19 @@ const Grid = ({
     onUnseenOnly: (value: boolean) => void;
     vibe4Only: boolean;
     onVibe4Only: (value: boolean) => void;
-    selectedModelId: string | null;
-    onSelectModel: (modelId: string | null) => void;
-    visibleModelIds: string[];
+    selectedSlot: number | null;
+    onSelectSlot: (slot: number | null) => void;
+    visibleSlots: number[];
     onOpen: (trial: SchemaEvaluationTrial) => void;
     onCompareScene: (sceneIndex: number) => void;
 }) => {
     const { project_id } = useProjectId();
     const trials = evaluation.trials ?? [];
-    const byId = new Map(evaluation.models.map((m) => [m.model_id, m]));
-    const rows = visibleModelIds
-        .map((id) => byId.get(id))
-        .filter((m): m is SchemaEvaluation['models'][number] => m !== undefined);
+    const rows = visibleSlots
+        .map((slot) => ({ slot, model: evaluation.models[slot] }))
+        .filter(
+            (entry): entry is { slot: number; model: SchemaEvaluation['models'][number] } => entry.model !== undefined
+        );
 
     return (
         <>
@@ -461,12 +473,12 @@ const Grid = ({
                     >
                         Vibe ≥ 4.0
                     </button>
-                    {selectedModelId && (
+                    {selectedSlot !== null && (
                         <button
                             type='button'
                             className={classes.filterChip}
                             aria-pressed
-                            onClick={() => onSelectModel(null)}
+                            onClick={() => onSelectSlot(null)}
                         >
                             Clear model filter ✕
                         </button>
@@ -513,8 +525,8 @@ const Grid = ({
                     </tr>
                 </thead>
                 <tbody>
-                    {rows.map((model, rankIndex) => {
-                        const own = trials.filter((trial) => trial.model_id === model.model_id);
+                    {rows.map(({ slot, model }, rankIndex) => {
+                        const own = trials.filter((trial) => trialBelongsToSlot(evaluation, trial, slot));
                         const scoredOwn = own.filter((trial) => trial.status === 'scored');
                         const pct =
                             scoredOwn.length > 0
@@ -531,9 +543,12 @@ const Grid = ({
                             .filter((s): s is number => s !== null);
                         const avgSec = avgNumber(times);
                         const trained = results.find((result) => result.model_id === model.model_id)?.trained_on_set;
-                        const isSelected = selectedModelId === model.model_id;
+                        const isSelected = selectedSlot === slot;
                         return (
-                            <tr key={model.model_id} className={isSelected ? classes.rowSelected : undefined}>
+                            <tr
+                                key={`${model.model_id}-${slot}`}
+                                className={isSelected ? classes.rowSelected : undefined}
+                            >
                                 {evaluation.models.length > 1 && (
                                     <td>
                                         <span className={classes.rankBadge} data-rank={rankIndex + 1}>
@@ -544,12 +559,12 @@ const Grid = ({
                                 <th
                                     className={classes.modelHead}
                                     style={{ cursor: 'pointer' }}
-                                    onClick={() => onSelectModel(isSelected ? null : model.model_id)}
+                                    onClick={() => onSelectSlot(isSelected ? null : slot)}
                                     title='Click to filter trials by this model'
                                 >
                                     <span className={classes.modelName}>
-                                        <SlotSwatch slot={slotOf(evaluation, model.model_id)} />
-                                        {model.name}
+                                        <SlotSwatch slot={slot} color={model.color} />
+                                        {modelDisplayName(evaluation, slot)}
                                     </span>
                                     <span className={classes.muted}>{formatText(model)}</span>
                                     {trained && (
@@ -684,8 +699,11 @@ const Trials = ({
                             </td>
                             <td>
                                 <span className={classes.modelName}>
-                                    <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />
-                                    {trialModel(evaluation, trial)?.name}
+                                    <SlotSwatch
+                                        slot={trialSlot(evaluation, trial)}
+                                        color={evaluation.models[trialSlot(evaluation, trial)]?.color}
+                                    />
+                                    {modelDisplayName(evaluation, trialSlot(evaluation, trial))}
                                 </span>
                             </td>
                             <td>{`Scene ${sceneNumber(evaluation, trial.scene_id)} · ${scene?.name ?? ''}`}</td>
@@ -758,7 +776,7 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
     const [modelSearch, setModelSearch] = useState('');
     const [unseenOnly, setUnseenOnly] = useState(false);
     const [vibe4Only, setVibe4Only] = useState(false);
-    const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
+    const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
     const [trialResultFilter, setTrialResultFilter] = useState<'all' | 'success' | 'fail'>('all');
     const [trialSceneFilter, setTrialSceneFilter] = useState<string>('all');
     const runAgain = $api.useMutation('post', `${EVALUATION}/run-again`);
@@ -773,13 +791,13 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
     const recorded = allTrials.filter((trial) => trial.episode_index != null).length;
     const isUnfinished = evaluation.status !== 'finished';
 
-    const visibleModelIds = useMemo(() => {
+    const visibleSlots = useMemo(() => {
         const q = modelSearch.trim().toLowerCase();
         const trainedIds = new Set(
             (results?.models ?? []).filter((m) => m.trained_on_set).map((m) => m.model_id)
         );
         const scoredMeta = evaluation.models.map((model, slot) => {
-            const own = allTrials.filter((t) => t.model_id === model.model_id);
+            const own = allTrials.filter((t) => trialBelongsToSlot(evaluation, t, slot));
             const scored = own.filter((t) => t.status === 'scored');
             const successes = scored.filter((t) => t.result === 'success').length;
             const rate = scored.length > 0 ? successes / scored.length : -1;
@@ -789,8 +807,9 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
             const avgTime = avgNumber(times) ?? Number.POSITIVE_INFINITY;
             return { model, slot, rate, avgVibe, avgTime };
         });
-        const filtered = scoredMeta.filter(({ model, avgVibe }) => {
-            if (q && !model.name.toLowerCase().includes(q) && !formatText(model).toLowerCase().includes(q)) {
+        const filtered = scoredMeta.filter(({ model, slot, avgVibe }) => {
+            const label = modelDisplayName(evaluation, slot).toLowerCase();
+            if (q && !label.includes(q) && !formatText(model).toLowerCase().includes(q)) {
                 return false;
             }
             if (unseenOnly && trainedIds.has(model.model_id)) {
@@ -807,19 +826,20 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
             if (rankBy === 'time') return a.avgTime - b.avgTime || b.rate - a.rate || a.slot - b.slot;
             return a.slot - b.slot;
         });
-        return filtered.map(({ model }) => model.model_id);
-    }, [allTrials, evaluation.models, modelSearch, rankBy, results?.models, unseenOnly, vibe4Only]);
+        return filtered.map(({ slot }) => slot);
+    }, [allTrials, evaluation, modelSearch, rankBy, results?.models, unseenOnly, vibe4Only]);
 
     const visibleTrials = useMemo(() => {
-        const visibleSet = new Set(visibleModelIds);
+        const visibleSet = new Set(visibleSlots);
         return allTrials.filter((trial) => {
-            if (!visibleSet.has(trial.model_id)) return false;
-            if (selectedModelId && trial.model_id !== selectedModelId) return false;
+            const slot = trialSlot(evaluation, trial);
+            if (!visibleSet.has(slot)) return false;
+            if (selectedSlot !== null && slot !== selectedSlot) return false;
             if (trialResultFilter !== 'all' && trial.result !== trialResultFilter) return false;
             if (trialSceneFilter !== 'all' && trial.scene_id !== trialSceneFilter) return false;
             return true;
         });
-    }, [allTrials, selectedModelId, trialResultFilter, trialSceneFilter, visibleModelIds]);
+    }, [allTrials, evaluation, selectedSlot, trialResultFilter, trialSceneFilter, visibleSlots]);
 
     const onRunAgain = async () => {
         const draft = await runAgain.mutateAsync({ params: { path: { project_id, evaluation_id } } });
@@ -875,6 +895,12 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                     >
                         Show in lineage
                     </Button>
+                    <Button
+                        variant='secondary'
+                        href={newEvaluationUrl(project_id, { editId: evaluation_id })}
+                    >
+                        Edit setup
+                    </Button>
                     <Button variant='secondary' onPress={() => void onRunAgain()}>
                         <Icon>
                             <Copy />
@@ -892,17 +918,20 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                         </ActionButton>
                         <Menu
                             onAction={(key) => {
-                                if (key === 'clone') {
+                                if (key === 'edit') {
+                                    navigate(newEvaluationUrl(project_id, { editId: evaluation_id }));
+                                } else if (key === 'clone') {
                                     void onRunAgain();
-                                } else if (key === 'edit-setup') {
+                                } else if (key === 'reset-draft') {
                                     setIsEditingSetup(true);
                                 } else if (key === 'delete') {
                                     setIsDeleting(true);
                                 }
                             }}
                         >
+                            <Item key='edit'>Edit setup</Item>
                             <Item key='clone'>Clone &amp; edit</Item>
-                            <Item key='edit-setup'>Edit setup…</Item>
+                            <Item key='reset-draft'>Reset &amp; delete results…</Item>
                             <Item key='delete'>Delete…</Item>
                         </Menu>
                     </MenuTrigger>
@@ -920,9 +949,9 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                     onUnseenOnly={setUnseenOnly}
                     vibe4Only={vibe4Only}
                     onVibe4Only={setVibe4Only}
-                    selectedModelId={selectedModelId}
-                    onSelectModel={setSelectedModelId}
-                    visibleModelIds={visibleModelIds}
+                    selectedSlot={selectedSlot}
+                    onSelectSlot={setSelectedSlot}
+                    visibleSlots={visibleSlots}
                     onOpen={setOpen}
                     onCompareScene={setCompareSceneIdx}
                 />

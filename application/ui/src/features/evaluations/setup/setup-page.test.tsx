@@ -467,4 +467,99 @@ describe('SetupPage', () => {
         await settle();
         expect(lastPut()?.body.models?.[1]?.execution).toBeNull();
     });
+
+    it('shows Request threshold for Synchronous execution, supports picking a custom model color, and lets adding the same model with another execution', async () => {
+        renderSetup(newEvaluationUrl(PROJECT, { modelIds: ['model-a'] }));
+        await screen.findByTestId('model-row-model-a');
+
+        // Default is Sync -> Request threshold stepper is visible and starts at 0.50
+        expect(screen.getByRole('status', { name: 'Request threshold' })).toHaveTextContent('0.50');
+        await userEvent.click(screen.getByRole('button', { name: 'Less request threshold' }));
+        await settle();
+        expect(lastPut()?.body.control?.execution).toMatchObject({ mode: 'sync', request_threshold: 0.45 });
+
+        // Pick a custom color for model-a
+        await userEvent.click(screen.getByRole('button', { name: /Color of pi05 SPS \(s26c\)/ }));
+        await userEvent.click(await screen.findByRole('button', { name: 'teal' }));
+        await settle();
+        expect(lastPut()?.body.models?.[0]?.color).toBe('teal');
+
+        // Add the same model a second time -> automatically gets a distinct execution (RTC)
+        await pick(/Add model/, /pi05 SPS \(s26c\).*compare execution/);
+        await settle();
+        expect(lastPut()?.body.models).toHaveLength(2);
+        expect(lastPut()?.body.models?.[0]?.model_id).toBe('model-a');
+        expect(lastPut()?.body.models?.[1]?.model_id).toBe('model-a');
+        expect(lastPut()?.body.models?.[1]?.execution?.mode).toBe('rtc');
+    });
+
+    it('edits an existing evaluation in place via ?edit=<id> and saves via PUT /setup', async () => {
+        const existing = getMockedEvaluation({
+            id: 'eval-existing',
+            environment_id: 'env-real',
+            models: [
+                {
+                    model_id: 'model-a',
+                    backend: 'openvino',
+                    variant: 'original',
+                    device: 'auto',
+                    name: 'pi05 s26c (8k)',
+                    color: 'blue',
+                    execution: null,
+                },
+            ],
+            trials: [
+                {
+                    index: 0,
+                    model_id: 'model-a',
+                    model_slot: 0,
+                    scene_id: 's1',
+                    repeat: 0,
+                    prompt: 'Pick up the vial',
+                    status: 'scored',
+                    result: 'success',
+                    label_ids: [],
+                    notes: '',
+                    aborts: 0,
+                    attempt: 1,
+                    revision: 1,
+                    editable: true,
+                },
+                {
+                    index: 1,
+                    model_id: 'model-a',
+                    model_slot: 0,
+                    scene_id: 's2',
+                    repeat: 0,
+                    prompt: 'Pick up the vial',
+                    status: 'pending',
+                    result: null,
+                    label_ids: [],
+                    notes: '',
+                    aborts: 0,
+                    attempt: 0,
+                    revision: 0,
+                    editable: false,
+                },
+            ],
+            n_scored: 1,
+            n_trials: 2,
+        });
+        let putBody: SchemaEvaluationDraftBody | null = null;
+        server.use(
+            http.get('/api/projects/{project_id}/evaluations/{evaluation_id}', () => HttpResponse.json(existing)),
+            http.put('/api/projects/{project_id}/evaluations/{evaluation_id}/setup', async ({ request }) => {
+                putBody = (await request.json()) as SchemaEvaluationDraftBody;
+                return HttpResponse.json(existing);
+            })
+        );
+
+        renderSetup(newEvaluationUrl(PROJECT, { editId: 'eval-existing' }));
+        expect(await screen.findByRole('heading', { name: 'Edit evaluation' })).toBeInTheDocument();
+        expect(screen.getByText('1 scored trial will be kept')).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+        await waitFor(() => expect(putBody).not.toBeNull());
+        expect(screen.getByTestId('location').textContent).toContain('/evaluations/eval-existing/run');
+    });
 });

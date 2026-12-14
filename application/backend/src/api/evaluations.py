@@ -296,6 +296,27 @@ async def run_again(project_id: UUID, evaluation_id: UUID, session: AsyncSession
     return await EvaluationDraftService(session).run_again(project_id, evaluation_id)
 
 
+@evaluations.put(
+    "/{evaluation_id}/setup",
+    responses={
+        400: {"model": StartRefused, "description": "``start_refused`` with ``problems``"},
+        404: _ERROR,
+        409: {"description": "``trial_running``"},
+    },
+)
+async def update_evaluation_setup(
+    project_id: UUID,
+    evaluation_id: UUID,
+    body: EvaluationDraftBody,
+    session: AsyncSessionDep,
+    runner: EvaluationRunnerDep,
+) -> Evaluation:
+    """Edit an existing evaluation's setup in place while preserving scored/stopped/skipped trials."""
+    if runner.running_trial(evaluation_id) is not None:
+        raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
+    return await EvaluationDraftService(session).update_setup(project_id, evaluation_id, body)
+
+
 @evaluations.post(
     "/{evaluation_id}/reset-to-draft",
     status_code=status.HTTP_201_CREATED,

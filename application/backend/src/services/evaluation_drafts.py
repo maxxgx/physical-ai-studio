@@ -13,22 +13,32 @@ import json
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
-from db.schema import EvaluationDB, EvaluationDraftDB, ProjectEnvironmentDB
+from db.schema import (
+    EvaluationDB,
+    EvaluationDraftDB,
+    EvaluationLabelDB,
+    EvaluationTrialDB,
+    EvaluationTrialLabelDB,
+    ProjectEnvironmentDB,
+)
 from exceptions import EvaluationError, ResourceNotFoundError, ResourceType
 from repositories.mappers import DatasetMapper
-from repositories.mappers.evaluation_mapper import EvaluationMapper
+from repositories.mappers.evaluation_mapper import EvaluationLabelMapper, EvaluationMapper, EvaluationTrialMapper
 from runtime_session.model import export_supports_rtc
 from schemas.dataset import Dataset, DatasetOrigin
 from schemas.evaluation import (
     MAX_MODELS,
     TIMEOUT_LABEL,
     Evaluation,
+    EvaluationLabel,
     EvaluationModel,
+    EvaluationTrial,
     LabelWrite,
     Scene,
+    model_entry_key,
     normal_label_name,
 )
 from schemas.evaluation_draft import (
@@ -125,6 +135,126 @@ def _label_problems(labels: list[LabelWrite]) -> list[DraftProblem]:
 def _stamp(when: datetime) -> str:
     """``2026-12-08 09.14`` in the server's local time, as the prototype's Start named its dataset."""
     return when.astimezone().strftime("%Y-%m-%d %H.%M")
+
+
+def _resolve_trial_old_slot(models: list[EvaluationModel], trial: EvaluationTrial) -> int | None:
+    if trial.model_slot is not None and 0 <= trial.model_slot < len(models):
+        return trial.model_slot
+    return next((i for i, m in enumerate(models) if m.model_id == trial.model_id), None)
+
+
+def _merge_evaluation_labels(existing: Evaluation, writes: list[LabelWrite]) -> list[EvaluationLabel]:
+    """Build the updated label list, preserving UUIDs by normalized name and keeping labels used by ended trials."""
+    existing_by_name = {normal_label_name(lbl.name): lbl for lbl in existing.labels}
+    merged: list[EvaluationLabel] = []
+    seen_names: set[str] = set()
+    for write in writes:
+        key = normal_label_name(write.name)
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        prev = existing_by_name.get(key)
+        merged.append(
+            EvaluationLabel(
+                id=prev.id if prev is not None else uuid4(),
+                name=write.name.strip(),
+                color=write.color,
+                key=write.key,
+                builtin=prev.builtin if prev is not None else None,
+            )
+        )
+    timeout_key = normal_label_name(TIMEOUT_LABEL)
+    if timeout_key not in seen_names:
+        prev_timeout = existing_by_name.get(timeout_key)
+        merged.append(
+            prev_timeout
+            if prev_timeout is not None
+            else EvaluationLabel(id=uuid4(), name=TIMEOUT_LABEL, color="orange", key=None, builtin="timeout")
+        )
+    kept_ids = {lbl.id for lbl in merged}
+    referenced_ids = {lid for t in existing.trials if t.status != "pending" for lid in t.label_ids}
+    for old_lbl in existing.labels:
+        if old_lbl.id in referenced_ids and old_lbl.id not in kept_ids:
+            merged.append(old_lbl)
+            kept_ids.add(old_lbl.id)
+    return merged
+
+
+def _map_model_slots(
+    existing: Evaluation, new_models: list[EvaluationModel], new_execution: ExecutionConfig
+) -> dict[int, int]:
+    """Map each existing model slot to its matching slot in ``new_models`` (full key first, then model_id)."""
+    new_keys = [model_entry_key(m, new_execution) for m in new_models]
+    mapping: dict[int, int] = {}
+    used: set[int] = set()
+    for old_slot, old_model in enumerate(existing.models):
+        old_key = model_entry_key(old_model, existing.control.execution)
+        match = next((i for i, k in enumerate(new_keys) if k == old_key and i not in used), None)
+        if match is None:
+            match = next(
+                (i for i, m in enumerate(new_models) if m.model_id == old_model.model_id and i not in used),
+                None,
+            )
+        if match is not None:
+            mapping[old_slot] = match
+            used.add(match)
+    return mapping
+
+
+def _merge_schedule_trials(
+    existing: Evaluation,
+    new_models: list[EvaluationModel],
+    new_scenes: list[Scene],
+    body: EvaluationDraftBody,
+) -> tuple[list[EvaluationModel], list[Scene], list[EvaluationTrial]]:
+    """Build the edited schedule while preserving every already-ended (scored/stopped/skipped) trial."""
+    fresh = build_schedule(new_scenes, [m.model_id for m in new_models], body.trials_per_scene, body.order)
+    ended = [t for t in existing.trials if t.status != "pending"]
+    old_to_new = _map_model_slots(existing, new_models, body.control.execution)
+    new_scene_ids = {s.id for s in new_scenes}
+
+    buckets: dict[tuple[int, str], list[EvaluationTrial]] = {}
+    unmatched: list[EvaluationTrial] = []
+    for trial in ended:
+        old_slot = _resolve_trial_old_slot(existing.models, trial)
+        mapped = old_to_new.get(old_slot) if old_slot is not None else None
+        if mapped is not None and trial.scene_id in new_scene_ids:
+            buckets.setdefault((mapped, trial.scene_id), []).append(trial)
+        else:
+            unmatched.append(trial)
+
+    final_models = list(new_models)
+    final_scenes = list(new_scenes)
+    scene_ids = {s.id for s in final_scenes}
+    for trial in unmatched:
+        old_slot = _resolve_trial_old_slot(existing.models, trial)
+        if old_slot is not None and old_slot not in old_to_new:
+            old_to_new[old_slot] = len(final_models)
+            final_models.append(existing.models[old_slot])
+        if trial.scene_id not in scene_ids:
+            old_scene = next((s for s in existing.scenes if s.id == trial.scene_id), None)
+            if old_scene is not None:
+                final_scenes.append(old_scene)
+                scene_ids.add(old_scene.id)
+
+    merged: list[EvaluationTrial] = [
+        trial.model_copy(update={"model_slot": old_to_new.get(_resolve_trial_old_slot(existing.models, trial) or 0, 0)})
+        for trial in unmatched
+    ]
+    for planned in fresh:
+        assert planned.model_slot is not None  # noqa: S101
+        bucket = buckets.get((planned.model_slot, planned.scene_id))
+        if bucket:
+            kept = bucket.pop(0)
+            merged.append(kept.model_copy(update={"model_slot": planned.model_slot, "repeat": planned.repeat}))
+        else:
+            merged.append(planned)
+    for leftover in buckets.values():
+        for kept in leftover:
+            old_slot = _resolve_trial_old_slot(existing.models, kept) or 0
+            merged.append(kept.model_copy(update={"model_slot": old_to_new.get(old_slot, 0)}))
+
+    return final_models, final_scenes, [t.model_copy(update={"index": idx}) for idx, t in enumerate(merged)]
 
 
 class EvaluationDraftService:
@@ -235,7 +365,12 @@ class EvaluationDraftService:
     async def problems(self, project_id: UUID, body: EvaluationDraftBody) -> list[DraftProblem]:
         """What Start would refuse, beside the field it is about."""
         return [
-            *await self._model_problems(project_id, body.models, default_execution=body.control.execution),
+            *await self._model_problems(
+                project_id,
+                body.models,
+                default_execution=body.control.execution,
+                default_device=body.device,
+            ),
             *await self._scene_problems(project_id, body),
             *await self._environment_problems(project_id, body.environment_id),
             *_label_problems(body.labels),
@@ -247,6 +382,7 @@ class EvaluationDraftService:
         models: list[DraftModel],
         *,
         default_execution: ExecutionConfig | None = None,
+        default_device: str = "auto",
     ) -> list[DraftProblem]:
         problems: list[DraftProblem] = []
         if not models:
@@ -256,14 +392,31 @@ class EvaluationDraftService:
                 _problem("models", "too_many_models", f"An evaluation compares at most {MAX_MODELS} models.")
             )
         found = await self._models(project_id, models)
-        seen: set[UUID] = set()
+        seen: set[tuple[object, ...]] = set()
         for index, entry in enumerate(models):
             field = f"models[{index}]"
             model = found.get(entry.model_id)
             effective_exec = entry.execution or default_execution
             effective_mode = effective_exec.mode if effective_exec is not None else "sync"
-            if entry.model_id in seen:
-                problems.append(_problem(field, "duplicate_model", "This model is already picked."))
+            entry_key = (
+                entry.model_id,
+                entry.backend,
+                entry.variant,
+                entry.device or default_device,
+                effective_mode,
+                effective_exec.request_threshold if effective_exec is not None else 0.5,
+                effective_exec.execution_horizon if effective_exec is not None else None,
+                effective_exec.max_guidance_weight if effective_exec is not None else 5.0,
+                effective_exec.initial_latency_s if effective_exec is not None else None,
+            )
+            if entry_key in seen:
+                problems.append(
+                    _problem(
+                        field,
+                        "duplicate_model",
+                        "Same model, format, and execution already picked; choose a different execution mode.",
+                    )
+                )
             elif model is None:
                 problems.append(_problem(field, "model_not_found", "This model is not in the project."))
             elif entry.backend not in model.available_backends:
@@ -286,7 +439,7 @@ class EvaluationDraftService:
                         "Synchronous or Asynchronous, or pick an RTC export.",
                     )
                 )
-            seen.add(entry.model_id)
+            seen.add(entry_key)
         return problems
 
     async def _scene_problems(self, project_id: UUID, body: EvaluationDraftBody) -> list[DraftProblem]:
@@ -400,6 +553,7 @@ class EvaluationDraftService:
                 variant=entry.variant,
                 device=entry.device or body.device,
                 name=found[entry.model_id].name,
+                color=entry.color,
                 execution=entry.execution,
             )
             for entry in body.models
@@ -467,6 +621,114 @@ class EvaluationDraftService:
             raise
         return await EvaluationService(self.session).get_evaluation(project_id, evaluation_id), True
 
+    async def update_setup(
+        self,
+        project_id: UUID,
+        evaluation_id: UUID,
+        body: EvaluationDraftBody,
+    ) -> Evaluation:
+        """Edit an existing evaluation's setup in place while keeping every scored/stopped/skipped trial intact.
+
+        Raises:
+            ResourceNotFoundError: No such evaluation in the project.
+            EvaluationError: ``trial_running`` (409) while a trial is active, or ``start_refused`` (400).
+        """
+        existing = await EvaluationService(self.session).get_evaluation(project_id, evaluation_id)
+        if any(trial.status == "running" for trial in existing.trials):
+            raise EvaluationError("A trial is running; stop it first.", error_code="trial_running")
+
+        problems = await self.problems(project_id, body)
+        if problems:
+            raise EvaluationError(
+                "; ".join(problem.message for problem in problems),
+                error_code="start_refused",
+                http_status=400,
+                details={"problems": [problem.model_dump(mode="json") for problem in problems]},
+            )
+        found = await self._models(project_id, body.models)
+        scenes = await self._scenes(project_id, body)
+        assert scenes is not None and body.environment_id is not None  # noqa: S101 - no problems
+
+        new_models = [
+            EvaluationModel(
+                model_id=entry.model_id,
+                backend=entry.backend,
+                variant=entry.variant,
+                device=entry.device or body.device,
+                name=found[entry.model_id].name,
+                color=entry.color,
+                execution=entry.execution,
+            )
+            for entry in body.models
+        ]
+        new_labels = _merge_evaluation_labels(existing, body.labels)
+        kept_ids = {lbl.id for lbl in new_labels}
+        final_models, final_scenes, reindexed_trials = _merge_schedule_trials(existing, new_models, scenes.scenes, body)
+
+        has_pending = any(t.status == "pending" for t in reindexed_trials)
+        has_ended = any(t.status != "pending" for t in reindexed_trials)
+        if not has_pending:
+            next_status, next_finished_at, next_finished_early = (
+                "finished",
+                existing.finished_at or now(),
+                existing.finished_early,
+            )
+        else:
+            next_status, next_finished_at, next_finished_early = ("running" if has_ended else "planned"), None, False
+
+        eval_id_str = str(evaluation_id)
+        try:
+            await self.session.execute(
+                delete(EvaluationTrialLabelDB).where(EvaluationTrialLabelDB.evaluation_id == eval_id_str)
+            )
+            await self.session.execute(delete(EvaluationTrialDB).where(EvaluationTrialDB.evaluation_id == eval_id_str))
+            await self.session.execute(delete(EvaluationLabelDB).where(EvaluationLabelDB.evaluation_id == eval_id_str))
+            await self.session.flush()
+
+            await self.session.execute(
+                update(EvaluationDB)
+                .where(EvaluationDB.id == eval_id_str, EvaluationDB.project_id == str(project_id))
+                .values(
+                    scene_set_id=str(scenes.set_id) if scenes.set_id else None,
+                    scene_set_origin_id=scenes.origin_id,
+                    scene_set_name=scenes.name,
+                    scenes=[s.model_dump(mode="json") for s in final_scenes],
+                    models=[m.model_dump(mode="json") for m in final_models],
+                    trials_per_scene=body.trials_per_scene,
+                    trial_order=body.order,
+                    time_limit_s=body.time_limit_s,
+                    control=body.control.model_dump(mode="json"),
+                    environment_id=str(body.environment_id),
+                    notes=body.notes,
+                    status=next_status,
+                    finished_at=next_finished_at,
+                    finished_early=next_finished_early,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            for pos, lbl in enumerate(new_labels):
+                self.session.add(EvaluationLabelMapper.to_schema(lbl, eval_id_str, pos))
+            await self.session.flush()
+
+            for trial in reindexed_trials:
+                row = EvaluationTrialMapper.to_schema(trial)
+                row.evaluation_id = eval_id_str
+                self.session.add(row)
+            await self.session.flush()
+
+            for trial in reindexed_trials:
+                for lid in trial.label_ids:
+                    if lid in kept_ids:
+                        self.session.add(
+                            EvaluationTrialLabelDB(evaluation_id=eval_id_str, position=trial.index, label_id=str(lid))
+                        )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        return await EvaluationService(self.session).get_evaluation(project_id, evaluation_id)
+
     # Run again
 
     async def run_again(
@@ -501,6 +763,7 @@ class EvaluationDraftService:
                     backend=model.backend,
                     variant=model.variant,
                     device=None if model.device == device else model.device,
+                    color=model.color,
                     execution=None if model.execution == source.control.execution else model.execution,
                 )
                 for model in source.models

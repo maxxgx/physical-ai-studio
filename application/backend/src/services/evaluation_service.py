@@ -780,6 +780,7 @@ class EvaluationService:
         pending = EvaluationTrial(
             index=trial.index,
             model_id=trial.model_id,
+            model_slot=trial.model_slot,
             scene_id=trial.scene_id,
             repeat=trial.repeat,
             prompt=trial.prompt,

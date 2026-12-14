@@ -19,12 +19,13 @@ import {
     elapsedSeconds,
     isInterrupted,
     latestScored,
+    modelDisplayName,
     readyLine,
     sceneNumber,
-    slotOf,
-    trialModel,
+    trialBelongsToSlot,
     trialNumber,
     trialScene,
+    trialSlot,
 } from './run-model';
 import { RunController } from './use-run';
 
@@ -81,11 +82,13 @@ export const Clock = ({ seconds, limit }: { seconds: number; limit: number | nul
 export const Who = ({ evaluation, trial }: { evaluation: SchemaEvaluation; trial: SchemaEvaluationTrial }) => {
     const scene = trialScene(evaluation, trial);
     const number = sceneNumber(evaluation, trial.scene_id);
+    const slot = trialSlot(evaluation, trial);
+    const model = evaluation.models[slot];
     return (
         <div className={classes.who}>
             <div className={classes.whoModel}>
-                <SlotSwatch slot={slotOf(evaluation, trial.model_id)} />
-                <span>{trialModel(evaluation, trial)?.name}</span>
+                <SlotSwatch slot={slot} color={model?.color} />
+                <span>{modelDisplayName(evaluation, slot)}</span>
             </div>
             <div className={classes.whoScene}>
                 Scene {number}
@@ -552,14 +555,14 @@ const finishedParts = (project_id: string, evaluation: SchemaEvaluation, panel: 
         ),
         mid: (
             <>
-                {evaluation.models.map((model) => {
-                    const own = trials.filter((trial) => trial.model_id === model.model_id);
+                {evaluation.models.map((model, slot) => {
+                    const own = trials.filter((trial) => trialBelongsToSlot(evaluation, trial, slot));
                     const done = own.filter((trial) => trial.status === 'scored');
                     const planned = own.filter((trial) => trial.status !== 'skipped').length;
                     return (
-                        <div key={model.model_id} className={classes.modelScore}>
-                            <SlotSwatch slot={slotOf(evaluation, model.model_id)} />
-                            <b>{model.name}</b>
+                        <div key={`${model.model_id}-${slot}`} className={classes.modelScore}>
+                            <SlotSwatch slot={slot} color={model.color} />
+                            <b>{modelDisplayName(evaluation, slot)}</b>
                             <span className={classes.spacer} />
                             <ScoreDots
                                 successes={done.filter((trial) => trial.result === 'success').length}
