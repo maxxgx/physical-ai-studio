@@ -269,6 +269,10 @@ class EvaluationModel(BaseModel):
     device: str = "auto"
     variant: VariantId = "original"
     name: str = Field("", description="Filled in from the model when the evaluation is created")
+    execution: ExecutionConfig | None = Field(
+        None,
+        description="Per-model execution override; None uses the evaluation's shared ``control.execution``",
+    )
 
 
 class EvaluationControl(BaseModel):
@@ -278,8 +282,13 @@ class EvaluationControl(BaseModel):
     execution: ExecutionConfig = ExecutionConfig()
     grace_s: float = Field(3, ge=0, le=30)
 
-    def for_prompt(self, prompt: str) -> ModelControlConfig:
-        return ModelControlConfig(task=prompt, hz=self.hz, execution=self.execution, grace_s=self.grace_s)
+    def for_prompt(self, prompt: str, execution: ExecutionConfig | None = None) -> ModelControlConfig:
+        return ModelControlConfig(
+            task=prompt,
+            hz=self.hz,
+            execution=execution if execution is not None else self.execution,
+            grace_s=self.grace_s,
+        )
 
 
 ScheduleOrder = Literal["blocked", "same", "abba"]

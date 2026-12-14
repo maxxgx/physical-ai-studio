@@ -8,7 +8,7 @@ import { useProjectId } from '../../projects/use-project';
 import { useEvaluation } from '../api';
 import { evaluationWhen, formatWhen } from '../format';
 import { ORDER_LABELS } from '../schedule';
-import { backendLabel } from './models-card';
+import { backendLabel, executionModeShort } from './models-card';
 import { useDraftScenes } from './scenes-card';
 import { deviceSelection } from './summary-card';
 import { DraftBody } from './use-evaluation-draft';
@@ -73,9 +73,10 @@ export const SubmittedDraft = ({
                     <dt>Models</dt>
                     <dd>
                         {(body.models ?? [])
-                            .map(({ model_id, backend }) => {
+                            .map(({ model_id, backend, execution }) => {
                                 const name = models.find((model) => model.id === model_id)?.name ?? model_id;
-                                return `${name} · ${backendLabel(backend)}`;
+                                const mode = execution ? ` · ${executionModeShort(execution.mode)}` : '';
+                                return `${name} · ${backendLabel(backend)}${mode}`;
                             })
                             .join(', ')}
                     </dd>

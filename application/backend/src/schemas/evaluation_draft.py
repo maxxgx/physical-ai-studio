@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from schemas.base import UTCDatetime
 from schemas.evaluation import MAX_LABELS, EvaluationControl, LabelWrite, ScheduleOrder
 from schemas.model_export import VariantId
+from schemas.runtime_session import ExecutionConfig
 
 
 class DraftModel(BaseModel):
@@ -25,6 +26,10 @@ class DraftModel(BaseModel):
     backend: str
     variant: VariantId = "original"
     device: str | None = Field(None, description="None runs it on the draft's ``device``")
+    execution: ExecutionConfig | None = Field(
+        None,
+        description="Per-model execution override; None runs it with the draft's ``control.execution``",
+    )
 
 
 class SceneSetSource(BaseModel):
@@ -76,6 +81,7 @@ DraftProblemCode = Literal[
     "duplicate_model",
     "model_not_found",
     "model_export_missing",
+    "model_not_rtc",
     "no_scenes",
     "scene_set_not_found",
     "no_environment",

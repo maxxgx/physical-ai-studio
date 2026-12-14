@@ -807,4 +807,50 @@ async def test_a_note_only_save_keeps_a_result_corrected_elsewhere(
     with pytest.raises(EvaluationError) as refused:
         await runner.score_trial(seeded.project_id, evaluation.id, 1, TrialScore(result=None, attempt=1))
     assert refused.value.error_code == "result_required"
+
+
+async def test_per_model_execution_override_is_used_when_starting_trial(
+    session: RuntimeSession, runner: EvaluationRunner, db_factory, seeded: Seeded
+) -> None:
+    """When one model overrides execution (e.g. Async while default is Sync), the runner passes that override."""
+    from schemas.evaluation import EvaluationControl
+    from schemas.runtime_session import ExecutionConfig
+
+    await session.load_environment(make_environment())
+    async with db_factory() as db:
+        service = EvaluationService(db)
+        scene_set = await service.create_scene_set(
+            seeded.project_id, SceneSetWrite(name="Exec mix", scenes=[Scene(name="S1", prompt=PROMPT)])
+        )
+        evaluation = await service.create_evaluation(
+            seeded.project_id,
+            EvaluationCreate(
+                name="Mixed exec",
+                scene_set_id=scene_set.id,
+                models=[
+                    EvaluationModel(model_id=seeded.model_ids[0], backend="torch"),
+                    EvaluationModel(
+                        model_id=seeded.model_ids[1],
+                        backend="torch",
+                        execution=ExecutionConfig(mode="async", request_threshold=0.75),
+                    ),
+                ],
+                control=EvaluationControl(hz=50, execution=ExecutionConfig(mode="sync"), grace_s=0),
+                dataset_id=seeded.dataset_id,
+            ),
+            ModelService(db),
+            DatasetService(db),
+        )
+
+    # Trial 0 -> model 0 (inherits default Sync)
+    await _go(runner, seeded.project_id, evaluation.id, 0, session.id)
+    assert session.state().control.execution.mode == "sync"
+    await runner.score_trial(seeded.project_id, evaluation.id, 0, TrialScore(result="success", attempt=1))
+    await _until(lambda: runner.running_trial(evaluation.id) is None)
+
+    # Trial 1 -> model 1 (uses its per-model Async override with threshold 0.75)
+    await _go(runner, seeded.project_id, evaluation.id, 1, session.id)
+    assert session.state().control.execution.mode == "async"
+    assert session.state().control.execution.request_threshold == 0.75
+
     assert runner.running_trial(evaluation.id) == 1

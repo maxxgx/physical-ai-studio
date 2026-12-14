@@ -207,8 +207,33 @@
 .modelHead,
 .modelRow {
     display: grid;
-    grid-template-columns: 14px minmax(0, 1fr) 150px 32px;
-    gap: var(--spectrum-global-dimension-size-150);
+    grid-template-columns: 14px minmax(0, 1fr) 128px 142px 32px;
+    gap: var(--spectrum-global-dimension-size-125);
+    align-items: center;
+}
+
+.modelRowWrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: var(--spectrum-global-dimension-size-100) var(--spectrum-global-dimension-size-125);
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    background: var(--spectrum-global-color-gray-75);
+}
+
+.modelRowWrap + .modelRowWrap {
+    margin-top: var(--spectrum-global-dimension-size-100);
+}
+
+.modelRowWrap[data-problem='true'] {
+    border-color: var(--spectrum-global-color-red-500);
+}
+
+.modelRowInner {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr) 128px 142px 32px;
+    gap: var(--spectrum-global-dimension-size-125);
     align-items: center;
 }
 
@@ -218,19 +243,16 @@
     color: var(--spectrum-global-color-gray-700);
 }
 
-.modelRow {
-    padding: var(--spectrum-global-dimension-size-100) var(--spectrum-global-dimension-size-125);
-    border: 1px solid var(--spectrum-global-color-gray-300);
-    border-radius: var(--spectrum-alias-border-radius-regular);
-    background: var(--spectrum-global-color-gray-75);
+.modelProblemLine {
+    padding-left: 24px;
+    color: var(--spectrum-global-color-red-600);
+    font-size: var(--spectrum-global-dimension-font-size-75);
 }
 
-.modelRow + .modelRow {
-    margin-top: var(--spectrum-global-dimension-size-100);
-}
-
-.modelRow[data-problem='true'] {
-    border-color: var(--spectrum-global-color-red-500);
+.modelOverrideNote {
+    padding-left: 24px;
+    color: var(--spectrum-global-color-blue-600);
+    font-size: var(--spectrum-global-dimension-font-size-50);
 }
 
 .modelName {

@@ -557,11 +557,12 @@ class EvaluationRunner:
         *,
         prepared: _Prepared,
     ) -> EvaluationTrial:
+        model = next(m for m in evaluation.models if m.model_id == trial.model_id)
         command = StartModelEpisodeCommand(
             dataset_id=running.dataset_id,
             episode_id=running.episode_id,
             task=trial.prompt,
-            control=evaluation.control.for_prompt(trial.prompt),
+            control=evaluation.control.for_prompt(trial.prompt, execution=model.execution),
             expect=ExpectedModel(
                 model_id=loaded.model_id, backend=loaded.backend, variant=loaded.variant, device=loaded.device
             ),

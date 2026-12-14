@@ -417,3 +417,53 @@ async def test_a_save_that_raced_a_start_changes_nothing(db, seeded, client, mon
         with pytest.raises(EvaluationError) as changed:
             await EvaluationDraftService(session).start(seeded.project_id, draft_id, late_hash)
         assert changed.value.error_code == "draft_changed"
+
+
+def test_per_model_execution_override_validates_rtc_per_model_and_roundtrips_on_clone(
+    client, seeded, monkeypatch
+) -> None:
+    """Default execution can be RTC while one model overrides to Sync (non-RTC export allowed!), and vice versa."""
+    from services import evaluation_drafts
+
+    # First model supports RTC; second model does NOT support RTC.
+    rtc_model_id, sync_model_id = seeded.model_ids
+    monkeypatch.setattr(
+        evaluation_drafts,
+        "export_supports_rtc",
+        lambda path: str(rtc_model_id) in str(path) or "model-0" in str(path),
+    )
+
+    set_id = _set(client, seeded)
+    # Without override, default RTC rejects only the non-RTC model (models[1]).
+    body = _body(
+        seeded,
+        set_id,
+        models=[
+            {"model_id": str(rtc_model_id), "backend": "torch", "variant": "original"},
+            {"model_id": str(sync_model_id), "backend": "torch", "variant": "original"},
+        ],
+        control={"hz": 30, "execution": {"mode": "rtc", "execution_horizon": 20}, "grace_s": 3},
+    )
+    bad = _put(client, seeded, body).json()
+    assert [(p["field"], p["code"]) for p in bad["problems"]] == [("models[1]", "model_not_rtc")]
+
+    # Override models[1] to Sync -> draft has zero problems and starts cleanly!
+    body["models"][1]["execution"] = {"mode": "sync", "request_threshold": 0.5}
+    draft_id = uuid4()
+    good = _put(client, seeded, body, draft_id).json()
+    assert good["problems"] == []
+    started = _start(client, seeded, str(draft_id), good["body_hash"])
+    assert started.status_code == 201
+    ev = started.json()
+    assert ev["control"]["execution"]["mode"] == "rtc"
+    assert ev["models"][0]["execution"] is None
+    assert ev["models"][1]["execution"]["mode"] == "sync"
+
+    # Run again (clone) preserves the per-model execution override!
+    cloned = client.post(f"/api/projects/{seeded.project_id}/evaluations/{ev['id']}/run-again")
+    assert cloned.status_code == 201
+    c_body = cloned.json()["body"]
+    assert c_body["control"]["execution"]["mode"] == "rtc"
+    assert c_body["models"][0]["execution"] is None
+    assert c_body["models"][1]["execution"]["mode"] == "sync"
+

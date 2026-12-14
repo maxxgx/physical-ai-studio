@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from schemas.model import Model
+    from schemas.runtime_session import ExecutionConfig
 
 
 class _Scenes:
@@ -234,14 +235,18 @@ class EvaluationDraftService:
     async def problems(self, project_id: UUID, body: EvaluationDraftBody) -> list[DraftProblem]:
         """What Start would refuse, beside the field it is about."""
         return [
-            *await self._model_problems(project_id, body.models, rtc=body.control.execution.mode == "rtc"),
+            *await self._model_problems(project_id, body.models, default_execution=body.control.execution),
             *await self._scene_problems(project_id, body),
             *await self._environment_problems(project_id, body.environment_id),
             *_label_problems(body.labels),
         ]
 
     async def _model_problems(
-        self, project_id: UUID, models: list[DraftModel], *, rtc: bool = False
+        self,
+        project_id: UUID,
+        models: list[DraftModel],
+        *,
+        default_execution: ExecutionConfig | None = None,
     ) -> list[DraftProblem]:
         problems: list[DraftProblem] = []
         if not models:
@@ -255,6 +260,8 @@ class EvaluationDraftService:
         for index, entry in enumerate(models):
             field = f"models[{index}]"
             model = found.get(entry.model_id)
+            effective_exec = entry.execution or default_execution
+            effective_mode = effective_exec.mode if effective_exec is not None else "sync"
             if entry.model_id in seen:
                 problems.append(_problem(field, "duplicate_model", "This model is already picked."))
             elif model is None:
@@ -268,13 +275,15 @@ class EvaluationDraftService:
                         f"(it has: {', '.join(model.available_backends) or 'none'}).",
                     )
                 )
-            elif rtc and not export_supports_rtc(ModelService.resolve_export(model, entry.backend, entry.variant)):
+            elif effective_mode == "rtc" and not export_supports_rtc(
+                ModelService.resolve_export(model, entry.backend, entry.variant)
+            ):
                 problems.append(
                     _problem(
                         field,
                         "model_not_rtc",
-                        f"{model.name} ({entry.backend}) was exported without RTC inputs; choose Synchronous or "
-                        "Asynchronous, or pick an RTC export.",
+                        f"{model.name} ({entry.backend}) was exported without RTC inputs; override this model to "
+                        "Synchronous or Asynchronous, or pick an RTC export.",
                     )
                 )
             seen.add(entry.model_id)
@@ -391,6 +400,7 @@ class EvaluationDraftService:
                 variant=entry.variant,
                 device=entry.device or body.device,
                 name=found[entry.model_id].name,
+                execution=entry.execution,
             )
             for entry in body.models
         ]
@@ -491,6 +501,7 @@ class EvaluationDraftService:
                     backend=model.backend,
                     variant=model.variant,
                     device=None if model.device == device else model.device,
+                    execution=None if model.execution == source.control.execution else model.execution,
                 )
                 for model in source.models
             ],

@@ -204,6 +204,8 @@ export const SummaryCard = ({
     const control = body.control ?? DEFAULT_CONTROL;
     const execution = control.execution ?? DEFAULT_CONTROL.execution;
     const mode: SchemaExecutionConfig['mode'] = execution.mode ?? 'sync';
+    const hasAsyncModel = mode === 'async' || picked.some((m) => m.execution?.mode === 'async');
+    const hasRtcModel = mode === 'rtc' || picked.some((m) => m.execution?.mode === 'rtc');
     const horizon = execution.execution_horizon ?? 25;
     const guidance = execution.max_guidance_weight ?? 5;
     const requestThreshold = execution.request_threshold ?? 0.5;
@@ -211,12 +213,24 @@ export const SummaryCard = ({
     const updateExecution = (change: Partial<SchemaExecutionConfig>) =>
         update((current) => {
             const base = current.control ?? DEFAULT_CONTROL;
+            const nextShared = { ...(base.execution ?? DEFAULT_CONTROL.execution), ...change };
+            // Propagate tuning parameter changes (not mode) to per-model overrides of the same mode
+            const paramPatch: Partial<SchemaExecutionConfig> = { ...change };
+            delete paramPatch.mode;
+            const hasParamPatch = Object.keys(paramPatch).length > 0;
             return {
                 ...current,
                 control: {
                     ...base,
-                    execution: { ...(base.execution ?? DEFAULT_CONTROL.execution), ...change },
+                    execution: nextShared,
                 },
+                ...(hasParamPatch
+                    ? {
+                          models: (current.models ?? []).map((m) =>
+                              m.execution ? { ...m, execution: { ...m.execution, ...paramPatch } } : m
+                          ),
+                      }
+                    : {}),
             };
         });
     const planFor = (candidate: ScheduleOrder) => planSchedule(sceneCount, picked.length, perScene, candidate);
@@ -318,15 +332,15 @@ export const SummaryCard = ({
                 </div>
                 <div>
                     <div className={classes.fieldHead}>
-                        <span className={classes.fieldLabel}>Execution</span>
-                        <Help title='Execution mode'>
-                            Synchronous waits for each new chunk before moving (may pause between chunks). Asynchronous
-                            requests the next chunk while the current one plays. Real-time chunking (RTC) infers in the
-                            background and guides the new chunk to smoothly continue the remaining queued actions.
+                        <span className={classes.fieldLabel}>Default execution</span>
+                        <Help title='Default execution mode'>
+                            Applies to every model unless overridden in its row under Models. Synchronous waits for each
+                            new chunk before moving. Asynchronous requests the next chunk while the current one plays.
+                            Real-time chunking (RTC) infers in the background and smoothly blends into the next chunk.
                         </Help>
                     </div>
                     <Picker
-                        aria-label='Execution'
+                        aria-label='Default execution'
                         width='100%'
                         items={EXECUTION_MODES}
                         selectedKey={mode}
@@ -346,7 +360,7 @@ export const SummaryCard = ({
                         {(item) => <Item key={item.id}>{item.label}</Item>}
                     </Picker>
                 </div>
-                {mode === 'async' && (
+                {hasAsyncModel && (
                     <div className={classes.rtcBox}>
                         <Stepper
                             label='Request threshold'
@@ -365,7 +379,7 @@ export const SummaryCard = ({
                         />
                     </div>
                 )}
-                {mode === 'rtc' && (
+                {hasRtcModel && (
                     <div className={classes.rtcBox}>
                         <div className={classes.two}>
                             <Stepper

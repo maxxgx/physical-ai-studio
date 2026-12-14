@@ -438,7 +438,7 @@ describe('SetupPage', () => {
         renderSetup(newEvaluationUrl(PROJECT, { modelIds: ['model-a'] }));
         await screen.findByTestId('model-row-model-a');
 
-        await pick(/Execution/, /Real-time chunking/);
+        await pick(/Default execution/, /Real-time chunking/);
         expect(screen.getByRole('status', { name: 'RTC horizon' })).toHaveTextContent('25');
         expect(screen.getByRole('status', { name: 'Guidance weight' })).toHaveTextContent('5');
         await waitFor(() =>
@@ -448,5 +448,23 @@ describe('SetupPage', () => {
                 max_guidance_weight: 5,
             })
         );
+    });
+
+    it('lets one model override execution (e.g. Sync while default is RTC) while others inherit default', async () => {
+        renderSetup(newEvaluationUrl(PROJECT, { modelIds: ['model-a', 'model-b'] }));
+        await screen.findByTestId('model-row-model-a');
+
+        await pick(/Default execution/, /Real-time chunking/);
+        await pick(/Execution of pi05 r15\+r25/, /^Sync$/);
+        await settle();
+
+        expect(lastPut()?.body.control?.execution?.mode).toBe('rtc');
+        expect(lastPut()?.body.models?.[0]?.execution).toBeNull();
+        expect(lastPut()?.body.models?.[1]?.execution?.mode).toBe('sync');
+
+        // Reverting back to Default clears the override
+        await pick(/Execution of pi05 r15\+r25/, /^Default \(RTC\)$/);
+        await settle();
+        expect(lastPut()?.body.models?.[1]?.execution).toBeNull();
     });
 });

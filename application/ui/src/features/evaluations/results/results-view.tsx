@@ -36,7 +36,7 @@ import { jointName } from '../run/arm-card';
 import { isInterrupted, sceneNumber, slotOf, trialModel, trialNumber, trialScene } from '../run/run-model';
 import { ORDER_LABELS } from '../schedule';
 import { ScoreDots } from '../score-dots';
-import { backendLabel } from '../setup/models-card';
+import { backendLabel, executionModeShort } from '../setup/models-card';
 import { SetupLocationState } from '../setup/setup-page';
 import { SlotSwatch } from '../slot-swatch';
 import { TrialEditorDialog } from '../trial-editor';
@@ -334,8 +334,13 @@ const TrialSheet = ({
 const controlText = (control: SchemaEvaluation['control']) =>
     `${control.hz} Hz · ${control.execution?.mode ?? 'sync'} · ${control.grace_s} s grace`;
 
-const formatText = (model: SchemaEvaluation['models'][number]) =>
-    `${backendLabel(model.backend)} · ${model.device === 'auto' ? 'Auto' : model.device}`;
+const formatText = (model: SchemaEvaluation['models'][number]) => {
+    const parts = [backendLabel(model.backend), model.device === 'auto' ? 'Auto' : model.device];
+    if (model.execution?.mode) {
+        parts.push(executionModeShort(model.execution.mode));
+    }
+    return parts.join(' · ');
+};
 
 const fraction = (scored: SchemaEvaluationTrial[]) =>
     `${scored.filter((trial) => trial.result === 'success').length}/${scored.length}`;

@@ -6,7 +6,7 @@ import {
     SchemaScene,
     SchemaSessionState,
 } from '../../../api/openapi-spec';
-import { backendLabel } from '../setup/models-card';
+import { backendLabel, executionModeShort } from '../setup/models-card';
 
 /**
  * Where the run is, from the server's ``live`` trial first and this page's requests in flight second:
@@ -125,7 +125,11 @@ const deviceLabel = (device: string) => (device === 'auto' ? 'Auto' : device);
  */
 export const readyLine = (model: SchemaEvaluationModel, state: SchemaSessionState | null) => {
     const resolved = state?.model?.model_id === model.model_id ? state.model.resolved_device : null;
-    return [model.name, backendLabel(model.backend), deviceLabel(resolved ?? model.device)];
+    const parts = [model.name, backendLabel(model.backend), deviceLabel(resolved ?? model.device)];
+    if (model.execution?.mode) {
+        parts.push(executionModeShort(model.execution.mode));
+    }
+    return parts;
 };
 
 /** Seconds of a trial so far: from its acknowledged start. */

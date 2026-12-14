@@ -1,7 +1,12 @@
 import { ActionButton, Icon, Item, Picker, Text, Tooltip, TooltipTrigger } from '@geti-ui/ui';
 import { Add, Close } from '@geti-ui/ui/icons';
 
-import { SchemaDraftModel, SchemaDraftProblem, SchemaModel } from '../../../api/openapi-spec';
+import {
+    SchemaDraftModel,
+    SchemaDraftProblem,
+    SchemaExecutionConfig,
+    SchemaModel,
+} from '../../../api/openapi-spec';
 import { defaultBackend } from '../../models/backend-selection/backend-selection';
 import { INFERENCE_BACKENDS } from '../../models/inference-backends';
 import { SlotSwatch } from '../slot-swatch';
@@ -14,7 +19,43 @@ export const MAX_MODELS = 4;
 
 export const backendLabel = (backend: string) => INFERENCE_BACKENDS[backend]?.label ?? backend;
 
-/** The model as a draft lists it: its default format, original weights, the draft's device. */
+export const executionModeShort = (mode: SchemaExecutionConfig['mode'] | undefined): string => {
+    if (mode === 'rtc') {
+        return 'RTC';
+    }
+    if (mode === 'async') {
+        return 'Async';
+    }
+    return 'Sync';
+};
+
+/** Build a per-model execution override starting from the evaluation's shared execution parameters. */
+const executionOverride = (
+    mode: SchemaExecutionConfig['mode'],
+    shared: SchemaExecutionConfig | undefined
+): SchemaExecutionConfig => {
+    if (mode === 'rtc') {
+        return {
+            mode: 'rtc',
+            request_threshold: shared?.request_threshold ?? 0.5,
+            execution_horizon: shared?.execution_horizon ?? 25,
+            max_guidance_weight: shared?.max_guidance_weight ?? 5,
+            initial_latency_s: shared?.initial_latency_s ?? null,
+        };
+    }
+    if (mode === 'async') {
+        return {
+            mode: 'async',
+            request_threshold: shared?.request_threshold ?? 0.5,
+        };
+    }
+    return {
+        mode: 'sync',
+        request_threshold: shared?.request_threshold ?? 0.5,
+    };
+};
+
+/** The model as a draft lists it: its default format, original weights, the draft's device and execution. */
 export const draftModel = (model: SchemaModel): SchemaDraftModel => ({
     model_id: model.id ?? '',
     backend: model.available_backends.includes(defaultBackend)
@@ -22,6 +63,7 @@ export const draftModel = (model: SchemaModel): SchemaDraftModel => ({
         : (model.available_backends.at(0) ?? defaultBackend),
     variant: 'original',
     device: null,
+    execution: null,
 });
 
 export const problemsFor = (problems: SchemaDraftProblem[], field: string) =>
@@ -32,6 +74,7 @@ const ModelRow = ({
     choice,
     model,
     parent,
+    sharedExecution,
     problem,
     onChange,
     onRemove,
@@ -40,44 +83,84 @@ const ModelRow = ({
     choice: SchemaDraftModel;
     model: SchemaModel | undefined;
     parent: SchemaModel | undefined;
+    sharedExecution: SchemaExecutionConfig | undefined;
     problem: string | null;
     onChange: (choice: SchemaDraftModel) => void;
     onRemove: () => void;
 }) => {
     const backends = model?.available_backends ?? [];
     const name = model?.name ?? 'Unknown model';
+    const defaultMode = sharedExecution?.mode ?? 'sync';
+    const selectedExecutionKey = choice.execution?.mode ?? 'default';
+    const executionItems = [
+        { id: 'default', label: `Default (${executionModeShort(defaultMode)})` },
+        { id: 'sync', label: 'Sync' },
+        { id: 'async', label: 'Async' },
+        { id: 'rtc', label: 'RTC' },
+    ];
+
     return (
-        <div className={classes.modelRow} data-problem={problem !== null} data-testid={`model-row-${choice.model_id}`}>
-            <SlotSwatch slot={slot} />
-            <div style={{ minWidth: 0 }}>
-                <span className={classes.modelName} title={name}>
-                    {name}
-                </span>
-                <span className={classes.muted}>
-                    {[model?.policy.toUpperCase(), parent ? `from ${parent.name}` : null].filter(Boolean).join(' · ')}
-                </span>
-            </div>
-            {problem !== null ? (
-                <span className={classes.problem}>{problem}</span>
-            ) : backends.length > 1 ? (
+        <div
+            className={classes.modelRowWrap}
+            data-problem={problem !== null}
+            data-testid={`model-row-${choice.model_id}`}
+        >
+            <div className={classes.modelRowInner}>
+                <SlotSwatch slot={slot} />
+                <div style={{ minWidth: 0 }}>
+                    <span className={classes.modelName} title={name}>
+                        {name}
+                    </span>
+                    <span className={classes.muted}>
+                        {[model?.policy.toUpperCase(), parent ? `from ${parent.name}` : null]
+                            .filter(Boolean)
+                            .join(' · ')}
+                    </span>
+                </div>
+                {backends.length > 1 ? (
+                    <Picker
+                        aria-label={`Format of ${name}`}
+                        isQuiet
+                        width='100%'
+                        items={backends.map((backend) => ({ id: backend, label: backendLabel(backend) }))}
+                        selectedKey={choice.backend}
+                        onSelectionChange={(key) => key !== null && onChange({ ...choice, backend: String(key) })}
+                    >
+                        {(item) => <Item key={item.id}>{item.label}</Item>}
+                    </Picker>
+                ) : (
+                    <span className={classes.muted}>{backendLabel(choice.backend)}</span>
+                )}
                 <Picker
-                    aria-label={`Format of ${name}`}
+                    aria-label={`Execution of ${name}`}
                     isQuiet
-                    items={backends.map((backend) => ({ id: backend, label: backendLabel(backend) }))}
-                    selectedKey={choice.backend}
-                    onSelectionChange={(key) => key !== null && onChange({ ...choice, backend: String(key) })}
+                    width='100%'
+                    items={executionItems}
+                    selectedKey={selectedExecutionKey}
+                    onSelectionChange={(key) => {
+                        if (key === null) {
+                            return;
+                        }
+                        if (key === 'default') {
+                            onChange({ ...choice, execution: null });
+                        } else {
+                            onChange({
+                                ...choice,
+                                execution: executionOverride(key as SchemaExecutionConfig['mode'], sharedExecution),
+                            });
+                        }
+                    }}
                 >
                     {(item) => <Item key={item.id}>{item.label}</Item>}
                 </Picker>
-            ) : (
-                <span className={classes.muted}>{backendLabel(choice.backend)}</span>
-            )}
-            <TooltipTrigger>
-                <ActionButton isQuiet aria-label={`Remove ${name}`} onPress={onRemove}>
-                    <Close />
-                </ActionButton>
-                <Tooltip>Remove</Tooltip>
-            </TooltipTrigger>
+                <TooltipTrigger>
+                    <ActionButton isQuiet aria-label={`Remove ${name}`} onPress={onRemove}>
+                        <Close />
+                    </ActionButton>
+                    <Tooltip>Remove</Tooltip>
+                </TooltipTrigger>
+            </div>
+            {problem !== null && <span className={classes.modelProblemLine}>{problem}</span>}
         </div>
     );
 };
@@ -97,6 +180,7 @@ export const ModelsCard = ({
     const picked = body.models ?? [];
     const byId = new Map(models.map((model) => [model.id, model]));
     const isFull = picked.length >= MAX_MODELS;
+    const sharedExecution = body.control?.execution;
     const add = (model: SchemaModel | undefined) =>
         model && update((current) => ({ ...current, models: [...(current.models ?? []), draftModel(model)] }));
     const parents = [
@@ -121,6 +205,7 @@ export const ModelsCard = ({
                         <span />
                         <span />
                         <span>Format</span>
+                        <span>Execution</span>
                         <span />
                     </div>
                     {picked.map((choice, index) => {
@@ -132,6 +217,7 @@ export const ModelsCard = ({
                                 choice={choice}
                                 model={model}
                                 parent={model?.parent_model_id ? byId.get(model.parent_model_id) : undefined}
+                                sharedExecution={sharedExecution}
                                 problem={rowProblem(index)}
                                 onChange={(changed) =>
                                     update((current) => ({
