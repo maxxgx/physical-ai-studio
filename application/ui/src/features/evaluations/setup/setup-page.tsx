@@ -582,7 +582,7 @@ export const SetupPage = () => {
         : paths.project.evaluations.index({ project_id });
 
     return (
-        <div className={classes.page}>
+        <>
             {workspaceRobot !== null && (
                 <WorkspaceHeader
                     backHref={backHref}
@@ -590,19 +590,21 @@ export const SetupPage = () => {
                     subtitle={isConnected ? 'Robot connected · holding pose' : undefined}
                 />
             )}
-            <div className={classes.wrap}>
-                <Breadcrumbs>
-                    <Item key='evaluations' href={paths.project.evaluations.index({ project_id })}>
-                        Evaluations
-                    </Item>
-                    <Item key={editId ? 'edit' : 'new'}>{editId ? 'Edit' : 'New'}</Item>
-                </Breadcrumbs>
-                {editId ? (
-                    <SetupForExisting key={editId} evaluationId={editId} models={models} />
-                ) : (
-                    <SetupForDraft key={draftId} draftId={draftId} isNew={isNew} seed={seed} models={models} />
-                )}
+            <div className={classes.page}>
+                <div className={classes.wrap}>
+                    <Breadcrumbs>
+                        <Item key='evaluations' href={paths.project.evaluations.index({ project_id })}>
+                            Evaluations
+                        </Item>
+                        <Item key={editId ? 'edit' : 'new'}>{editId ? 'Edit' : 'New'}</Item>
+                    </Breadcrumbs>
+                    {editId ? (
+                        <SetupForExisting key={editId} evaluationId={editId} models={models} />
+                    ) : (
+                        <SetupForDraft key={draftId} draftId={draftId} isNew={isNew} seed={seed} models={models} />
+                    )}
+                </div>
             </div>
-        </div>
+        </>
     );
 };
