@@ -54,6 +54,13 @@ class Deck(Protocol):
     def set_touch_colour(self, index: int, colour: str) -> None: ...
     @property
     def has_dials(self) -> bool: ...
+    @property
+    def key_rows(self) -> int: ...
+    @property
+    def key_cols(self) -> int: ...
+    @property
+    def is_grid_deck(self) -> bool: ...
+    """True for 5x3+ key-grid decks without a strip/dials (MK.2, Original 15-key, XL)."""
 
 
 Requester = Callable[[dict[str, Any]], Awaitable[Ack]]
@@ -310,16 +317,79 @@ class Controller:
         self._message = (message, time.monotonic() + _MESSAGE_S)
         self.draw()
 
+    def _grid_extra_keys(self) -> dict[int, Key]:
+        """Extra keys for 5x3+ grid decks (MK.2 / Original 15-key / XL) beyond the 8 logical view keys.
+
+        MK.2 layout (5 columns x 3 rows, indices 0..14):
+          Row 0: [view 0] [view 1] [view 2] [view 3] [Prev mode / Vibe -]
+          Row 1: [view 4] [view 5] [view 6] [view 7] [Next mode / Vibe +]
+          Row 2: [  --- info bar across cols 0..4 (indices 10..14) ---  ]
+        """
+        if self.deck is None or not self.deck.is_grid_deck:
+            return {}
+        cols = self.deck.key_cols
+        top_right = 4  # row 0, col 4
+        mid_right = cols + 4  # row 1, col 4
+        if self.mode == "eval" and self.eval_snapshot is not None:
+            vibe = self.eval_snapshot.vibe_score()
+            vibe_detail = f"{vibe}/5" if vibe else "unrated"
+            vibe_colour = VIBE_NAMES[vibe][1] if vibe else logic.HOLDING
+            can_vibe = self.eval_snapshot.editable_trial() is not None
+            return {
+                top_right: Key(
+                    "VIBE +",
+                    vibe_colour if can_vibe else logic.DISABLED,
+                    ({"command": "eval:vibe_delta", "delta": 1},) if can_vibe else None,
+                    detail=vibe_detail,
+                    reason="Run a trial to rate Vibe",
+                ),
+                mid_right: Key(
+                    "VIBE -",
+                    vibe_colour if can_vibe else logic.DISABLED,
+                    ({"command": "eval:vibe_delta", "delta": -1},) if can_vibe else None,
+                    detail="mode: row3" if can_vibe else vibe_detail,
+                    reason="Run a trial to rate Vibe",
+                ),
+            }
+        return {
+            top_right: Key("PREV", logic.HOLDING, ({"command": "deck:prev_mode"},), detail="Mode"),
+            mid_right: Key("NEXT", logic.HOLDING, ({"command": "deck:next_mode"},), detail="Mode"),
+        }
+
+    def _view_to_device_key(self, view_index: int) -> int:
+        """Map a logical 0..7 view index to its physical device key index."""
+        if self.deck is not None and self.deck.is_grid_deck:
+            cols = self.deck.key_cols
+            return view_index if view_index < 4 else cols + (view_index - 4)
+        return view_index
+
+    def _device_to_view_key(self, device_index: int) -> int | None:
+        """Map a physical device key index back to a logical 0..7 view index, or None for grid extra/info keys."""
+        if self.deck is not None and self.deck.is_grid_deck:
+            cols = self.deck.key_cols
+            if 0 <= device_index < 4:
+                return device_index
+            if cols <= device_index < cols + 4:
+                return 4 + (device_index - cols)
+            return None
+        return device_index
+
     def draw(self, *, force: bool = False) -> None:
         if self.deck is None:
             return
         keys = self.keys()
-        for index, key in enumerate(keys):
-            progress = self._hold_progress(index)
-            look = (key, progress, self._working == index)
-            if force or self._drawn.get(index) != look:
-                self.deck.set_key(index, key_image(key, progress=progress, working=self._working == index))
-                self._drawn[index] = look
+        for view_index, key in enumerate(keys):
+            device_index = self._view_to_device_key(view_index)
+            progress = self._hold_progress(view_index)
+            look = (key, progress, self._working == view_index)
+            if force or self._drawn.get(device_index) != look:
+                self.deck.set_key(device_index, key_image(key, progress=progress, working=self._working == view_index))
+                self._drawn[device_index] = look
+        for device_index, extra_key in self._grid_extra_keys().items():
+            look = (extra_key, None, False)
+            if force or self._drawn.get(device_index) != look:
+                self.deck.set_key(device_index, key_image(extra_key))
+                self._drawn[device_index] = look
         message = self._message[0] if self._message and self._message[1] > time.monotonic() else None
         colour = logic.driver(self.state)[1]
         lines = self._screen_lines()
@@ -629,12 +699,50 @@ class Controller:
 
         return Ack(False, f"Unknown eval command {cmd}")
 
-    async def press(self, index: int) -> None:  # noqa: PLR0911, PLR0912 - one early return per kind of key
+    async def _press_grid_extra(self, index: int) -> None:
+        """Handle physical key presses on a 5x3+ grid deck (MK.2 / XL) outside the 8 view keys."""
+        extra = self._grid_extra_keys().get(index)
+        if extra is not None and extra.steps:
+            step = extra.steps[0]
+            cmd = str(step.get("command") or "")
+            if cmd == "eval:vibe_delta":
+                await self._adjust_vibe(int(step["delta"]))
+            elif cmd == "deck:prev_mode":
+                self.mode = MODES[(MODES.index(self.mode) - 1) % len(MODES)]
+                self.draw()
+            elif cmd == "deck:next_mode":
+                self.mode = MODES[(MODES.index(self.mode) + 1) % len(MODES)]
+                self.draw()
+            return
+        if extra is not None and extra.reason:
+            self.show(extra.reason)
+            return
+        if self.deck is None:
+            return
+        cols = self.deck.key_cols
+        if 2 * cols <= index < 3 * cols:
+            col = index - 2 * cols
+            if col == 0:
+                self.mode = MODES[(MODES.index(self.mode) - 1) % len(MODES)]
+                self.draw()
+            elif col == min(4, cols - 1):
+                self.mode = MODES[(MODES.index(self.mode) + 1) % len(MODES)]
+                self.draw()
+            else:
+                self.show(" · ".join(self._screen_lines()))
+
+    async def press(self, index: int) -> None:  # noqa: C901, PLR0911, PLR0912 - one early return per kind of key
         """What a key press does: switch the mode, start holding a key that needs it, or send its commands.
 
         Any other key pressed while one is held cancels the held one. HOLD works while another key's
         commands are on their way, even before the state says something drives.
         """
+        if self.deck is not None and self.deck.is_grid_deck:
+            mapped = self._device_to_view_key(index)
+            if mapped is None:
+                await self._press_grid_extra(index)
+                return
+            index = mapped
         self._pressed.add(index)
         self._presses += 1
         if self._holding is not None and self._holding[0] != index:
@@ -687,6 +795,11 @@ class Controller:
 
         Letting go of a hold-to-run key (HOME) stops what it runs.
         """
+        if self.deck is not None and self.deck.is_grid_deck:
+            mapped = self._device_to_view_key(index)
+            if mapped is None:
+                return
+            index = mapped
         self._pressed.discard(index)
         if self._running is not None and self._running[0] == index:
             await self._stop_running("Let go: stopped")
@@ -1037,14 +1150,33 @@ async def follow_sessions(controller: Controller, urls: list[str], wanted: str |
 
 
 class HardwareDeck:
-    """A Stream Deck device (Neo or Stream Deck +) behind the ``Deck`` protocol; holds the device lock."""
+    """A Stream Deck device (Neo, Stream Deck +, MK.2 / Original 15-key, XL) behind the ``Deck`` protocol."""
 
     def __init__(self, device: Any) -> None:
         self.device = device
+        layout = device.key_layout() if hasattr(device, "key_layout") else (2, 4)
+        self._rows, self._cols = int(layout[0]), int(layout[1])
 
     @property
     def has_dials(self) -> bool:
         return bool(getattr(self.device, "DIAL_COUNT", 0))
+
+    @property
+    def key_rows(self) -> int:
+        return self._rows
+
+    @property
+    def key_cols(self) -> int:
+        return self._cols
+
+    @property
+    def is_grid_deck(self) -> bool:
+        """True for 5x3+ plain key grids without a dedicated LCD strip or touch keys (MK.2, Original, XL)."""
+        has_strip = bool(getattr(self.device, "SCREEN_PIXEL_WIDTH", 0)) or bool(
+            getattr(self.device, "TOUCHSCREEN_PIXEL_WIDTH", 0)
+        )
+        has_touch = bool(getattr(self.device, "TOUCH_KEY_COUNT", 0))
+        return not has_strip and not has_touch and not self.has_dials and self._rows >= 3 and self._cols >= 5
 
     def set_key(self, index: int, image: Image.Image) -> None:
         from StreamDeck.ImageHelpers import PILHelper  # pyrefly: ignore[missing-import]
@@ -1055,12 +1187,25 @@ class HardwareDeck:
                 self.device.set_key_image(index, PILHelper.to_native_key_format(self.device, scaled))
 
     def set_screen(self, image: Image.Image) -> None:
+        from PIL import Image as PilImage
         from StreamDeck.ImageHelpers import PILHelper  # pyrefly: ignore[missing-import]
 
         with self.device:
             width = getattr(self.device, "SCREEN_PIXEL_WIDTH", None)
             if hasattr(self.device, "set_screen_image") and width:
                 self.device.set_screen_image(PILHelper.to_native_screen_format(self.device, image))
+                return
+            if not self.is_grid_deck:
+                return
+            # On MK.2 / Original 15-key / XL: slice the info bar cleanly across 5 keys of row 3 (indices 2*cols .. +4)
+            key_fmt = self.device.key_image_format()
+            kw, kh = int(key_fmt["size"][0]), int(key_fmt["size"][1])
+            n_tiles = min(5, self._cols)
+            bar = image.resize((kw * n_tiles, kh), PilImage.Resampling.LANCZOS)
+            row3_start = 2 * self._cols
+            for col in range(n_tiles):
+                tile = bar.crop((col * kw, 0, (col + 1) * kw, kh))
+                self.device.set_key_image(row3_start + col, PILHelper.to_native_key_format(self.device, tile))
 
     def set_touchscreen(self, image: Image.Image) -> None:
         from StreamDeck.ImageHelpers import PILHelper  # pyrefly: ignore[missing-import]

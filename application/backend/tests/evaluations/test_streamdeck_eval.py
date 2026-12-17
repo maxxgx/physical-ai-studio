@@ -16,8 +16,11 @@ if TYPE_CHECKING:
 
 
 class FakeDeck:
-    def __init__(self, *, dials: bool = True) -> None:
+    def __init__(self, *, dials: bool = True, rows: int = 2, cols: int = 4, grid: bool = False) -> None:
         self._dials = dials
+        self._rows = rows
+        self._cols = cols
+        self._grid = grid
         self.keys: dict[int, Image.Image] = {}
         self.screens: list[Image.Image] = []
         self.touchscreens: list[Image.Image] = []
@@ -25,6 +28,18 @@ class FakeDeck:
     @property
     def has_dials(self) -> bool:
         return self._dials
+
+    @property
+    def key_rows(self) -> int:
+        return self._rows
+
+    @property
+    def key_cols(self) -> int:
+        return self._cols
+
+    @property
+    def is_grid_deck(self) -> bool:
+        return self._grid
 
     def set_key(self, index: int, image: Image.Image) -> None:
         self.keys[index] = image
@@ -180,3 +195,42 @@ async def test_streamdeck_plus_vibe_dial_and_one_tap_label_and_start() -> None:
         "/api/projects/proj-1/evaluations/eval-1/trials/0/result",
         {"result": "success", "attempt": 1, "vibe_score": 2},
     )
+
+
+@pytest.mark.asyncio
+async def test_streamdeck_mk2_grid_layout_mapping_and_vibe_keys() -> None:
+    """Stream Deck MK.2 (5x3 grid) places the 8 view keys in cols 0..3 of rows 0..1,
+    VIBE + / VIBE - in col 4 (indices 4 & 9), and slices the info strip across row 2 (indices 10..14)."""
+    client = FakeEvalClient()
+    ctrl = Controller(eval_client=client)
+    mk2 = FakeDeck(dials=False, rows=3, cols=5, grid=True)
+    ctrl.attach_deck(mk2)
+    ctrl.state = {"session_id": "sess-1", "project_id": "proj-1"}
+    ctrl.set_eval_snapshot(("proj-1", "eval-1", _sample_eval(running=True)))
+
+    # Physical keys 0..3 (row 0) and 5..8 (row 1) hold the 8 view keys; 4 and 9 hold VIBE+ / VIBE-.
+    assert set(mk2.keys.keys()) == {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+    assert len(mk2.screens) >= 1
+
+    # Physical key 6 -> view key 5 ("Recovered" label)
+    await ctrl.press(6)
+    assert client.calls[-1] == (
+        "PATCH",
+        "/api/projects/proj-1/evaluations/eval-1/trials/0",
+        {"attempt": 1, "add_label_ids": ["l2"], "remove_label_ids": []},
+    )
+
+    # Physical key 4 (row 0, col 4) -> VIBE +
+    await ctrl.press(4)
+    assert ctrl.eval_snapshot is not None and ctrl.eval_snapshot.vibe_score() == 1
+    await ctrl.press(4)
+    assert ctrl.eval_snapshot.vibe_score() == 2
+    # Physical key 9 (row 1, col 4) -> VIBE -
+    await ctrl.press(9)
+    assert ctrl.eval_snapshot.vibe_score() == 1
+
+    # Physical key 10 (row 2, col 0) cycles mode backwards; key 14 (row 2, col 4) cycles forward
+    await ctrl.press(14)
+    assert ctrl.mode != "eval"
+    await ctrl.press(10)
+    assert ctrl.mode == "eval"
