@@ -40,13 +40,33 @@ class FakeDeck:
     def __init__(self) -> None:
         self.keys: dict[int, Any] = {}
         self.screens: list[Any] = []
+        self.touchscreens: list[Any] = []
         self.touch: dict[int, str] = {}
+
+    @property
+    def has_dials(self) -> bool:
+        return False
+
+    @property
+    def key_rows(self) -> int:
+        return 2
+
+    @property
+    def key_cols(self) -> int:
+        return 4
+
+    @property
+    def is_grid_deck(self) -> bool:
+        return False
 
     def set_key(self, index: int, image: Any) -> None:
         self.keys[index] = image
 
     def set_screen(self, image: Any) -> None:
         self.screens.append(image)
+
+    def set_touchscreen(self, image: Any) -> None:
+        self.touchscreens.append(image)
 
     def set_touch_colour(self, index: int, colour: str) -> None:
         self.touch[index] = colour
@@ -308,7 +328,10 @@ async def test_mode_keys_and_touch_keys_switch_the_page() -> None:
     await controller.press(logic.TOUCH_NEXT)
     assert controller.mode == "arms"  # the mode without a tab
     await controller.press(logic.TOUCH_NEXT)
+    assert controller.mode == "eval"
+    await controller.press(logic.TOUCH_NEXT)
     assert controller.mode == "dagger"
+    await controller.press(logic.TOUCH_PREVIOUS)
     await controller.press(logic.TOUCH_PREVIOUS)
     await controller.press(logic.TOUCH_PREVIOUS)
     assert controller.mode == "record"

@@ -14,7 +14,8 @@ top row keeps one meaning in every mode, so a hand finds it without looking twic
 
 SETUP is the one extra each mode needs: the leader on in RECORD; in HiL, the model back on after an
 interruption, or, while nothing runs (after HOLD), TELEOP RESET: the leader drives, nothing records, to
-reset the scene before RUN HiL starts the next rollout. The screen says who drives and what records; the touch keys light in the driver's colour.
+reset the scene before RUN HiL starts the next rollout. The screen says who drives and what
+records; the touch keys light in the driver's colour.
 
 A fourth mode, ARMS, has no tab: the touch keys reach it. It moves the follower home and releases an
 arm for posing by hand (an arm stuck in an awkward pose):
@@ -53,12 +54,18 @@ HOLD: dict[str, Any] = {"command": "set_control", "control": None}
 DISCARD_HOLD_S = 0.8
 """How long the discard key must be held before it throws the episode away."""
 
-Mode = Literal["dagger", "hil", "record", "arms"]
-MODES: tuple[Mode, ...] = ("dagger", "hil", "record", "arms")
+Mode = Literal["eval", "dagger", "hil", "record", "arms"]
+MODES: tuple[Mode, ...] = ("eval", "dagger", "hil", "record", "arms")
 """In the order the touch keys go through them."""
 TAB_MODES: tuple[Mode, ...] = ("dagger", "hil", "record")
-"""The modes with a key of their own; ARMS is reached with the touch keys."""
-MODE_LABELS: dict[Mode, str] = {"dagger": "DAGGER", "hil": "HiL", "record": "RECORD", "arms": "ARMS"}
+"""The modes with a key of their own; ARMS and EVAL are reached via touch keys / dials / auto-switch."""
+MODE_LABELS: dict[Mode, str] = {
+    "eval": "EVAL",
+    "dagger": "DAGGER",
+    "hil": "HiL",
+    "record": "RECORD",
+    "arms": "ARMS",
+}
 RELEASE_HOLD_S = 2.0
 """How long RELEASE LEFT / RIGHT must be held: the arm then sinks unless supported."""
 HOLD_HERE_S = 1.0

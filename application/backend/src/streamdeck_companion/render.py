@@ -184,6 +184,45 @@ def _fit(text: str, size: int, width: float, *, bold: bool = True) -> str:
     return text + "…"
 
 
+TOUCHSCREEN_SIZE = (800, 100)
+
+
+def touchscreen_image(
+    cells: list[tuple[str, str, str, float, str]],
+    *,
+    message: str | None = None,
+) -> Image.Image:
+    """Draw the Stream Deck + 800x100 touch strip as 4 equal 200x100 dial cells.
+
+    Each cell is ``(header, tag, value, bar_fraction_0_to_1, accent_hex)``.
+    If ``message`` is set, a slim amber banner appears across the bottom of the strip.
+    """
+    w, h = TOUCHSCREEN_SIZE
+    image = Image.new("RGB", (w, h), (10, 12, 16))
+    draw = ImageDraw.Draw(image)
+    cell_w = w // 4
+    for i, (head, tag, val, frac, accent_hex) in enumerate(cells[:4]):
+        x0 = i * cell_w
+        x1 = x0 + cell_w
+        if i > 0:
+            draw.line([(x0, 6), (x0, h - 6)], fill=(34, 40, 50), width=2)
+        accent = glyph_colour(accent_hex) if accent_hex != DISABLED else _DIM
+        draw.text((x0 + 12, 10), _fit(head.upper(), 13, cell_w - 72), font=font(13), fill=(150, 160, 176))
+        if tag:
+            tw = draw.textlength(tag, font=font(12, bold=False))
+            draw.text((x1 - 12 - tw, 10), tag, font=font(12, bold=False), fill=(180, 192, 210))
+        draw.text((x0 + 12, 34), _fit(val, 22, cell_w - 24), font=font(22), fill=accent if val != "Unrated" else _DIM)
+        bar_y = h - 22 if not message else h - 30
+        draw.rounded_rectangle((x0 + 12, bar_y, x1 - 12, bar_y + 8), radius=4, fill=(28, 33, 42))
+        fill_w = round((cell_w - 24) * min(max(frac, 0.0), 1.0))
+        if fill_w > 2:
+            draw.rounded_rectangle((x0 + 12, bar_y, x0 + 12 + fill_w, bar_y + 8), radius=4, fill=accent)
+    if message:
+        draw.rectangle((0, h - 22, w, h), fill=(36, 26, 10))
+        draw.text((14, h - 19), _fit(message, 15, w - 28), font=font(15), fill=(255, 194, 72))
+    return image
+
+
 def screen_image(lines: tuple[str, str], colour: str, message: str | None = None) -> Image.Image:
     """The info screen: a band in the driver's colour with the first line, the second line underneath.
 
