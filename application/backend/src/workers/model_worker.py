@@ -10,7 +10,8 @@ An export made with RTC (real-time chunking) inputs also takes the unplayed
 tail of the previous chunk and the guidance settings. RTC execution sends them
 with the request; sync and async execution do not, and the worker then fills
 in the neutral values RTC itself sends for a first chunk (no tail, guidance
-weight 1e-8), so such an export runs in every mode.
+weight 0.0 for relative-action exports or 1e-8 otherwise), so such an export
+runs in every mode.
 
 Its own process, because preprocessing and the runtimes' Python side hold the
 GIL for long stretches, which would stall the API process's event loop.
@@ -100,6 +101,8 @@ class Inference:
     """``prev_chunk_left_over``'s shape when the export takes RTC inputs."""
     rtc_dtypes: Mapping[str, str] = field(default_factory=lambda: dict(RTC_DTYPES))
     """Each RTC input's dtype, as the export declares it."""
+    relative_rtc: bool = False
+    """Whether the export has ``relative_rtc_prefix``: neutral first-chunk guidance uses weight 0.0."""
 
     def infer(self, request: InferRequest) -> ActionChunk:
         observation: dict[str, Any] = {STATE: np.array([request.state], dtype=np.float32)}
@@ -123,13 +126,12 @@ class Inference:
                 # The export would drop them without a word and run unguided.
                 raise ValueError("This export takes no RTC inputs; it cannot run with RTC execution")
             return {}
-        # Sync or async: what RTC sends for a first chunk, which leaves the chunk unguided. Drop this once the
-        # runtime's InferenceModel fills these itself (physicalai branch fix/inference-rtc-inputs-any-mode, not merged).
+        # Sync or async: what RTC sends for a first chunk, which leaves the chunk unguided.
         if rtc is None:
             rtc = RtcInputs(
                 prev_chunk_left_over=np.zeros(self.rtc_chunk).tolist(),
                 inference_delay=0,
-                max_guidance_weight=1e-8,
+                max_guidance_weight=0.0 if self.relative_rtc else 1e-8,
                 execution_horizon=1,
             )
         left_over = np.asarray(rtc.prev_chunk_left_over, dtype=self.rtc_dtypes[PREV_CHUNK_LEFT_OVER])
@@ -188,6 +190,7 @@ class ModelWorker(ProcessWorker[Inference]):
         images: Mapping[str, str],
         rtc_chunk: tuple[int, int] | None = None,
         rtc_dtypes: Mapping[str, str] | None = None,
+        relative_rtc: bool = False,
     ) -> None:
         super().__init__(name=f"ModelWorker-{export_dir.parent.parent.name}")
         self.export_dir = export_dir
@@ -199,6 +202,7 @@ class ModelWorker(ProcessWorker[Inference]):
         self.images = dict(images)
         self.rtc_chunk = rtc_chunk
         self.rtc_dtypes = dict(rtc_dtypes or RTC_DTYPES)
+        self.relative_rtc = relative_rtc
 
     def open_model(self) -> Predictor:
         """Runs in the child. Tests replace this to infer without a real export."""
@@ -213,7 +217,7 @@ class ModelWorker(ProcessWorker[Inference]):
             with Bus.join(self.session_id) as bus:
                 model = self.open_model()
                 rtc_chunk = self.rtc_chunk if check_graph(model, self.rtc_chunk) else None
-                inference = Inference(model, store, self.images, rtc_chunk, self.rtc_dtypes)
+                inference = Inference(model, store, self.images, rtc_chunk, self.rtc_dtypes, self.relative_rtc)
                 bus.serve(INFER, InferRequest, inference.infer)
                 bus.serve(RESET, Empty, inference.reset)
                 bus.serve(READY, Empty, lambda _request: ModelReady(rtc=rtc_chunk is not None))

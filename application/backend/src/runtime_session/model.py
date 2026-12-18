@@ -55,6 +55,8 @@ class ModelInputs:
     """``prev_chunk_left_over``'s shape, ``(chunk_size, action_dim)``, when the export takes RTC inputs."""
     rtc_dtypes: dict[str, str] = field(default_factory=dict)
     """Each RTC input's dtype, as the export declares it, when it takes RTC inputs."""
+    relative_rtc_mask: tuple[bool, ...] | None = None
+    """``relative_mask`` when the export runs ``relative_rtc_prefix`` (so RTC uses weight 0.0 on the first chunk)."""
 
 
 def model_inputs(export_dir: Path, spec: FeatureSpec) -> ModelInputs:
@@ -85,10 +87,13 @@ def model_inputs(export_dir: Path, spec: FeatureSpec) -> ModelInputs:
             images[name] = camera
     if reasons:
         raise ValueError("The model does not fit this environment: " + "; ".join(reasons))
-    tasks = next(
-        (spec["tasks"] for spec in manifest["model"].get("preprocessors", []) if spec["type"] == "task_index"), ()
+    preprocessors = manifest["model"].get("preprocessors", [])
+    tasks = next((spec["tasks"] for spec in preprocessors if spec["type"] == "task_index"), ())
+    relative_mask = next(
+        (tuple(spec["relative_mask"]) for spec in preprocessors if spec.get("type") == "relative_rtc_prefix"),
+        None,
     )
-    return ModelInputs(state_size, images, tuple(tasks), rtc_chunk, rtc_dtypes)
+    return ModelInputs(state_size, images, tuple(tasks), rtc_chunk, rtc_dtypes, relative_mask)
 
 
 _REEXPORT = "re-export the policy with RTC enabled, or export it without RTC inputs to run it synchronously"
@@ -182,6 +187,7 @@ class ProcessModel:
             images=self.inputs.images,
             rtc_chunk=self.inputs.rtc_chunk,
             rtc_dtypes=self.inputs.rtc_dtypes or None,
+            relative_rtc=self.inputs.relative_rtc_mask is not None,
         )
         self._session_id = session_id
         self._bus: Bus | None = None
@@ -206,6 +212,19 @@ class ProcessModel:
     def chunk_size(self) -> int:
         """The export's chunk size when it says (an RTC export does), else 1 as ``InferenceModel`` reports."""
         return self.inputs.rtc_chunk[0] if self.inputs.rtc_chunk is not None else 1
+
+    @property
+    def preprocessors(self) -> tuple[Any, ...]:
+        """Expose ``RelativeRTCPrefixPreprocessor`` to ``RTCExecution`` so first-chunk weight is 0.0."""
+        if self.inputs.relative_rtc_mask is None:
+            return ()
+        try:
+            from physicalai.inference.preprocessors.relative_rtc_prefix import (  # pyrefly: ignore[missing-import]
+                RelativeRTCPrefixPreprocessor,
+            )
+        except ImportError:
+            return ()
+        return (RelativeRTCPrefixPreprocessor(self.inputs.relative_rtc_mask),)
 
     async def __aenter__(self) -> Self:
         """Start the worker and wait until the model is loaded.
