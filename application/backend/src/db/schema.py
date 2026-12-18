@@ -324,6 +324,8 @@ class EvaluationDB(Base):
     """The scene set it was made from; unlike ``scene_set_id``, kept when the set is deleted."""
     scene_set_name: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
     finished_early: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    multi_eval: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
+    """Optional multi-item scoring configuration (``schemas.evaluation.MultiEvalConfig``); null = standard pass/fail."""
 
     trials: Mapped[list["EvaluationTrialDB"]] = relationship(
         "EvaluationTrialDB",
@@ -389,6 +391,8 @@ class EvaluationTrialDB(Base):
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     vibe_score: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     """Optional 1-5 subjective quality ('vibe') score set by the operator during or after the trial."""
+    item_outcomes: Mapped[list | None] = mapped_column(JSON, nullable=True, default=None)
+    """Ordered per-item outcomes (``["success" | "fail", ...]``) for multi-eval trials; null for standard trials."""
     episode_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ended_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

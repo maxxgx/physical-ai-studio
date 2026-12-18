@@ -14,7 +14,7 @@ from uuid import UUID  # noqa: TC003 - pydantic resolves annotations at runtime
 from pydantic import BaseModel, ConfigDict, Field
 
 from schemas.base import UTCDatetime
-from schemas.evaluation import MAX_LABELS, EvaluationControl, LabelColor, LabelWrite, ScheduleOrder
+from schemas.evaluation import MAX_LABELS, EvaluationControl, LabelColor, LabelWrite, MultiEvalConfig, ScheduleOrder
 from schemas.model_export import VariantId
 from schemas.runtime_session import ExecutionConfig
 
@@ -74,6 +74,9 @@ class EvaluationDraftBody(BaseModel):
         description="A reserved key (S, F, E, N, R, C) is refused at once (422); clashes are reported as problems",
     )
     control: EvaluationControl = EvaluationControl()
+    multi_eval: MultiEvalConfig | None = Field(
+        None, description="Enable multi-eval (multiple pass/fail items per trial); null = standard single pass/fail"
+    )
     clone_of: UUID | None = Field(None, description="The evaluation this draft runs again")
     notes: str = ""
 

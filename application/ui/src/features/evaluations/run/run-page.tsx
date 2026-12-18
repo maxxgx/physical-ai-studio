@@ -26,6 +26,7 @@ import { useRuntimeSession } from '../../runtime-session/runtime-session-provide
 import { errorMessage, scenePhotoUrl, useEvaluation } from '../api';
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { EvaluationNotFound } from '../list/evaluations-layout';
+import { aggregateItems, formatItemFraction, isMultiEval, trialItemCounts } from '../multi-eval';
 import { cameraPhoto, frameReference, sceneCameras, useSceneAlignment } from '../scene-camera';
 import { ScoreDots } from '../score-dots';
 import { SetupLocationState } from '../setup/setup-page';
@@ -205,6 +206,8 @@ const QueueTile = ({
     const slot = trialSlot(evaluation, trial);
     const displayName = modelDisplayName(evaluation, slot);
     const tileSlotStyle = model?.color ? slotStyle(slot, model.color) : undefined;
+    const multi = isMultiEval(evaluation);
+    const counts = multi ? trialItemCounts(trial, evaluation.multi_eval) : null;
     const inner = (
         <>
             <span className={classes.tileTop}>
@@ -214,10 +217,19 @@ const QueueTile = ({
             </span>
             <span className={classes.tileBottom}>
                 <span>Scene {sceneNumber(evaluation, trial.scene_id)}</span>
-                <span>{right}</span>
+                <span>
+                    {trial.status === 'scored' && counts
+                        ? `${formatItemFraction(counts.succeeded, counts.total)}${right ? ` · ${right}` : ''}`
+                        : right}
+                </span>
                 {trial.status === 'scored' && (
-                    <span className={clsx(classes.mark, trial.result === 'success' ? classes.ok : classes.fail)}>
-                        {trial.result === 'success' ? <Checkmark /> : <Close />}
+                    <span
+                        className={clsx(
+                            classes.mark,
+                            trial.result === 'success' ? classes.ok : counts?.isPartial ? classes.partial : classes.fail
+                        )}
+                    >
+                        {trial.result === 'success' ? <Checkmark /> : counts?.isPartial ? '◐' : <Close />}
                     </span>
                 )}
             </span>
@@ -309,6 +321,8 @@ const ResultsSoFar = ({ evaluation, onClose }: { evaluation: SchemaEvaluation; o
                     {evaluation.models.map((model, slot) => {
                         const own = trials.filter((trial) => trialBelongsToSlot(evaluation, trial, slot));
                         const done = own.filter((trial) => trial.status === 'scored');
+                        const multi = isMultiEval(evaluation);
+                        const itemAgg = multi ? aggregateItems(own, evaluation.multi_eval) : null;
                         return (
                             <tr key={`${model.model_id}-${slot}`}>
                                 <th>
@@ -318,31 +332,55 @@ const ResultsSoFar = ({ evaluation, onClose }: { evaluation: SchemaEvaluation; o
                                     <td key={scene.id}>
                                         {own
                                             .filter((trial) => trial.scene_id === scene.id)
-                                            .map((trial) => (
-                                                <span
-                                                    key={trial.index}
-                                                    className={clsx(
-                                                        classes.mark,
-                                                        trial.status !== 'scored'
-                                                            ? classes.todo
-                                                            : trial.result === 'success'
-                                                              ? classes.ok
-                                                              : classes.fail
-                                                    )}
-                                                >
-                                                    {trial.status === 'scored' &&
-                                                        (trial.result === 'success' ? <Checkmark /> : <Close />)}
-                                                </span>
-                                            ))}
+                                            .map((trial) => {
+                                                const counts = multi
+                                                    ? trialItemCounts(trial, evaluation.multi_eval)
+                                                    : null;
+                                                return (
+                                                    <span
+                                                        key={trial.index}
+                                                        className={clsx(
+                                                            classes.mark,
+                                                            trial.status !== 'scored'
+                                                                ? classes.todo
+                                                                : trial.result === 'success'
+                                                                  ? classes.ok
+                                                                  : counts?.isPartial
+                                                                    ? classes.partial
+                                                                    : classes.fail
+                                                        )}
+                                                    >
+                                                        {trial.status === 'scored' &&
+                                                            (counts ? (
+                                                                formatItemFraction(counts.succeeded, counts.total)
+                                                            ) : trial.result === 'success' ? (
+                                                                <Checkmark />
+                                                            ) : (
+                                                                <Close />
+                                                            ))}
+                                                    </span>
+                                                );
+                                            })}
                                     </td>
                                 ))}
                                 <td>
-                                    <ScoreDots
-                                        successes={done.filter((trial) => trial.result === 'success').length}
-                                        n={done.length}
-                                        planned={own.length}
-                                        isFinished={done.length === own.length}
-                                    />
+                                    {itemAgg !== null ? (
+                                        <span className={classes.multiModelSummary}>
+                                            <b>{`${itemAgg.succeeded}/${itemAgg.total} items`}</b>
+                                            <span className={classes.dim}>
+                                                {` · ${done.filter((t) => t.result === 'success').length}/${
+                                                    done.length
+                                                } full`}
+                                            </span>
+                                        </span>
+                                    ) : (
+                                        <ScoreDots
+                                            successes={done.filter((trial) => trial.result === 'success').length}
+                                            n={done.length}
+                                            planned={own.length}
+                                            isFinished={done.length === own.length}
+                                        />
+                                    )}
                                 </td>
                             </tr>
                         );
@@ -580,8 +618,16 @@ const RunView = ({ evaluation }: { evaluation: SchemaEvaluation }) => {
             : isReady && !isMovingToStart
               ? () => void onStartTrial()
               : undefined,
-        success: isRunning ? () => void run.scoreTrial('success') : undefined,
-        fail: isRunning ? () => void run.scoreTrial('fail') : undefined,
+        success: isRunning
+            ? isMultiEval(evaluation)
+                ? () => run.tallyItem('success')
+                : () => void run.scoreTrial('success')
+            : undefined,
+        fail: isRunning
+            ? isMultiEval(evaluation)
+                ? () => run.tallyItem('fail')
+                : () => void run.scoreTrial('fail')
+            : undefined,
         stop: isMovingToStart
             ? onCancelMoveToStart
             : isRunning || run.phase.kind === 'starting'

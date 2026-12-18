@@ -45,7 +45,10 @@ from schemas.evaluation import (
     TrialEndedBy,
     TrialRuntime,
     TrialScore,
+    derive_multi_eval_result,
     normal_label_name,
+    normalize_item_outcomes,
+    trial_target_count,
 )
 from services.evaluation_recordings import EvaluationRecordingService
 from services.evaluation_results import evaluation_results
@@ -306,6 +309,7 @@ class EvaluationService:
             time_limit_s=create.time_limit_s,
             labels=labels,
             control=create.control,
+            multi_eval=create.multi_eval,
             after_trial=create.after_trial,
             environment_id=create.environment_id,
             dataset_id=create.dataset_id,
@@ -475,6 +479,13 @@ class EvaluationService:
             EvaluationError: The attempt no longer runs (Abort or a newer attempt won the race).
         """
         timeout = timeout_label(evaluation)
+        set_item_outcomes = evaluation.multi_eval is not None
+        final_items: list[str] | None = None
+        if evaluation.multi_eval is not None:
+            target = trial_target_count(evaluation.multi_eval, trial.scene_id)
+            final_items = list(
+                normalize_item_outcomes(trial.item_outcomes, target_count=target, pad_missing_as_fail=True)
+            )
         written = await self._evaluations(project_id).write_trial(
             evaluation.id,
             trial.index,
@@ -490,6 +501,8 @@ class EvaluationService:
                     "error": None,
                 },
                 add_label_ids=[timeout.id] if timeout is not None else [],
+                item_outcomes=final_items,
+                set_item_outcomes=set_item_outcomes,
                 finish_when_scored=True,
             ),
         )
@@ -523,10 +536,29 @@ class EvaluationService:
             [*(score.label_ids or []), *score.add_label_ids, *score.remove_label_ids, *(add_label_ids or [])],
         )
         await self._check_editable(project_id, evaluation.id, trial.index)
+        effective_result = score.result
+        set_item_outcomes = False
+        final_items: list[str] | None = None
+        if evaluation.multi_eval is not None:
+            target = trial_target_count(evaluation.multi_eval, trial.scene_id)
+            sent_items = "item_outcomes" in score.model_fields_set and score.item_outcomes is not None
+            if sent_items or trial.status != "scored" or score.result is not None:
+                raw_items = score.item_outcomes if sent_items else trial.item_outcomes
+                normalized = normalize_item_outcomes(raw_items, target_count=target, pad_missing_as_fail=True)
+                final_items = list(normalized)
+                set_item_outcomes = True
+                if effective_result is None or sent_items:
+                    effective_result = derive_multi_eval_result(normalized, target)
+        elif "item_outcomes" in score.model_fields_set and score.item_outcomes is not None:
+            raise EvaluationError(
+                "item_outcomes can only be set on a multi-eval evaluation.",
+                error_code="not_multi_eval",
+                http_status=400,
+            )
         _check_timeout_success(
             evaluation,
             trial,
-            result=score.result or trial.result,
+            result=effective_result or trial.result,
             label_ids=score.label_ids,
             add_label_ids=[*score.add_label_ids, *(add_label_ids or [])],
             remove_label_ids=score.remove_label_ids,
@@ -540,15 +572,17 @@ class EvaluationService:
             trial.index,
             TrialWrite(
                 # No result: only an already scored trial, whose result (perhaps corrected elsewhere) stays.
-                statuses=frozenset({"stopped", "scored"} if score.result is not None else {"scored"}),
+                statuses=frozenset({"stopped", "scored"} if effective_result is not None else {"scored"}),
                 attempt=attempt,
-                values={"status": "scored", "result": score.result} if score.result is not None else {},
+                values={"status": "scored", "result": effective_result} if effective_result is not None else {},
                 label_ids=score.label_ids,
                 add_label_ids=[*score.add_label_ids, *(add_label_ids or [])],
                 remove_label_ids=score.remove_label_ids,
                 notes=score.notes,
                 vibe_score=score.vibe_score,
                 set_vibe_score="vibe_score" in score.model_fields_set,
+                item_outcomes=final_items,
+                set_item_outcomes=set_item_outcomes,
                 not_interrupted=True,
                 finish_when_scored=True,
                 ended_by="time_limit" if adds_timeout else None,
@@ -589,6 +623,20 @@ class EvaluationService:
                 add_label_ids=annotation.add_label_ids,
                 remove_label_ids=annotation.remove_label_ids,
             )
+        set_item_outcomes = "item_outcomes" in annotation.model_fields_set
+        annotated_items: list[str] | None = None
+        if set_item_outcomes:
+            if evaluation.multi_eval is None:
+                raise EvaluationError(
+                    "item_outcomes can only be set on a multi-eval evaluation.",
+                    error_code="not_multi_eval",
+                    http_status=400,
+                )
+            if annotation.item_outcomes is not None:
+                target = trial_target_count(evaluation.multi_eval, evaluation.trials[index].scene_id)
+                annotated_items = list(
+                    normalize_item_outcomes(annotation.item_outcomes, target_count=target, pad_missing_as_fail=False)
+                )
         adds_timeout = check_timeout_not_added(
             evaluation, evaluation.trials[index], label_ids=None, add_label_ids=annotation.add_label_ids
         )
@@ -603,6 +651,8 @@ class EvaluationService:
                 notes=annotation.notes,
                 vibe_score=annotation.vibe_score,
                 set_vibe_score="vibe_score" in annotation.model_fields_set,
+                item_outcomes=annotated_items,
+                set_item_outcomes=set_item_outcomes,
                 ended_by="time_limit" if adds_timeout else None,
             ),
         )

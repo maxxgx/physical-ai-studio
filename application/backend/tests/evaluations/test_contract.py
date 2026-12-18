@@ -152,9 +152,11 @@ def test_drafts(spec) -> None:
         "time_limit_s",
         "labels",
         "control",
+        "multi_eval",
         "clone_of",
         "notes",
     }
+    assert set(_props(spec, "MultiEvalConfig")) == {"target_count", "scene_counts"}
     assert _enum(body["order"]) == {"blocked", "same", "abba"}
     assert set(_props(spec, "DraftModel")) == {"model_id", "backend", "variant", "device", "color", "execution"}
     assert _enum(_props(spec, "SceneSetSource")["source"]) == {"set"}
@@ -189,8 +191,18 @@ def test_evaluation_summary_and_live_trial(spec) -> None:
         "scene_set_name",
         "finished_early",
         "model_scores",
+        "multi_eval",
     } <= set(summary)
-    assert set(_props(spec, "ModelScore")) == {"model_id", "slot", "successes", "n", "planned", "skipped"}
+    assert set(_props(spec, "ModelScore")) == {
+        "model_id",
+        "slot",
+        "successes",
+        "n",
+        "planned",
+        "skipped",
+        "items_succeeded",
+        "items_total",
+    }
     assert _ref(_props(spec, "Evaluation")["live"]) == "LiveTrial"
     live = _props(spec, "LiveTrial")
     assert set(live) == {
@@ -210,7 +222,7 @@ def test_evaluation_summary_and_live_trial(spec) -> None:
 def test_trial_fields(spec) -> None:
     trial = _props(spec, "EvaluationTrial")
     assert "skipped" in _enum(trial["status"])
-    assert {"start_pose_offset", "runtime", "held_at", "editable"} <= set(trial)
+    assert {"start_pose_offset", "runtime", "held_at", "editable", "item_outcomes"} <= set(trial)
     assert _ref(trial["start_pose_offset"]) == "PoseOffset"
     assert set(_props(spec, "PoseOffset")) == {"unit", "max", "worst", "joints"}
     assert set(_props(spec, "TrialRuntime")) == {"backend", "variant", "device_requested", "device_resolved"}

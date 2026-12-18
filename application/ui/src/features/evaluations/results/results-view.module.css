@@ -479,3 +479,49 @@
     align-items: center;
     gap: 6px;
 }
+
+.partial {
+    color: #f5a54a;
+}
+
+.partialText {
+    color: #f5a54a;
+    font-weight: 600;
+}
+
+.multiTag {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 8px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: var(--spectrum-global-dimension-font-size-50);
+    font-weight: 600;
+    vertical-align: middle;
+    color: #8bc1ff;
+    background: color-mix(in srgb, #378ef0 16%, transparent);
+    border: 1px solid color-mix(in srgb, #378ef0 45%, transparent);
+}
+
+.multiItemRate {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.itemDotsRow {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.itemDot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid currentColor;
+}

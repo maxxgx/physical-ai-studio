@@ -20,6 +20,7 @@ import { useProjectId } from '../projects/use-project';
 import { errorMessage, evaluationInvalidates } from './api';
 import { LabelChip } from './label-chip';
 import { editableLabels, TrialResult } from './labels';
+import { isMultiEval, ItemOutcome, MAX_MULTI_EVAL_ITEMS, trialItemOutcomes, trialTargetCount } from './multi-eval';
 import { modelDisplayName, trialNumber, trialScene, trialSlot } from './run/run-model';
 import { SlotSwatch } from './slot-swatch';
 
@@ -51,7 +52,11 @@ export const TrialEditorDialog = ({
     const evaluation_id = evaluation.id ?? '';
     const attempt = trial.attempt ?? 0;
     const opened = trial.label_ids ?? [];
+    const multi = isMultiEval(evaluation);
+    const targetCount = multi ? trialTargetCount(evaluation.multi_eval, trial.scene_id) : null;
+    const initialItems = multi ? trialItemOutcomes(trial, evaluation.multi_eval) : [];
     const [result, setResult] = useState<TrialResult | null>(trial.result ?? null);
+    const [itemOutcomes, setItemOutcomes] = useState<ItemOutcome[]>(initialItems);
     const [labelIds, setLabelIds] = useState<string[]>(opened);
     const [notes, setNotes] = useState(trial.notes ?? '');
     const [vibe, setVibe] = useState<number | null>(trial.vibe_score ?? null);
@@ -70,11 +75,12 @@ export const TrialEditorDialog = ({
     const remove_label_ids = opened.filter((id) => !labelIds.includes(id));
     const notesChanged = notes !== (trial.notes ?? '');
     const vibeChanged = vibe !== (trial.vibe_score ?? null);
+    const itemsChanged = multi && JSON.stringify(itemOutcomes) !== JSON.stringify(initialItems);
     // An unchanged result on a scored trial is left out (null): a correction made elsewhere since must stand.
     const resultChanged = result !== trial.result || trial.status !== 'scored';
 
     const submit = async () => {
-        if (result === null) {
+        if (!multi && result === null) {
             return;
         }
         setError(null);
@@ -82,12 +88,13 @@ export const TrialEditorDialog = ({
             await save.mutateAsync({
                 params: { path: { project_id, evaluation_id, index: trial.index } },
                 body: {
-                    result: resultChanged ? result : null,
+                    result: multi ? null : resultChanged ? result : null,
                     attempt,
                     add_label_ids,
                     remove_label_ids,
                     ...(notesChanged ? { notes } : {}),
                     ...(vibeChanged ? { vibe_score: vibe } : {}),
+                    ...(multi && (itemsChanged || trial.status !== 'scored') ? { item_outcomes: itemOutcomes } : {}),
                 },
             });
             close();
@@ -125,16 +132,75 @@ export const TrialEditorDialog = ({
             </Heading>
             <Divider />
             <Content>
-                <RadioGroup
-                    label='Result'
-                    orientation='horizontal'
-                    value={result ?? ''}
-                    onChange={(value) => setResult(value as TrialResult)}
-                    isRequired
-                >
-                    <Radio value='success'>Success</Radio>
-                    <Radio value='fail'>Fail</Radio>
-                </RadioGroup>
+                {multi ? (
+                    <div className={shared.editorSection} role='group' aria-label='Item outcomes'>
+                        <Text UNSAFE_className={shared.editorLabel}>
+                            {`Items (${itemOutcomes.filter((o) => o === 'success').length}/${
+                                targetCount ?? itemOutcomes.length
+                            } succeeded)`}
+                        </Text>
+                        <div className={shared.chips}>
+                            {(targetCount !== null
+                                ? Array.from({ length: targetCount }, (_, i) => itemOutcomes[i] ?? 'fail')
+                                : itemOutcomes
+                            ).map((outcome, idx) => (
+                                <Button
+                                    key={idx}
+                                    variant={outcome === 'success' ? 'accent' : 'secondary'}
+                                    onPress={() => {
+                                        const base: ItemOutcome[] =
+                                            targetCount !== null
+                                                ? Array.from(
+                                                      { length: targetCount },
+                                                      (_, i) => itemOutcomes[i] ?? 'fail'
+                                                  )
+                                                : [...itemOutcomes];
+                                        base[idx] = base[idx] === 'success' ? 'fail' : 'success';
+                                        setItemOutcomes(base);
+                                    }}
+                                >
+                                    {`#${idx + 1} ${outcome === 'success' ? '✓' : '✕'}`}
+                                </Button>
+                            ))}
+                            {targetCount === null && itemOutcomes.length < MAX_MULTI_EVAL_ITEMS && (
+                                <>
+                                    <Button
+                                        variant='secondary'
+                                        onPress={() => setItemOutcomes((cur) => [...cur, 'success'])}
+                                    >
+                                        +1 OK
+                                    </Button>
+                                    <Button
+                                        variant='secondary'
+                                        onPress={() => setItemOutcomes((cur) => [...cur, 'fail'])}
+                                    >
+                                        +1 Fail
+                                    </Button>
+                                </>
+                            )}
+                            {targetCount === null && itemOutcomes.length > 0 && (
+                                <Button
+                                    variant='secondary'
+                                    isQuiet
+                                    onPress={() => setItemOutcomes((cur) => cur.slice(0, -1))}
+                                >
+                                    Remove last
+                                </Button>
+                            )}
+                        </div>
+                    </div>
+                ) : (
+                    <RadioGroup
+                        label='Result'
+                        orientation='horizontal'
+                        value={result ?? ''}
+                        onChange={(value) => setResult(value as TrialResult)}
+                        isRequired
+                    >
+                        <Radio value='success'>Success</Radio>
+                        <Radio value='fail'>Fail</Radio>
+                    </RadioGroup>
+                )}
                 {trial.ended_by === 'time_limit' && (
                     <Text UNSAFE_className={shared.editorHint}>The time limit ended this trial.</Text>
                 )}
@@ -184,7 +250,7 @@ export const TrialEditorDialog = ({
                 </Button>
                 <Button
                     variant='accent'
-                    isDisabled={result === null}
+                    isDisabled={!multi && result === null}
                     isPending={save.isPending}
                     onPress={() => void submit()}
                 >

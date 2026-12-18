@@ -158,7 +158,7 @@ def _merge_evaluation_labels(existing: Evaluation, writes: list[LabelWrite]) -> 
             EvaluationLabel(
                 id=prev.id if prev is not None else uuid4(),
                 name=write.name.strip(),
-                color=write.color,
+                color=write.color if write.color is not None else (prev.color if prev is not None else "blue"),
                 key=write.key,
                 builtin=prev.builtin if prev is not None else None,
             )
@@ -572,6 +572,7 @@ class EvaluationDraftService:
             time_limit_s=body.time_limit_s,
             labels=evaluation_labels(body.labels),
             control=body.control,
+            multi_eval=body.multi_eval,
             after_trial="hold",
             environment_id=body.environment_id,
             dataset_id=dataset.id,
@@ -698,6 +699,7 @@ class EvaluationDraftService:
                     trial_order=body.order,
                     time_limit_s=body.time_limit_s,
                     control=body.control.model_dump(mode="json"),
+                    multi_eval=body.multi_eval.model_dump(mode="json") if body.multi_eval is not None else None,
                     environment_id=str(body.environment_id),
                     notes=body.notes,
                     status=next_status,
@@ -731,9 +733,7 @@ class EvaluationDraftService:
 
     # Run again
 
-    async def run_again(
-        self, project_id: UUID, evaluation_id: UUID, *, clear_clone_of: bool = False
-    ) -> RunAgainDraft:
+    async def run_again(self, project_id: UUID, evaluation_id: UUID, *, clear_clone_of: bool = False) -> RunAgainDraft:
         """A new draft cloning the evaluation: its scenes as run, models with their format and device, robot,
         schedule, time limit, labels and control.
 
@@ -780,6 +780,7 @@ class EvaluationDraftService:
                 if label.builtin != "timeout"
             ],
             control=source.control,
+            multi_eval=source.multi_eval,
             clone_of=None if clear_clone_of else source.id,
         )
         draft = await self.save(project_id, uuid4(), body)

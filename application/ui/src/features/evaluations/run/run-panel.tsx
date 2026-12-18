@@ -13,6 +13,7 @@ import { useRobotSimulationLaunch } from '../../simulation/robot-simulation';
 import { errorMessage } from '../api';
 import { formatDuration, trialSeconds } from '../format';
 import { LabelChip } from '../label-chip';
+import { aggregateItems, formatItemFraction, isMultiEval, trialItemCounts, trialTargetCount } from '../multi-eval';
 import { ScoreDots } from '../score-dots';
 import { SlotSwatch } from '../slot-swatch';
 import {
@@ -118,8 +119,17 @@ export const SavedBar = ({
     }
     const timeout = evaluation.labels.find((label) => label.builtin === 'timeout');
     const seconds = trialSeconds(trial);
+    const multi = isMultiEval(evaluation);
+    const counts = multi ? trialItemCounts(trial, evaluation.multi_eval) : null;
+    const outcomeLabel = counts
+        ? `${formatItemFraction(counts.succeeded, counts.total)}${
+              counts.isPartial ? ' partial' : trial.result === 'success' ? ' full' : ''
+          }`
+        : trial.result === 'success'
+          ? 'Success'
+          : 'Fail';
     const text = [
-        trial.result === 'success' ? 'Success' : 'Fail',
+        outcomeLabel,
         timeout && (trial.label_ids ?? []).includes(timeout.id) ? 'Timeout' : null,
         seconds !== null ? formatDuration(seconds) : null,
     ]
@@ -135,8 +145,14 @@ export const SavedBar = ({
             : null;
     return (
         <div className={classes.saved} data-testid='saved-bar'>
-            <span className={clsx(classes.mark, trial.result === 'success' ? classes.ok : classes.fail)} aria-hidden>
-                {trial.result === 'success' ? <Checkmark /> : <Close />}
+            <span
+                className={clsx(
+                    classes.mark,
+                    trial.result === 'success' ? classes.ok : counts?.isPartial ? classes.partial : classes.fail
+                )}
+                aria-hidden
+            >
+                {trial.result === 'success' ? <Checkmark /> : counts?.isPartial ? '◐' : <Close />}
             </span>
             <span>
                 <b>{trialNumber(trial.index)}</b> saved · {text}
@@ -457,6 +473,141 @@ const ScoreButtons = ({ run, busy }: { run: RunController; busy: boolean }) => (
     </div>
 );
 
+const MultiTallyCard = ({
+    evaluation,
+    trial,
+    run,
+}: {
+    evaluation: SchemaEvaluation;
+    trial: SchemaEvaluationTrial;
+    run: RunController;
+}) => {
+    const items = run.liveItemOutcomes;
+    const target = trialTargetCount(evaluation.multi_eval, trial.scene_id);
+    const okCount = items.filter((o) => o === 'success').length;
+    const failCount = items.length - okCount;
+    const total = target ?? items.length;
+    const pct = target !== null ? Math.min(100, Math.round((100 * items.length) / target)) : 0;
+    const dotsCount = target !== null && target <= 16 ? target : Math.min(items.length, 16);
+
+    return (
+        <div className={classes.multiTally} data-testid='multi-tally-card'>
+            <div className={classes.multiTallyHead}>
+                <span className={classes.multiTallyCount}>
+                    <b>{okCount}</b>
+                    {target !== null ? ` / ${target} ok` : ` ok · ${failCount} fail`}
+                </span>
+                <span className={classes.multiTallySub}>
+                    {target !== null
+                        ? `${items.length}/${target} logged${failCount > 0 ? ` · ${failCount} fail` : ''}`
+                        : total > 0
+                          ? `${Math.round((100 * okCount) / total)}%`
+                          : 'Tap +1 OK / +1 Fail as robot works'}
+                </span>
+            </div>
+            {dotsCount > 0 && (
+                <div className={classes.multiDots} aria-hidden>
+                    {Array.from({ length: dotsCount }, (_, i) => {
+                        const outcome = items[i];
+                        return (
+                            <span
+                                key={i}
+                                className={clsx(
+                                    classes.multiDot,
+                                    outcome === 'success'
+                                        ? classes.multiDotOk
+                                        : outcome === 'fail'
+                                          ? classes.multiDotFail
+                                          : classes.multiDotTodo
+                                )}
+                            />
+                        );
+                    })}
+                    {items.length > 16 && <span className={classes.multiTallySub}>{`+${items.length - 16}`}</span>}
+                </div>
+            )}
+            {target !== null && (
+                <div className={classes.multiProgress} aria-hidden>
+                    <i style={{ width: `${pct}%` }} />
+                </div>
+            )}
+        </div>
+    );
+};
+
+const MultiScoreButtons = ({
+    evaluation,
+    trial,
+    run,
+    busy,
+}: {
+    evaluation: SchemaEvaluation;
+    trial: SchemaEvaluationTrial;
+    run: RunController;
+    busy: boolean;
+}) => {
+    const items = run.liveItemOutcomes;
+    const target = trialTargetCount(evaluation.multi_eval, trial.scene_id);
+    const okCount = items.filter((o) => o === 'success').length;
+    const denom = target ?? items.length;
+    return (
+        <>
+            <div className={classes.score}>
+                <button
+                    type='button'
+                    className={clsx(classes.scoreButton, classes.ok)}
+                    disabled={busy}
+                    onClick={(event) => {
+                        event.currentTarget.blur();
+                        run.tallyItem('success');
+                    }}
+                >
+                    <Checkmark aria-hidden />
+                    +1 Success
+                    <Key>S</Key>
+                </button>
+                <button
+                    type='button'
+                    className={clsx(classes.scoreButton, classes.fail)}
+                    disabled={busy}
+                    onClick={(event) => {
+                        event.currentTarget.blur();
+                        run.tallyItem('fail');
+                    }}
+                >
+                    <Close aria-hidden />
+                    +1 Fail
+                    <Key>F</Key>
+                </button>
+            </div>
+            <div className={classes.multiActions}>
+                <button
+                    type='button'
+                    className={classes.undoBtn}
+                    disabled={busy || items.length === 0}
+                    onClick={(event) => {
+                        event.currentTarget.blur();
+                        run.undoItem();
+                    }}
+                >
+                    ↩ Undo
+                </button>
+                <button
+                    type='button'
+                    className={classes.finishTrialBtn}
+                    disabled={busy}
+                    onClick={(event) => {
+                        event.currentTarget.blur();
+                        void run.finishMultiTrial();
+                    }}
+                >
+                    {`Finish trial (${okCount}/${denom})`}
+                </button>
+            </div>
+        </>
+    );
+};
+
 const StopButton = ({ run, busy, label }: { run: RunController; busy: boolean; label?: string }) =>
     busy ? (
         <button type='button' className={clsx(classes.stop, classes.busy)} aria-busy disabled>
@@ -559,17 +710,27 @@ const finishedParts = (project_id: string, evaluation: SchemaEvaluation, panel: 
                     const own = trials.filter((trial) => trialBelongsToSlot(evaluation, trial, slot));
                     const done = own.filter((trial) => trial.status === 'scored');
                     const planned = own.filter((trial) => trial.status !== 'skipped').length;
+                    const itemAgg = isMultiEval(evaluation) ? aggregateItems(own, evaluation.multi_eval) : null;
                     return (
                         <div key={`${model.model_id}-${slot}`} className={classes.modelScore}>
                             <SlotSwatch slot={slot} color={model.color} />
                             <b>{modelDisplayName(evaluation, slot)}</b>
                             <span className={classes.spacer} />
-                            <ScoreDots
-                                successes={done.filter((trial) => trial.result === 'success').length}
-                                n={done.length}
-                                planned={planned}
-                                isFinished={done.length >= planned}
-                            />
+                            {itemAgg !== null ? (
+                                <span className={classes.multiModelSummary}>
+                                    <b>{`${itemAgg.succeeded}/${itemAgg.total} items`}</b>
+                                    <span className={classes.dim}>
+                                        {` (${done.filter((t) => t.result === 'success').length}/${done.length} full)`}
+                                    </span>
+                                </span>
+                            ) : (
+                                <ScoreDots
+                                    successes={done.filter((trial) => trial.result === 'success').length}
+                                    n={done.length}
+                                    planned={planned}
+                                    isFinished={done.length >= planned}
+                                />
+                            )}
                         </div>
                     );
                 })}
@@ -661,11 +822,7 @@ export const RunPanel = (panel: PanelProps) => {
                 </>
             ),
             bottom: panel.isMovingToStart ? (
-                <button
-                    type='button'
-                    className={classes.stop}
-                    onClick={() => panel.onCancelMoveToStart?.()}
-                >
+                <button type='button' className={classes.stop} onClick={() => panel.onCancelMoveToStart?.()}>
                     <span className={classes.stopSquare} aria-hidden />
                     Cancel move &amp; hold
                     <Key>Esc</Key>
@@ -782,6 +939,9 @@ export const RunPanel = (panel: PanelProps) => {
                               {phase.kind === 'stopping' && panel.stoppingBanner}
                               <h3 className={classes.subtitle}>Trial {trialNumber(trial.index)}</h3>
                               <Who evaluation={evaluation} trial={trial} />
+                              {isMultiEval(evaluation) && (
+                                  <MultiTallyCard evaluation={evaluation} trial={trial} run={run} />
+                              )}
                               <div className={classes.pushDown}>
                                   <VibePicker trial={trial} run={run} />
                                   <Labels evaluation={evaluation} trial={trial} run={run} />
@@ -790,7 +950,11 @@ export const RunPanel = (panel: PanelProps) => {
                       ),
                       bottom: (
                           <>
-                              <ScoreButtons run={run} busy={busy} />
+                              {isMultiEval(evaluation) ? (
+                                  <MultiScoreButtons evaluation={evaluation} trial={trial} run={run} busy={busy} />
+                              ) : (
+                                  <ScoreButtons run={run} busy={busy} />
+                              )}
                               <StopButton
                                   run={run}
                                   busy={phase.kind === 'stopping'}

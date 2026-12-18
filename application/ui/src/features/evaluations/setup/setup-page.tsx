@@ -49,8 +49,7 @@ export const evaluationToDraftBody = (evaluation: SchemaEvaluation): DraftBody =
             variant: m.variant ?? 'original',
             device: m.device === sharedDevice ? null : m.device,
             color: m.color ?? null,
-            execution:
-                m.execution && JSON.stringify(m.execution) !== JSON.stringify(sharedExec) ? m.execution : null,
+            execution: m.execution && JSON.stringify(m.execution) !== JSON.stringify(sharedExec) ? m.execution : null,
         })),
         device: sharedDevice,
         scenes: { source: 'snapshot', evaluation_id: evaluation.id ?? '' },
@@ -62,6 +61,7 @@ export const evaluationToDraftBody = (evaluation: SchemaEvaluation): DraftBody =
             .filter((lbl) => lbl.builtin !== 'timeout')
             .map((lbl) => ({ name: lbl.name, color: lbl.color, key: lbl.key ?? null })),
         control: evaluation.control,
+        multi_eval: evaluation.multi_eval ?? null,
         clone_of: null,
         notes: evaluation.notes ?? '',
     };
@@ -87,6 +87,7 @@ export const seedBody = (models: SchemaModel[], modelIds: string[]): DraftBody =
     time_limit_s: 60,
     labels: [],
     control: { hz: 30, execution: { mode: 'sync', request_threshold: 0.5 }, grace_s: 3 } as DraftBody['control'],
+    multi_eval: null,
     clone_of: null,
     notes: '',
 });
@@ -219,11 +220,7 @@ const EnvironmentCard = ({
     const hasLeader = (selected?.robots ?? []).some((robot) => robot.tele_operator.type === 'robot');
 
     return (
-        <section
-            className={clsx(classes.card, classes.envCard)}
-            data-empty={isEmpty}
-            aria-label='Environment'
-        >
+        <section className={clsx(classes.card, classes.envCard)} data-empty={isEmpty} aria-label='Environment'>
             <div className={classes.cardHead}>
                 <h3 className={classes.cardTitle}>Environment</h3>
                 <span className={classes.envBadge} data-tone={isEmpty ? 'warn' : 'ok'}>
@@ -428,6 +425,7 @@ const DraftEditor = ({
             <SummaryCard
                 body={body}
                 models={models}
+                scenes={scenes}
                 sceneCount={scenes.length}
                 update={update}
                 why={why}

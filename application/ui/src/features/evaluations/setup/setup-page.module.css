@@ -403,7 +403,12 @@
     gap: 6px;
     height: 28px;
     padding: 0 8px 0 10px;
-    border: 1px solid color-mix(in srgb, var(--tone, var(--spectrum-global-color-gray-500)) 55%, var(--spectrum-global-color-gray-400));
+    border: 1px solid
+        color-mix(
+            in srgb,
+            var(--tone, var(--spectrum-global-color-gray-500)) 55%,
+            var(--spectrum-global-color-gray-400)
+        );
     border-radius: 999px;
     background: color-mix(in srgb, var(--tone, transparent) 16%, var(--spectrum-global-color-gray-200));
     color: var(--spectrum-global-color-gray-900);
@@ -411,7 +416,9 @@
     font-size: var(--spectrum-global-dimension-font-size-75);
     font-weight: 600;
     cursor: pointer;
-    transition: border-color 0.12s, filter 0.12s;
+    transition:
+        border-color 0.12s,
+        filter 0.12s;
 }
 
 .label:hover {
@@ -655,6 +662,116 @@
     grid-template-columns: 160px minmax(0, 1fr);
     gap: var(--spectrum-global-dimension-size-100) var(--spectrum-global-dimension-size-200);
     margin: 0;
+}
+
+/* Multi-eval scoring mode controls */
+.segmented {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--spectrum-alias-border-radius-regular);
+    border: 1px solid var(--spectrum-global-color-gray-300);
+    background: var(--spectrum-global-color-gray-75);
+}
+
+.segBtn {
+    border: 1px solid transparent;
+    border-radius: calc(var(--spectrum-alias-border-radius-regular) - 2px);
+    background: transparent;
+    color: var(--spectrum-global-color-gray-700);
+    font: inherit;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+    font-weight: 500;
+    padding: 6px 10px;
+    cursor: pointer;
+}
+
+.segBtn[aria-checked='true'] {
+    background: var(--spectrum-global-color-blue-500);
+    color: var(--spectrum-global-color-static-white);
+    font-weight: 600;
+}
+
+.multiRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spectrum-global-dimension-size-100);
+}
+
+.openToggle {
+    border: 1px solid var(--spectrum-global-color-gray-400);
+    border-radius: var(--spectrum-alias-border-radius-small);
+    background: var(--spectrum-global-color-gray-100);
+    color: var(--spectrum-global-color-gray-800);
+    font: inherit;
+    font-size: 11px;
+    padding: 2px 8px;
+    cursor: pointer;
+}
+
+.openToggle[aria-pressed='true'] {
+    border-color: var(--spectrum-global-color-blue-500);
+    background: color-mix(in srgb, var(--spectrum-global-color-blue-500) 15%, transparent);
+    color: var(--spectrum-global-color-blue-600);
+    font-weight: 600;
+}
+
+.sceneCountsList {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.sceneCountRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: var(--spectrum-global-dimension-font-size-75);
+}
+
+.sceneCountName {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--spectrum-global-color-gray-800);
+}
+
+.miniStepper {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--spectrum-global-color-gray-400);
+    border-radius: var(--spectrum-alias-border-radius-small);
+    overflow: hidden;
+    flex: none;
+}
+
+.miniStepper button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: none;
+    background: var(--spectrum-global-color-gray-100);
+    color: var(--spectrum-global-color-gray-800);
+    cursor: pointer;
+}
+
+.miniStepper button:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.miniStepper output {
+    min-width: 28px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
 }
 
 .facts dt {

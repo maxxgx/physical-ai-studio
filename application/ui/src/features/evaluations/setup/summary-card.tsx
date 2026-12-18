@@ -1,21 +1,12 @@
 import { ReactNode, useState } from 'react';
 
-import {
-    Button,
-    Content,
-    ContextualHelp,
-    Heading,
-    Item,
-    Picker,
-    Text,
-    Tooltip,
-    TooltipTrigger,
-} from '@geti-ui/ui';
+import { Button, Content, ContextualHelp, Heading, Item, Picker, Text, Tooltip, TooltipTrigger } from '@geti-ui/ui';
 import { Add, Remove } from '@geti-ui/ui/icons';
 
-import { SchemaExecutionConfig, SchemaModel } from '../../../api/openapi-spec';
-import { countSceneChanges, countSwaps, distinctOrders, ORDER_LABELS, planSchedule, ScheduleOrder } from '../schedule';
+import { SchemaExecutionConfig, SchemaModel, SchemaScene } from '../../../api/openapi-spec';
 import { LabelColor } from '../labels';
+import { MAX_MULTI_EVAL_ITEMS } from '../multi-eval';
+import { countSceneChanges, countSwaps, distinctOrders, ORDER_LABELS, planSchedule, ScheduleOrder } from '../schedule';
 import { SlotSwatch } from '../slot-swatch';
 import { executionModeShort } from './models-card';
 import { DraftBody } from './use-evaluation-draft';
@@ -175,6 +166,7 @@ const DEVICES = [
 export const SummaryCard = ({
     body,
     models,
+    scenes = [],
     sceneCount,
     update,
     why,
@@ -186,6 +178,7 @@ export const SummaryCard = ({
 }: {
     body: DraftBody;
     models: SchemaModel[];
+    scenes?: SchemaScene[];
     sceneCount: number;
     update: (change: (body: DraftBody) => DraftBody) => void;
     /** Why Start is off, or ``null``. */
@@ -250,10 +243,172 @@ export const SummaryCard = ({
         });
     const planFor = (candidate: ScheduleOrder) => planSchedule(sceneCount, picked.length, perScene, candidate);
     const swapsOf = (candidate: ScheduleOrder) => countSwaps(planFor(candidate).map((run) => run.modelIndex));
+    const multiEval = body.multi_eval ?? null;
+    const isMulti = multiEval !== null;
+    const [showSceneCounts, setShowSceneCounts] = useState(() => Object.keys(multiEval?.scene_counts ?? {}).length > 0);
+    const multiTarget = multiEval?.target_count ?? null;
+    const sceneCountOverrides = multiEval?.scene_counts ?? {};
+    const setScoringMode = (nextMulti: boolean) =>
+        update((current) => ({
+            ...current,
+            multi_eval: nextMulti ? (current.multi_eval ?? { target_count: 5, scene_counts: {} }) : null,
+        }));
+    const updateMultiEval = (patch: { target_count?: number | null; scene_counts?: Record<string, number> }) =>
+        update((current) => ({
+            ...current,
+            multi_eval: {
+                target_count: current.multi_eval?.target_count ?? 5,
+                scene_counts: current.multi_eval?.scene_counts ?? {},
+                ...patch,
+            },
+        }));
 
     return (
         <aside className={`${classes.card} ${classes.summary}`} aria-label='Summary'>
             <div className={classes.summaryScroll}>
+                <div>
+                    <div className={classes.fieldHead}>
+                        <span className={classes.fieldLabel}>Scoring mode</span>
+                        <Help title='Standard vs Multi-eval'>
+                            Standard scores each trial as a single Pass or Fail. Multi-eval tracks multiple repeated
+                            items/objects per trial (e.g. 5 cups) so partial successes like 3/5 count toward the
+                            model&apos;s item completion rate alongside full-trial passes.
+                        </Help>
+                    </div>
+                    <div className={classes.segmented} role='radiogroup' aria-label='Scoring mode'>
+                        <button
+                            type='button'
+                            role='radio'
+                            aria-checked={!isMulti}
+                            className={classes.segBtn}
+                            onClick={() => setScoringMode(false)}
+                        >
+                            Standard
+                        </button>
+                        <button
+                            type='button'
+                            role='radio'
+                            aria-checked={isMulti}
+                            className={classes.segBtn}
+                            onClick={() => setScoringMode(true)}
+                        >
+                            Multi-eval
+                        </button>
+                    </div>
+                </div>
+                {isMulti && (
+                    <div className={classes.rtcBox} data-testid='multi-eval-config'>
+                        <div className={classes.multiRow}>
+                            <div className={classes.fieldHead}>
+                                <span className={classes.fieldLabel}>Items per trial</span>
+                                <Help title='Items per trial'>
+                                    Fixed N auto-finishes a trial once N items are tallied (early finish or Timeout
+                                    counts remaining items as fail). Open-ended lets you tally +1 Success / +1 Fail
+                                    freely until you press Finish or Time Limit expires.
+                                </Help>
+                            </div>
+                            <button
+                                type='button'
+                                className={classes.openToggle}
+                                aria-pressed={multiTarget === null}
+                                onClick={() => updateMultiEval({ target_count: multiTarget === null ? 5 : null })}
+                            >
+                                {multiTarget === null ? '∞ Open-ended' : 'Switch to Open-ended'}
+                            </button>
+                        </div>
+                        {multiTarget !== null ? (
+                            <Stepper
+                                label='Target items'
+                                value={multiTarget}
+                                text={`${multiTarget} item${multiTarget === 1 ? '' : 's'}`}
+                                min={1}
+                                max={MAX_MULTI_EVAL_ITEMS}
+                                onChange={(value) => updateMultiEval({ target_count: value })}
+                            />
+                        ) : (
+                            <span className={classes.muted}>
+                                Unlimited tally — press [S] (+1 OK) / [F] (+1 Fail), then Finish trial.
+                            </span>
+                        )}
+                        {scenes.length > 1 && (
+                            <div>
+                                <button
+                                    type='button'
+                                    className={classes.more}
+                                    onClick={() => setShowSceneCounts((v) => !v)}
+                                >
+                                    {showSceneCounts
+                                        ? '▾ Hide per-scene item counts'
+                                        : `▸ Per-scene counts (${
+                                              Object.keys(sceneCountOverrides).length > 0
+                                                  ? `${Object.keys(sceneCountOverrides).length} custom`
+                                                  : multiTarget !== null
+                                                    ? `all ${multiTarget}`
+                                                    : 'all open'
+                                          })`}
+                                </button>
+                                {showSceneCounts && (
+                                    <div className={classes.sceneCountsList}>
+                                        {scenes.map((scene, idx) => {
+                                            const sid = scene.id ?? '';
+                                            const override = sceneCountOverrides[sid];
+                                            const effective = override ?? multiTarget ?? 5;
+                                            return (
+                                                <div key={sid || idx} className={classes.sceneCountRow}>
+                                                    <span className={classes.sceneCountName}>
+                                                        {`S${idx + 1} · ${scene.name || `Scene ${idx + 1}`}`}
+                                                    </span>
+                                                    <div className={classes.miniStepper}>
+                                                        <button
+                                                            type='button'
+                                                            aria-label={`Less items for Scene ${idx + 1}`}
+                                                            disabled={effective <= 1}
+                                                            onClick={() =>
+                                                                updateMultiEval({
+                                                                    scene_counts: {
+                                                                        ...sceneCountOverrides,
+                                                                        [sid]: Math.max(1, effective - 1),
+                                                                    },
+                                                                })
+                                                            }
+                                                        >
+                                                            <Remove width={12} height={12} />
+                                                        </button>
+                                                        <output>
+                                                            {override !== undefined
+                                                                ? override
+                                                                : multiTarget !== null
+                                                                  ? multiTarget
+                                                                  : '∞'}
+                                                        </output>
+                                                        <button
+                                                            type='button'
+                                                            aria-label={`More items for Scene ${idx + 1}`}
+                                                            disabled={effective >= MAX_MULTI_EVAL_ITEMS}
+                                                            onClick={() =>
+                                                                updateMultiEval({
+                                                                    scene_counts: {
+                                                                        ...sceneCountOverrides,
+                                                                        [sid]: Math.min(
+                                                                            MAX_MULTI_EVAL_ITEMS,
+                                                                            (override ?? multiTarget ?? 0) + 1
+                                                                        ),
+                                                                    },
+                                                                })
+                                                            }
+                                                        >
+                                                            <Add width={12} height={12} />
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                )}
                 <div className={classes.two}>
                     <Stepper
                         label='Trials per scene'

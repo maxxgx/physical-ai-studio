@@ -10,6 +10,7 @@ import { SchemaEvaluationSummary } from '../../../api/openapi-spec';
 import { paths } from '../../../paths';
 import { useProjectId } from '../../projects/use-project';
 import { evaluationWhen, formatWhen } from '../format';
+import { isMultiEval } from '../multi-eval';
 import { ScoreDots } from '../score-dots';
 import { SlotSwatch } from '../slot-swatch';
 import { newEvaluationUrl } from '../urls';
@@ -32,6 +33,7 @@ const EvaluationCard = ({ project_id, evaluation }: { project_id: string; evalua
             <NavLink to={paths.project.evaluations.show({ project_id, evaluation_id })} className={classes.cardLink}>
                 <span className={classes.cardTitle}>
                     {formatWhen(evaluationWhen(evaluation))}
+                    {isMultiEval(evaluation) && <span className={classes.tag}>Multi</span>}
                     {evaluation.finished_early ? (
                         <span className={classes.tag}>Finished early</span>
                     ) : (
@@ -44,16 +46,25 @@ const EvaluationCard = ({ project_id, evaluation }: { project_id: string; evalua
                         evaluation.models[score.slot] ??
                         evaluation.models.find(({ model_id }) => model_id === score.model_id);
                     const planned = score.planned - score.skipped;
+                    const multi = isMultiEval(evaluation);
+                    const itemsOk = score.items_succeeded ?? 0;
+                    const itemsTotal = score.items_total ?? 0;
                     return (
                         <span key={`${score.model_id}-${score.slot}`} className={classes.cardModel}>
                             <SlotSwatch slot={score.slot} color={model?.color} />
                             <span className={classes.cardModelName}>{model?.name}</span>
-                            <ScoreDots
-                                successes={score.successes}
-                                n={score.n}
-                                planned={planned}
-                                isFinished={score.n === planned && !evaluation.finished_early}
-                            />
+                            {multi && itemsTotal > 0 ? (
+                                <span aria-label={`${itemsOk}/${itemsTotal} items`}>
+                                    {`${itemsOk}/${itemsTotal} items`}
+                                </span>
+                            ) : (
+                                <ScoreDots
+                                    successes={score.successes}
+                                    n={score.n}
+                                    planned={planned}
+                                    isFinished={score.n === planned && !evaluation.finished_early}
+                                />
+                            )}
                         </span>
                     );
                 })}

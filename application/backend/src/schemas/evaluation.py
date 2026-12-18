@@ -349,6 +349,60 @@ INTERRUPTED_BY = frozenset({"session_closed", "recording_lost"})
 TrialResult = Literal["success", "fail"]
 """What the operator scores a trial. Aborting a trial is not a result: an aborted attempt is not scored."""
 
+MAX_MULTI_EVAL_ITEMS = 100
+"""Maximum target or logged items per trial in multi-eval mode."""
+
+
+class MultiEvalConfig(BaseModel):
+    """Configuration for multi-eval mode where each trial evaluates multiple repeated items/units.
+
+    When ``target_count`` is set (e.g. 5 objects on a table), a trial auto-finishes once ``target_count`` items are
+    logged; finishing early or timing out pads remaining items as ``fail``. When ``target_count`` is ``None``
+    (open-ended, e.g. continuous conveyor sorting), items are tallied until the operator finishes or time runs out.
+    Optional ``scene_counts`` override the target count for specific scene IDs.
+    """
+
+    target_count: Annotated[
+        int | None,
+        Field(ge=1, le=MAX_MULTI_EVAL_ITEMS, description="Target items per trial; null = open-ended counter"),
+    ] = 5
+    scene_counts: dict[SceneId, Annotated[int, Field(ge=1, le=MAX_MULTI_EVAL_ITEMS)]] = Field(
+        default_factory=dict,
+        description="Optional per-scene target count overrides keyed by scene id",
+    )
+
+
+def trial_target_count(multi_eval: MultiEvalConfig | None, scene_id: str) -> int | None:
+    """Target item count for one trial's scene, or ``None`` for standard / open-ended multi-eval."""
+    if multi_eval is None:
+        return None
+    if scene_id in multi_eval.scene_counts:
+        return multi_eval.scene_counts[scene_id]
+    return multi_eval.target_count
+
+
+def normalize_item_outcomes(
+    outcomes: list[TrialResult] | None,
+    *,
+    target_count: int | None,
+    pad_missing_as_fail: bool = False,
+) -> list[TrialResult]:
+    """Validate/clamp item outcomes for a multi-eval trial and optionally pad unlogged items as fail on finalize."""
+    items = list(outcomes or [])
+    if target_count is not None:
+        items = items[:target_count]
+        if pad_missing_as_fail and len(items) < target_count:
+            items.extend(["fail"] * (target_count - len(items)))
+    return items
+
+
+def derive_multi_eval_result(outcomes: list[TrialResult], target_count: int | None) -> TrialResult:
+    """Overall pass/fail for a multi-eval trial: ``success`` iff all target (or logged, >=1) items succeeded."""
+    if target_count is not None:
+        all_ok = len(outcomes) >= target_count and all(o == "success" for o in outcomes[:target_count])
+        return "success" if all_ok else "fail"
+    return "success" if len(outcomes) > 0 and all(o == "success" for o in outcomes) else "fail"
+
 
 class EvaluationCreate(BaseModel):
     # The prototype's ``outcomes`` are gone: refuse them rather than drop them unnoticed.
@@ -365,6 +419,9 @@ class EvaluationCreate(BaseModel):
         description=f"The labels trials can carry; {TIMEOUT_LABEL!r} is added if no label has that name",
     )
     control: EvaluationControl = EvaluationControl()
+    multi_eval: MultiEvalConfig | None = Field(
+        None, description="Enable multi-eval (multiple pass/fail items per trial); null = standard single pass/fail"
+    )
     after_trial: AfterTrial = "teleop"
     environment_id: UUID | None = Field(None, description="If set, a trial starts only with this environment loaded")
     dataset_id: UUID = Field(description="Every trial is recorded into this dataset as one episode")
@@ -434,6 +491,8 @@ class EvaluationTrial(BaseModel):
     notes: str = ""
     vibe_score: Annotated[int | None, Field(ge=1, le=5)] = None
     """Optional 1-5 subjective quality ('vibe') rating."""
+    item_outcomes: list[TrialResult] | None = None
+    """Ordered per-item outcomes (``success`` / ``fail``) in multi-eval mode; ``None`` for standard evaluations."""
     aborts: int = 0
     """Attempts of this trial that were aborted (not scored) and run again."""
     attempt: int = 0
@@ -467,6 +526,10 @@ class ModelScore(BaseModel):
     """Scored trials."""
     planned: int
     skipped: int
+    items_succeeded: int = 0
+    """Total items succeeded across scored trials (multi-eval)."""
+    items_total: int = 0
+    """Total items evaluated across scored trials (multi-eval)."""
 
 
 class EvaluationSummary(BaseIDModel):
@@ -481,6 +544,8 @@ class EvaluationSummary(BaseIDModel):
     time_limit_s: float | None
     labels: list[EvaluationLabel]
     control: EvaluationControl
+    multi_eval: MultiEvalConfig | None = None
+    """Multi-eval configuration; ``None`` for standard single pass/fail evaluations."""
     after_trial: AfterTrial
     environment_id: UUID | None
     dataset_id: UUID | None
@@ -548,17 +613,29 @@ class Evaluation(EvaluationSummary):
             trial.editable = (editable is not None and trial.status in {"stopped", "scored"}) or (
                 trial.index == editable
             )
-        self.model_scores = model_scores(self.models, self.trials)
+        self.model_scores = model_scores(self.models, self.trials, self.multi_eval)
         return self
 
 
-def model_scores(models: list[EvaluationModel], trials: list[EvaluationTrial]) -> list[ModelScore]:
+def model_scores(
+    models: list[EvaluationModel],
+    trials: list[EvaluationTrial],
+    multi_eval: MultiEvalConfig | None = None,
+) -> list[ModelScore]:
     """Each model's score in pick order (its slot): scored trials, successes, trials planned to run, skipped."""
     scores = []
     for slot, model in enumerate(models):
         mine = [trial for trial in trials if trial_matches_slot(trial, slot, model)]
         scored = [trial for trial in mine if trial.status == "scored" and trial.result is not None]
         skipped = sum(trial.status == "skipped" for trial in mine)
+        items_succeeded = 0
+        items_total = 0
+        if multi_eval is not None:
+            for trial in scored:
+                target = trial_target_count(multi_eval, trial.scene_id)
+                items = normalize_item_outcomes(trial.item_outcomes, target_count=target, pad_missing_as_fail=True)
+                items_succeeded += sum(o == "success" for o in items)
+                items_total += len(items)
         scores.append(
             ModelScore(
                 model_id=model.model_id,
@@ -567,6 +644,8 @@ def model_scores(models: list[EvaluationModel], trials: list[EvaluationTrial]) -
                 n=len(scored),
                 planned=len(mine) - skipped,
                 skipped=skipped,
+                items_succeeded=items_succeeded,
+                items_total=items_total,
             )
         )
     return scores
@@ -628,7 +707,11 @@ class TrialScore(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     result: TrialResult | None = Field(
-        description="Success or Fail; null keeps the result of an already scored trial (a note or label change only)"
+        None,
+        description=(
+            "Success or Fail; null keeps the result of an already scored trial, "
+            "or derives it from item_outcomes in multi-eval"
+        ),
     )
     attempt: Annotated[
         int, Field(ge=1, description="The attempt scored (``EvaluationTrial.attempt``); refused if another started")
@@ -639,6 +722,12 @@ class TrialScore(BaseModel):
     notes: Annotated[str | None, Field(max_length=5000)] = Field(None, description="Left out, the note is kept")
     vibe_score: Annotated[int | None, Field(ge=1, le=5)] = Field(
         None, description="Optional 1-5 vibe rating; omitted keeps existing, explicit null clears when sent"
+    )
+    item_outcomes: Annotated[list[TrialResult] | None, Field(max_length=MAX_MULTI_EVAL_ITEMS)] = Field(
+        None,
+        description=(
+            "Multi-eval ordered per-item outcomes; when omitted on finalize, existing live-tallied items are finalized"
+        ),
     )
 
     @model_validator(mode="after")
@@ -685,6 +774,9 @@ class TrialAnnotation(BaseModel):
     vibe_score: Annotated[int | None, Field(ge=1, le=5)] = Field(
         None, description="Optional 1-5 vibe rating; omitted keeps existing, explicit null clears when sent"
     )
+    item_outcomes: Annotated[list[TrialResult] | None, Field(max_length=MAX_MULTI_EVAL_ITEMS)] = Field(
+        None, description="Multi-eval live per-item tally updated while the trial runs or while editable"
+    )
 
 
 class SuccessStats(BaseModel):
@@ -702,6 +794,17 @@ class SuccessStats(BaseModel):
     """Attempts aborted (not scored); never part of ``n``."""
     labels: dict[str, int] = Field(default_factory=dict)
     """Scored trials carrying each label, by label id (a trial counts once per label)."""
+    items_succeeded: int = 0
+    """Total items succeeded across scored trials (multi-eval)."""
+    items_total: int = 0
+    """Total items evaluated across scored trials (multi-eval)."""
+    item_success_rate: float | None = None
+    """``items_succeeded / items_total`` across scored trials (multi-eval); ``None`` when ``items_total`` is 0."""
+    item_ci_low: float | None = None
+    item_ci_high: float | None = None
+    """95 % Wilson score interval on ``items_succeeded / items_total``."""
+    avg_items_succeeded: float | None = None
+    """Mean items succeeded per scored trial (multi-eval)."""
 
 
 class ModelSceneResult(SuccessStats):

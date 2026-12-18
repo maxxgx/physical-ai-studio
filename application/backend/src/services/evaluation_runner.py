@@ -45,7 +45,10 @@ from schemas.evaluation import (
     SceneStart,
     TrialRuntime,
     TrialScore,
+    derive_multi_eval_result,
+    normalize_item_outcomes,
     trial_model_entry,
+    trial_target_count,
 )
 from schemas.runtime_session import ExpectedModel, LoadDatasetCommand, LoadModelCommand, StartModelEpisodeCommand
 from services.dataset_service import DatasetService
@@ -994,7 +997,21 @@ class EvaluationRunner:
                 raise EvaluationService._refusal(trial, score.attempt)
             # Before a running trial is stopped: a refused score never stops it, and the operator's stop is no timeout.
             check_timeout_not_added(evaluation, trial, label_ids=score.label_ids, add_label_ids=score.add_label_ids)
-            if score.result is None and trial.status != "scored":
+            stop_reason_result = score.result
+            if evaluation.multi_eval is not None:
+                target = trial_target_count(evaluation.multi_eval, trial.scene_id)
+                sent_items = "item_outcomes" in score.model_fields_set and score.item_outcomes is not None
+                raw_items = score.item_outcomes if sent_items else trial.item_outcomes
+                normalized = normalize_item_outcomes(raw_items, target_count=target, pad_missing_as_fail=True)
+                if stop_reason_result is None or sent_items:
+                    stop_reason_result = derive_multi_eval_result(normalized, target)
+            elif "item_outcomes" in score.model_fields_set and score.item_outcomes is not None:
+                raise EvaluationError(
+                    "item_outcomes can only be set on a multi-eval evaluation.",
+                    error_code="not_multi_eval",
+                    http_status=400,
+                )
+            elif score.result is None and trial.status != "scored":
                 raise EvaluationError(
                     f"Trial {trial.index} has no result yet: send Success or Fail.",
                     error_code="result_required",
@@ -1002,7 +1019,7 @@ class EvaluationRunner:
                 )
             if trial.status == "running":
                 running = self._running_attempt(evaluation, trial)
-                await self._hold(running, save=True, reason=score.result or "fail")
+                await self._hold(running, save=True, reason=stop_reason_result or "fail")
                 async with self._db() as db:
                     # The result stands even if the session ended meanwhile: then the trial has no recording.
                     trial = await EvaluationService(db).trial_stopped(

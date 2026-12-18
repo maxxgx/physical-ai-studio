@@ -76,4 +76,58 @@ describe('RunPanel', () => {
         expect(screen.queryByTestId('load-failed')).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Skip its trials' })).not.toBeInTheDocument();
     });
+
+    it('renders multi-eval live tally card and +1 Success / +1 Fail / Finish controls while running', async () => {
+        const runningTrial = getMockedEvaluationTrial({
+            index: 0,
+            model_id: 'model-a',
+            scene_id: 's1',
+            status: 'running',
+            attempt: 1,
+            item_outcomes: ['success', 'fail'],
+        });
+        const multiEval = getMockedEvaluation({
+            multi_eval: { target_count: 5, scene_counts: {} },
+            trials: [runningTrial],
+        });
+        const multiRun = {
+            ...run,
+            phase: { kind: 'running', trial: runningTrial, live: null },
+            trial: runningTrial,
+            liveItemOutcomes: ['success', 'fail'],
+            tallyItem: rs.fn(),
+            undoItem: rs.fn(),
+            finishMultiTrial: rs.fn(),
+        } as unknown as RunController;
+        server.use(
+            http.get('/api/projects/{project_id}/robots/{robot_id}', () =>
+                HttpResponse.json({ id: 'robot-1', name: 'reBot', type: 'real_arm' } as never)
+            ),
+            http.get('/api/robots/catalog', () => HttpResponse.json([{ type: 'real_arm', simulation: null }] as never))
+        );
+        const session = createFakeSession(getMockedSessionState());
+        render(
+            <session.Provider>
+                <RunPanel
+                    evaluation={multiEval}
+                    run={multiRun}
+                    restPill='held'
+                    armReady
+                    isCovered={false}
+                    onUncover={rs.fn()}
+                    onEdit={rs.fn()}
+                    onNote={rs.fn()}
+                    onRunAgain={rs.fn()}
+                />
+            </session.Provider>,
+            {
+                route: '/projects/project-1/evaluations/evaluation-1/run',
+                path: '/projects/:project_id/evaluations/:evaluation_id/run',
+            }
+        );
+        expect(await screen.findByTestId('multi-tally-card')).toHaveTextContent('1 / 5 ok');
+        expect(screen.getByRole('button', { name: /\+1 Success/i })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /\+1 Fail/i })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /Finish trial \(1\/5\)/i })).toBeInTheDocument();
+    });
 });

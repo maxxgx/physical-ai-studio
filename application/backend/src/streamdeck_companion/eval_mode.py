@@ -149,6 +149,26 @@ class EvalSnapshot:
         key = f"{target.get('index')}:{target.get('attempt', 0)}"
         return self.local_vibe if self.local_vibe_key == key else None
 
+    def is_multi_eval(self) -> bool:
+        return isinstance(self.evaluation.get("multi_eval"), dict)
+
+    def trial_target_count(self, trial: dict[str, Any] | None) -> int | None:
+        me = self.evaluation.get("multi_eval")
+        if not isinstance(me, dict):
+            return None
+        sid = str((trial or {}).get("scene_id") or "")
+        scene_counts = me.get("scene_counts")
+        if isinstance(scene_counts, dict) and sid in scene_counts and isinstance(scene_counts[sid], int):
+            return int(scene_counts[sid])
+        tc = me.get("target_count")
+        return int(tc) if isinstance(tc, int) else None
+
+    def trial_item_outcomes(self, trial: dict[str, Any] | None) -> list[str]:
+        raw = (trial or {}).get("item_outcomes")
+        if not isinstance(raw, list):
+            return []
+        return [str(o) for o in raw if o in {"success", "fail"}]
+
 
 def _label_row_keys(snapshot: EvalSnapshot, target_trial: dict[str, Any] | None) -> list[Key]:
     """Three bottom-row keys (indices 4, 5, 6) for one-tap colored labels.
@@ -202,7 +222,7 @@ def _label_row_keys(snapshot: EvalSnapshot, target_trial: dict[str, Any] | None)
     return row
 
 
-def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> list[Key]:
+def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> list[Key]:  # noqa: PLR0911
     """The 8 Stream Deck keys for EVAL mode (same layout on Neo and Stream Deck +).
 
     Row 1 (between): [ START / MOVE+GO ] [ SCENE RDY ] [ --- ]        [ HOLD ]
@@ -235,6 +255,44 @@ def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> li
     if phase in {"running", "stopped"} and trial is not None:
         row2_labels = _label_row_keys(snapshot, trial)
         idx = int(trial.get("index", 0))
+        if snapshot.is_multi_eval():
+            items = snapshot.trial_item_outcomes(trial)
+            ok_count = sum(o == "success" for o in items)
+            target = snapshot.trial_target_count(trial)
+            tally = f"{ok_count}/{target}" if target is not None else f"{ok_count}/{len(items)}"
+            finish_key = Key(
+                "FINISH",
+                POLICY,
+                ({"command": "eval:finish_multi"},),
+                icon="check",
+                live=phase == "running",
+                detail=tally,
+                done=f"Saved · {tally}",
+            )
+            return [
+                finish_key,
+                Key(
+                    "+1 OK",
+                    SAVE,
+                    ({"command": "eval:tally_item", "outcome": "success"},),
+                    icon="check",
+                    detail=tally,
+                    done="+1 Success",
+                ),
+                Key(
+                    "+1 FAIL",
+                    CORRECTING,
+                    ({"command": "eval:tally_item", "outcome": "fail"},),
+                    icon="cross",
+                    detail=f"{len(items) - ok_count} fail",
+                    done="+1 Fail",
+                ),
+                hold,
+                *row2_labels,
+                Key("ABORT", DISCARD, ({"command": "eval:abort"},), icon="stop", hold_s=0.5, done="Aborted (unscored)")
+                if phase == "running"
+                else arms_tab,
+            ]
         return [
             Key(
                 f"T{idx + 1:02d}",
@@ -323,7 +381,7 @@ def eval_keys(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> li
     return [start_key, scene_key, go_start_key, hold, *_label_row_keys(snapshot, prev_trial), rerun_key]
 
 
-def eval_screen_lines(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> tuple[str, str]:
+def eval_screen_lines(snapshot: EvalSnapshot | None, state: dict[str, Any] | None) -> tuple[str, str]:  # noqa: PLR0911
     """Two-line status text for the Neo info screen in EVAL mode."""
     if state is None:
         return ("EVAL · No session", "Open Evaluate Run page")
@@ -342,6 +400,12 @@ def eval_screen_lines(snapshot: EvalSnapshot | None, state: dict[str, Any] | Non
     if phase == "moving":
         return (f"EVAL · T{idx:02d}/{total}", "Moving arm to start pose…")
     if phase == "running":
+        if snapshot.is_multi_eval():
+            items = snapshot.trial_item_outcomes(trial)
+            ok_count = sum(o == "success" for o in items)
+            target = snapshot.trial_target_count(trial)
+            tally = f"{ok_count}/{target}" if target is not None else f"{ok_count}/{len(items)}"
+            return (f"EVAL · T{idx:02d}/{total} · {tally}", f"{model[:18]}{vibe_txt}")
         return (f"EVAL · T{idx:02d}/{total} · REC", f"{model[:18]}{vibe_txt}")
     scene_num, _ = snapshot.trial_scene(trial)
     ready = "Ready" if snapshot.is_scene_ready() else "Press SCENE RDY"
@@ -388,8 +452,7 @@ class EvalClient:
                         (
                             e
                             for e in ordered
-                            if e.get("status") != "finished"
-                            and (not env_id or e.get("environment_id") == env_id)
+                            if e.get("status") != "finished" and (not env_id or e.get("environment_id") == env_id)
                         ),
                         None,
                     )

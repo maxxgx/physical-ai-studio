@@ -32,6 +32,7 @@ import { useProjectId } from '../../projects/use-project';
 import { evaluationInvalidates, scenePhotoUrl, useEvaluationResults } from '../api';
 import { evaluationWhen, formatDuration, formatWhen, trialSeconds } from '../format';
 import { LabelTag } from '../label-chip';
+import { aggregateItems, formatItemFraction, isMultiEval, multiEvalSummaryLabel, trialItemCounts } from '../multi-eval';
 import { jointName } from '../run/arm-card';
 import {
     isInterrupted,
@@ -51,8 +52,8 @@ import { TrialEditorDialog } from '../trial-editor';
 import { newEvaluationUrl } from '../urls';
 import { SceneGhostReplayDialog, sceneRecordedTrials } from './scene-ghost-replay';
 
-import ghostClasses from './scene-ghost-replay.module.css';
 import classes from './results-view.module.css';
+import ghostClasses from './scene-ghost-replay.module.css';
 
 const EVALUATION = '/api/projects/{project_id}/evaluations/{evaluation_id}';
 const RESET_TO_DRAFT = `${EVALUATION}/reset-to-draft`;
@@ -65,9 +66,10 @@ const VIBE_COLORS: Record<number, string> = {
     5: '#5ce09a',
 };
 
-const vibeStyle = (score: number): CSSProperties => ({
-    '--vibe-tone': VIBE_COLORS[Math.min(5, Math.max(1, Math.round(score)))] ?? '#7ab8ff',
-}) as CSSProperties;
+const vibeStyle = (score: number): CSSProperties =>
+    ({
+        '--vibe-tone': VIBE_COLORS[Math.min(5, Math.max(1, Math.round(score)))] ?? '#7ab8ff',
+    }) as CSSProperties;
 
 /** How often, and how many times, a missing trial still is asked for again before it reads "No preview". */
 export const THUMBNAIL_RETRY = { ms: 5000, times: 24 };
@@ -92,18 +94,34 @@ export const ModelScore = ({ trials, finishedEarly }: { trials: SchemaEvaluation
 };
 
 /** A trial's result as a mark, or how it ended without one. */
-const ResultMark = ({ trial }: { trial: SchemaEvaluationTrial }) =>
-    trial.status === 'scored' ? (
+const ResultMark = ({ evaluation, trial }: { evaluation: SchemaEvaluation; trial: SchemaEvaluationTrial }) => {
+    if (trial.status !== 'scored') {
+        return <span className={clsx(classes.mark, classes.todo)} aria-hidden />;
+    }
+    const multi = isMultiEval(evaluation);
+    const counts = multi ? trialItemCounts(trial, evaluation.multi_eval) : null;
+    if (counts?.isPartial) {
+        return (
+            <span className={clsx(classes.mark, classes.partial)} aria-hidden>
+                ◐
+            </span>
+        );
+    }
+    return (
         <span className={clsx(classes.mark, trial.result === 'success' ? classes.ok : classes.fail)} aria-hidden>
             {trial.result === 'success' ? <Checkmark /> : <Close />}
         </span>
-    ) : (
-        <span className={clsx(classes.mark, classes.todo)} aria-hidden />
     );
+};
 
-/** "Success", "Fail", or what happened to a trial without a result. */
-const resultText = (trial: SchemaEvaluationTrial) => {
+/** "Success", "Fail", or "3/5 partial" in multi-eval. */
+const resultText = (evaluation: SchemaEvaluation, trial: SchemaEvaluationTrial) => {
     if (trial.status === 'scored') {
+        if (isMultiEval(evaluation)) {
+            const counts = trialItemCounts(trial, evaluation.multi_eval);
+            const frac = formatItemFraction(counts.succeeded, counts.total);
+            return counts.isFullPass ? `${frac} · Full` : counts.isPartial ? `${frac} · Partial` : `${frac} · Fail`;
+        }
         return trial.result === 'success' ? 'Success' : 'Fail';
     }
     if (trial.status === 'skipped') {
@@ -167,13 +185,7 @@ export const TrialStill = ({
 };
 
 /** Embedded dataset EpisodeViewer for one trial when its recorded episode is available; falls back to TrialStill. */
-const TrialEpisodePlayer = ({
-    evaluation,
-    trial,
-}: {
-    evaluation: SchemaEvaluation;
-    trial: SchemaEvaluationTrial;
-}) => {
+const TrialEpisodePlayer = ({ evaluation, trial }: { evaluation: SchemaEvaluation; trial: SchemaEvaluationTrial }) => {
     const { project_id } = useProjectId();
     const datasetId = evaluation.dataset_id ?? null;
     const episodeIndex = trial.episode_index ?? null;
@@ -276,10 +288,29 @@ const TrialSheet = ({
                         <dd>{`Scene ${sceneNumber(evaluation, trial.scene_id)} · ${scene?.name ?? ''}`}</dd>
                         <dt>Result</dt>
                         <dd>
-                            {resultText(trial)}
+                            {resultText(evaluation, trial)}
                             {trial.status === 'scored' && (trial.aborts ?? 0) > 0 ? ' · Restarted' : ''}
                             {seconds !== null ? ` · ${formatDuration(seconds)}` : ''}
                         </dd>
+                        {isMultiEval(evaluation) && trial.status === 'scored' && (
+                            <>
+                                <dt>Items</dt>
+                                <dd className={classes.itemDotsRow}>
+                                    {trialItemCounts(trial, evaluation.multi_eval).outcomes.map((o, i) => (
+                                        <span
+                                            key={i}
+                                            className={clsx(
+                                                classes.itemDot,
+                                                o === 'success' ? classes.ok : classes.fail
+                                            )}
+                                            title={`Item #${i + 1}: ${o === 'success' ? 'Success' : 'Fail'}`}
+                                        >
+                                            {o === 'success' ? '✓' : '✕'}
+                                        </span>
+                                    ))}
+                                </dd>
+                            </>
+                        )}
                         <dt>Vibe</dt>
                         <dd>
                             {trial.vibe_score != null ? (
@@ -292,9 +323,7 @@ const TrialSheet = ({
                         </dd>
                         <dt>Labels</dt>
                         <dd>
-                            {labels.length
-                                ? labels.map((label) => <LabelTag key={label.id} label={label} />)
-                                : '—'}
+                            {labels.length ? labels.map((label) => <LabelTag key={label.id} label={label} />) : '—'}
                         </dd>
                         <dt>Note</dt>
                         <dd>{trial.notes || '—'}</dd>
@@ -376,6 +405,8 @@ const RunSettings = ({ evaluation, robot }: { evaluation: SchemaEvaluation; robo
                         <dd>{ORDER_LABELS[evaluation.order as keyof typeof ORDER_LABELS] ?? evaluation.order}</dd>
                         <dt>Time limit</dt>
                         <dd>{evaluation.time_limit_s ? `${evaluation.time_limit_s} s` : '—'}</dd>
+                        <dt>Scoring</dt>
+                        <dd>{multiEvalSummaryLabel(evaluation.multi_eval, evaluation.scenes)}</dd>
                         <dt>Control</dt>
                         <dd>{controlText(control)}</dd>
                     </dl>
@@ -425,6 +456,7 @@ const Grid = ({
 }) => {
     const { project_id } = useProjectId();
     const trials = evaluation.trials ?? [];
+    const multi = isMultiEval(evaluation);
     const rows = visibleSlots
         .map((slot) => ({ slot, model: evaluation.models[slot] }))
         .filter(
@@ -441,7 +473,7 @@ const Grid = ({
                         selectedKey={rankBy}
                         onSelectionChange={(key) => key !== null && onRankBy(key as ModelRankBy)}
                         items={[
-                            { id: 'success', label: 'Rank: Success rate' },
+                            { id: 'success', label: multi ? 'Rank: Item rate' : 'Rank: Success rate' },
                             { id: 'vibe', label: 'Rank: Avg vibe' },
                             { id: 'time', label: 'Rank: Avg time' },
                             { id: 'slot', label: 'Order: Pick order' },
@@ -519,7 +551,14 @@ const Grid = ({
                                 </th>
                             );
                         })}
-                        <th className={classes.scoreHead}>Success</th>
+                        {multi ? (
+                            <>
+                                <th className={classes.scoreHead}>Items</th>
+                                <th className={classes.scoreHead}>Full pass</th>
+                            </>
+                        ) : (
+                            <th className={classes.scoreHead}>Success</th>
+                        )}
                         <th className={classes.scoreHead}>Avg Vibe</th>
                         <th className={classes.scoreHead}>Avg Time</th>
                     </tr>
@@ -528,21 +567,24 @@ const Grid = ({
                     {rows.map(({ slot, model }, rankIndex) => {
                         const own = trials.filter((trial) => trialBelongsToSlot(evaluation, trial, slot));
                         const scoredOwn = own.filter((trial) => trial.status === 'scored');
-                        const pct =
-                            scoredOwn.length > 0
-                                ? Math.round(
-                                      (100 * scoredOwn.filter((t) => t.result === 'success').length) / scoredOwn.length
-                                  )
-                                : null;
-                        const vibes = own
-                            .map((t) => t.vibe_score)
-                            .filter((v): v is number => typeof v === 'number');
+                        const itemAgg = multi ? aggregateItems(own, evaluation.multi_eval) : null;
+                        const modelResult = results.find((r) =>
+                            r.slot != null ? r.slot === slot : r.model_id === model.model_id
+                        );
+                        const pct = multi
+                            ? itemAgg && itemAgg.rate !== null
+                                ? Math.round(100 * itemAgg.rate)
+                                : null
+                            : scoredOwn.length > 0
+                              ? Math.round(
+                                    (100 * scoredOwn.filter((t) => t.result === 'success').length) / scoredOwn.length
+                                )
+                              : null;
+                        const vibes = own.map((t) => t.vibe_score).filter((v): v is number => typeof v === 'number');
                         const avgVibe = avgNumber(vibes);
-                        const times = scoredOwn
-                            .map((t) => trialSeconds(t))
-                            .filter((s): s is number => s !== null);
+                        const times = scoredOwn.map((t) => trialSeconds(t)).filter((s): s is number => s !== null);
                         const avgSec = avgNumber(times);
-                        const trained = results.find((result) => result.model_id === model.model_id)?.trained_on_set;
+                        const trained = modelResult?.trained_on_set;
                         const isSelected = selectedSlot === slot;
                         return (
                             <tr
@@ -579,6 +621,7 @@ const Grid = ({
                                     if (here.length === 1) {
                                         const [trial] = here;
                                         const seconds = trialSeconds(trial);
+                                        const counts = multi ? trialItemCounts(trial, evaluation.multi_eval) : null;
                                         return (
                                             <td key={scene.id}>
                                                 <button
@@ -586,18 +629,27 @@ const Grid = ({
                                                     className={classes.cell}
                                                     onClick={() => onOpen(trial)}
                                                 >
-                                                    <ResultMark trial={trial} />
+                                                    <ResultMark evaluation={evaluation} trial={trial} />
                                                     {trial.status === 'scored'
-                                                        ? isTimeout(evaluation, trial)
-                                                            ? 'Timeout'
-                                                            : seconds !== null
-                                                              ? formatDuration(seconds)
-                                                              : ''
-                                                        : resultText(trial)}
+                                                        ? counts
+                                                            ? `${formatItemFraction(counts.succeeded, counts.total)}${
+                                                                  isTimeout(evaluation, trial)
+                                                                      ? ' · Timeout'
+                                                                      : seconds !== null
+                                                                        ? ` · ${formatDuration(seconds)}`
+                                                                        : ''
+                                                              }`
+                                                            : isTimeout(evaluation, trial)
+                                                              ? 'Timeout'
+                                                              : seconds !== null
+                                                                ? formatDuration(seconds)
+                                                                : ''
+                                                        : resultText(evaluation, trial)}
                                                 </button>
                                             </td>
                                         );
                                     }
+                                    const cellItems = multi ? aggregateItems(here, evaluation.multi_eval) : null;
                                     return (
                                         <td key={scene.id}>
                                             <span className={classes.cell}>
@@ -609,24 +661,59 @@ const Grid = ({
                                                         aria-label={`Trial ${trialNumber(trial.index)}`}
                                                         onClick={() => onOpen(trial)}
                                                     >
-                                                        <ResultMark trial={trial} />
+                                                        <ResultMark evaluation={evaluation} trial={trial} />
                                                     </button>
                                                 ))}
-                                                {fraction(scored)}
+                                                {cellItems
+                                                    ? `${cellItems.succeeded}/${cellItems.total}`
+                                                    : fraction(scored)}
                                             </span>
                                         </td>
                                     );
                                 })}
-                                <td>
-                                    <span className={classes.rateWrap}>
-                                        {pct !== null && (
-                                            <span className={classes.rateTrack} aria-hidden>
-                                                <i style={{ width: `${pct}%` }} />
+                                {multi && itemAgg !== null ? (
+                                    <>
+                                        <td>
+                                            <span className={classes.rateWrap}>
+                                                {pct !== null && (
+                                                    <span className={classes.rateTrack} aria-hidden>
+                                                        <i style={{ width: `${pct}%` }} />
+                                                    </span>
+                                                )}
+                                                <span
+                                                    className={classes.multiItemRate}
+                                                    title={
+                                                        modelResult?.item_ci_low != null &&
+                                                        modelResult?.item_ci_high != null
+                                                            ? `95% Wilson CI: ${Math.round(
+                                                                  modelResult.item_ci_low * 100
+                                                              )}%–${Math.round(modelResult.item_ci_high * 100)}%`
+                                                            : undefined
+                                                    }
+                                                >
+                                                    <b>{`${itemAgg.succeeded}/${itemAgg.total}`}</b>
+                                                    {pct !== null && (
+                                                        <span className={classes.muted}>{` (${pct}%)`}</span>
+                                                    )}
+                                                </span>
                                             </span>
-                                        )}
-                                        <ModelScore trials={own} finishedEarly={!!evaluation.finished_early} />
-                                    </span>
-                                </td>
+                                        </td>
+                                        <td>
+                                            <ModelScore trials={own} finishedEarly={!!evaluation.finished_early} />
+                                        </td>
+                                    </>
+                                ) : (
+                                    <td>
+                                        <span className={classes.rateWrap}>
+                                            {pct !== null && (
+                                                <span className={classes.rateTrack} aria-hidden>
+                                                    <i style={{ width: `${pct}%` }} />
+                                                </span>
+                                            )}
+                                            <ModelScore trials={own} finishedEarly={!!evaluation.finished_early} />
+                                        </span>
+                                    </td>
+                                )}
                                 <td>
                                     {avgVibe !== null ? (
                                         <span className={classes.vibePill} style={vibeStyle(avgVibe)}>
@@ -636,9 +723,7 @@ const Grid = ({
                                         <span className={classes.muted}>—</span>
                                     )}
                                 </td>
-                                <td className={classes.muted}>
-                                    {avgSec !== null ? formatDuration(avgSec) : '—'}
-                                </td>
+                                <td className={classes.muted}>{avgSec !== null ? formatDuration(avgSec) : '—'}</td>
                             </tr>
                         );
                     })}
@@ -708,18 +793,31 @@ const Trials = ({
                             </td>
                             <td>{`Scene ${sceneNumber(evaluation, trial.scene_id)} · ${scene?.name ?? ''}`}</td>
                             <td>
-                                <span
-                                    className={clsx(
-                                        classes.result,
-                                        trial.status === 'scored' &&
-                                            (trial.result === 'success' ? classes.okText : classes.failText)
-                                    )}
-                                >
-                                    {resultText(trial)}
-                                </span>
-                                {trial.status === 'scored' && (trial.aborts ?? 0) > 0 && (
-                                    <span className={classes.tag}>Restarted</span>
-                                )}
+                                {(() => {
+                                    const counts = isMultiEval(evaluation)
+                                        ? trialItemCounts(trial, evaluation.multi_eval)
+                                        : null;
+                                    return (
+                                        <>
+                                            <span
+                                                className={clsx(
+                                                    classes.result,
+                                                    trial.status === 'scored' &&
+                                                        (trial.result === 'success'
+                                                            ? classes.okText
+                                                            : counts?.isPartial
+                                                              ? classes.partialText
+                                                              : classes.failText)
+                                                )}
+                                            >
+                                                {resultText(evaluation, trial)}
+                                            </span>
+                                            {trial.status === 'scored' && (trial.aborts ?? 0) > 0 && (
+                                                <span className={classes.tag}>Restarted</span>
+                                            )}
+                                        </>
+                                    );
+                                })()}
                             </td>
                             <td>
                                 {trial.vibe_score != null ? (
@@ -732,9 +830,7 @@ const Trials = ({
                             </td>
                             <td className={classes.muted}>{seconds !== null ? formatDuration(seconds) : '—'}</td>
                             <td>
-                                {labels.length
-                                    ? labels.map((label) => <LabelTag key={label.id} label={label} />)
-                                    : '—'}
+                                {labels.length ? labels.map((label) => <LabelTag key={label.id} label={label} />) : '—'}
                             </td>
                             <td className={classes.note}>{trial.notes || '—'}</td>
                             <td>
@@ -777,7 +873,7 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
     const [unseenOnly, setUnseenOnly] = useState(false);
     const [vibe4Only, setVibe4Only] = useState(false);
     const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
-    const [trialResultFilter, setTrialResultFilter] = useState<'all' | 'success' | 'fail'>('all');
+    const [trialResultFilter, setTrialResultFilter] = useState<'all' | 'success' | 'partial' | 'fail'>('all');
     const [trialSceneFilter, setTrialSceneFilter] = useState<string>('all');
     const runAgain = $api.useMutation('post', `${EVALUATION}/run-again`);
     const resetToDraft = $api.useMutation('post', RESET_TO_DRAFT, {
@@ -793,14 +889,13 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
 
     const visibleSlots = useMemo(() => {
         const q = modelSearch.trim().toLowerCase();
-        const trainedIds = new Set(
-            (results?.models ?? []).filter((m) => m.trained_on_set).map((m) => m.model_id)
-        );
+        const trainedIds = new Set((results?.models ?? []).filter((m) => m.trained_on_set).map((m) => m.model_id));
         const scoredMeta = evaluation.models.map((model, slot) => {
             const own = allTrials.filter((t) => trialBelongsToSlot(evaluation, t, slot));
             const scored = own.filter((t) => t.status === 'scored');
             const successes = scored.filter((t) => t.result === 'success').length;
-            const rate = scored.length > 0 ? successes / scored.length : -1;
+            const itemAgg = isMultiEval(evaluation) ? aggregateItems(own, evaluation.multi_eval) : null;
+            const rate = itemAgg ? (itemAgg.rate ?? -1) : scored.length > 0 ? successes / scored.length : -1;
             const vibes = own.map((t) => t.vibe_score).filter((v): v is number => typeof v === 'number');
             const avgVibe = avgNumber(vibes) ?? -1;
             const times = scored.map((t) => trialSeconds(t)).filter((s): s is number => s !== null);
@@ -835,7 +930,12 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
             const slot = trialSlot(evaluation, trial);
             if (!visibleSet.has(slot)) return false;
             if (selectedSlot !== null && slot !== selectedSlot) return false;
-            if (trialResultFilter !== 'all' && trial.result !== trialResultFilter) return false;
+            if (trialResultFilter === 'partial') {
+                if (!isMultiEval(evaluation) || trial.status !== 'scored') return false;
+                if (!trialItemCounts(trial, evaluation.multi_eval).isPartial) return false;
+            } else if (trialResultFilter !== 'all' && trial.result !== trialResultFilter) {
+                return false;
+            }
             if (trialSceneFilter !== 'all' && trial.scene_id !== trialSceneFilter) return false;
             return true;
         });
@@ -865,6 +965,11 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                 <div>
                     <h1 className={classes.title}>
                         {formatWhen(evaluationWhen(evaluation))}
+                        {isMultiEval(evaluation) && (
+                            <span className={classes.multiTag}>
+                                {multiEvalSummaryLabel(evaluation.multi_eval, evaluation.scenes)}
+                            </span>
+                        )}
                         {isUnfinished && !evaluation.finished_early && <span className={classes.tag}>Unfinished</span>}
                     </h1>
                     <span className={classes.sub}>
@@ -895,10 +1000,7 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                     >
                         Show in lineage
                     </Button>
-                    <Button
-                        variant='secondary'
-                        href={newEvaluationUrl(project_id, { editId: evaluation_id })}
-                    >
+                    <Button variant='secondary' href={newEvaluationUrl(project_id, { editId: evaluation_id })}>
                         Edit setup
                     </Button>
                     <Button variant='secondary' onPress={() => void onRunAgain()}>
@@ -966,13 +1068,22 @@ export const ResultsView = ({ evaluation }: { evaluation: SchemaEvaluation }) =>
                         width='size-1600'
                         selectedKey={trialResultFilter}
                         onSelectionChange={(key) =>
-                            key !== null && setTrialResultFilter(key as 'all' | 'success' | 'fail')
+                            key !== null && setTrialResultFilter(key as 'all' | 'success' | 'partial' | 'fail')
                         }
-                        items={[
-                            { id: 'all', label: 'All results' },
-                            { id: 'success', label: 'Success only' },
-                            { id: 'fail', label: 'Fail only' },
-                        ]}
+                        items={
+                            isMultiEval(evaluation)
+                                ? [
+                                      { id: 'all', label: 'All results' },
+                                      { id: 'success', label: 'Full pass only' },
+                                      { id: 'partial', label: 'Partial only' },
+                                      { id: 'fail', label: 'Fail / partial' },
+                                  ]
+                                : [
+                                      { id: 'all', label: 'All results' },
+                                      { id: 'success', label: 'Success only' },
+                                      { id: 'fail', label: 'Fail only' },
+                                  ]
+                        }
                     >
                         {(item) => <Item key={item.id}>{item.label}</Item>}
                     </Picker>

@@ -2,9 +2,9 @@ from db.schema import EvaluationDB, EvaluationLabelDB, EvaluationTrialDB, SceneS
 from repositories.mappers.base_mapper_interface import IBaseMapper
 from schemas.evaluation import Evaluation, EvaluationLabel, EvaluationTrial, SceneSet, normal_label_name
 
-_ANNOTATIONS = {"index", "label_ids", "notes", "vibe_score", "editable"}
-"""Trial fields not in its own columns (``label_ids``), written only with the labels (``notes``, ``vibe_score``),
-or worked out on read (``editable``)."""
+_ANNOTATIONS = {"index", "label_ids", "notes", "vibe_score", "item_outcomes", "editable"}
+"""Trial fields not in its own columns (``label_ids``), written only with the labels (``notes``, ``vibe_score``,
+``item_outcomes``), or worked out on read (``editable``)."""
 
 _TRIAL_JSON = {"start_pose_offset", "runtime"}
 """Trial fields stored as JSON."""
@@ -44,7 +44,11 @@ class EvaluationTrialMapper(IBaseMapper):
         fields.update(db_schema.model_dump(mode="json", include=_TRIAL_JSON))
         fields["model_id"] = str(db_schema.model_id)
         return EvaluationTrialDB(
-            position=db_schema.index, notes=db_schema.notes, vibe_score=db_schema.vibe_score, **fields
+            position=db_schema.index,
+            notes=db_schema.notes,
+            vibe_score=db_schema.vibe_score,
+            item_outcomes=list(db_schema.item_outcomes) if db_schema.item_outcomes is not None else None,
+            **fields,
         )
 
     @staticmethod
@@ -57,6 +61,7 @@ class EvaluationTrialMapper(IBaseMapper):
                 "index": model.position,
                 "notes": model.notes,
                 "vibe_score": model.vibe_score,
+                "item_outcomes": model.item_outcomes,
                 "label_ids": label_ids,
                 **fields,
             }
@@ -99,6 +104,7 @@ class EvaluationMapper(IBaseMapper):
             trial_order=db_schema.order,
             time_limit_s=db_schema.time_limit_s,
             control=data["control"],
+            multi_eval=data["multi_eval"],
             after_trial=db_schema.after_trial,
             environment_id=data["environment_id"],
             dataset_id=data["dataset_id"],
@@ -136,6 +142,7 @@ class EvaluationMapper(IBaseMapper):
                 "time_limit_s": model.time_limit_s,
                 "labels": [EvaluationLabelMapper.from_schema(label) for label in model.labels],
                 "control": model.control,
+                "multi_eval": model.multi_eval,
                 "after_trial": model.after_trial,
                 "environment_id": model.environment_id,
                 "dataset_id": model.dataset_id,

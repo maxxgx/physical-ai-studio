@@ -60,6 +60,7 @@ class Deck(Protocol):
     def key_cols(self) -> int: ...
     @property
     def is_grid_deck(self) -> bool: ...
+
     """True for 5x3+ key-grid decks without a strip/dials (MK.2, Original 15-key, XL)."""
 
 
@@ -212,9 +213,7 @@ class Controller:
             self.state = {
                 "session_id": summary.get("session_id"),
                 "project_id": self.project_id,
-                "environment": (
-                    {"name": summary.get("environment_name")} if summary.get("environment_name") else None
-                ),
+                "environment": ({"name": summary.get("environment_name")} if summary.get("environment_name") else None),
             }
             self.draw()
 
@@ -652,6 +651,57 @@ class Controller:
             self.draw()
             return Ack(True)
 
+        if cmd == "eval:tally_item":
+            attempt = int((snap.evaluation.get("live") or {}).get("attempt") or trial.get("attempt") or 0)
+            if attempt < 1:
+                return Ack(False, "Trial not running")
+            outcome = "success" if step.get("outcome") == "success" else "fail"
+            items = [*snap.trial_item_outcomes(trial), outcome]
+            target = snap.trial_target_count(trial)
+            if target is not None and len(items) >= target:
+                # Reached target N: auto-finalize trial with these item outcomes
+                items = items[:target]
+                body_fin: dict[str, Any] = {"result": None, "attempt": attempt, "item_outcomes": items}
+                vibe = snap.vibe_score()
+                if vibe is not None:
+                    body_fin["vibe_score"] = vibe
+                ok, res = await client.post(f"{base}/trials/{idx}/result", body_fin, timeout_s=60.0)
+                if not ok:
+                    return Ack(False, str(res))
+                if (fresh := await client.refresh(snap.project_id, snap.evaluation_id)) is not None:
+                    snap.evaluation = fresh
+                self.draw()
+                return Ack(True)
+            trial["item_outcomes"] = items
+            self.draw()
+            ok, res = await client.patch(
+                f"{base}/trials/{idx}",
+                {"attempt": attempt, "item_outcomes": items},
+            )
+            if not ok:
+                return Ack(False, str(res))
+            if isinstance(res, dict):
+                trial["item_outcomes"] = res.get("item_outcomes", items)
+            self.draw()
+            return Ack(True)
+
+        if cmd == "eval:finish_multi":
+            attempt = int((snap.evaluation.get("live") or {}).get("attempt") or trial.get("attempt") or 0)
+            if attempt < 1:
+                return Ack(False, "Trial not running")
+            items = snap.trial_item_outcomes(trial)
+            body_done: dict[str, Any] = {"result": None, "attempt": attempt, "item_outcomes": items}
+            vibe = snap.vibe_score()
+            if vibe is not None:
+                body_done["vibe_score"] = vibe
+            ok, res = await client.post(f"{base}/trials/{idx}/result", body_done, timeout_s=60.0)
+            if not ok:
+                return Ack(False, str(res))
+            if (fresh := await client.refresh(snap.project_id, snap.evaluation_id)) is not None:
+                snap.evaluation = fresh
+            self.draw()
+            return Ack(True)
+
         if cmd == "eval:abort":
             attempt = int((snap.evaluation.get("live") or {}).get("attempt") or trial.get("attempt") or 0)
             if attempt < 1:
@@ -759,8 +809,8 @@ class Controller:
             self.draw()
             return
         keys = self.keys()
-        if index < len(keys) and keys[index].mode is not None:
-            self.mode = keys[index].mode
+        if index < len(keys) and (target_mode := keys[index].mode) is not None:
+            self.mode = target_mode
             self.draw()
             return
         if self.mode != "eval" and index in MODE_KEYS:
@@ -1274,7 +1324,8 @@ async def keep_deck(controller: Controller, brightness: int) -> None:  # noqa: C
 
             device.set_dial_callback(on_dial)
 
-        if hasattr(device, "set_touchscreen_callback") and getattr(device, "TOUCHSCREEN_PIXEL_WIDTH", 0):
+        touch_width = getattr(device, "TOUCHSCREEN_PIXEL_WIDTH", None)
+        if hasattr(device, "set_touchscreen_callback") and bool(touch_width):
 
             def on_touch(_device: Any, event: Any, value: Any) -> None:
                 name = getattr(event, "name", str(event)).upper()

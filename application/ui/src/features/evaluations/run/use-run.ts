@@ -7,6 +7,7 @@ import { SchemaEvaluation, SchemaEvaluationTrial } from '../../../api/openapi-sp
 import { useProjectId } from '../../projects/use-project';
 import { useRuntimeSession } from '../../runtime-session/runtime-session-provider';
 import { errorCode, errorMessage, evaluationInvalidates } from '../api';
+import { ItemOutcome, MAX_MULTI_EVAL_ITEMS, trialTargetCount } from '../multi-eval';
 import { derivePhase, InFlight, RunPhase, trialModel } from './run-model';
 
 const TRIAL = '/api/projects/{project_id}/evaluations/{evaluation_id}/trials/{index}';
@@ -338,6 +339,74 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         });
     };
 
+    const [optimisticItems, setOptimisticItems] = useState<{ key: string; items: ItemOutcome[] } | null>(null);
+    const liveItemKey = trial !== null ? `${trial.index}:${trial.attempt ?? 0}` : null;
+    const liveItemOutcomes: ItemOutcome[] =
+        liveItemKey !== null && optimisticItems !== null && optimisticItems.key === liveItemKey
+            ? optimisticItems.items
+            : (trial?.item_outcomes ?? []).filter((o): o is ItemOutcome => o === 'success' || o === 'fail');
+
+    const finishMultiTrial = (explicitItems?: ItemOutcome[]) => {
+        if (phase.kind !== 'running' || trial === null) {
+            return null;
+        }
+        const attempt = evaluation.live?.index === trial.index ? evaluation.live.attempt : (trial.attempt ?? 0);
+        const items = explicitItems ?? liveItemOutcomes;
+        return stop(
+            () =>
+                score.mutateAsync({
+                    params: path(trial.index),
+                    body: { result: null, attempt, item_outcomes: items },
+                }),
+            trial.index,
+            trial.attempt ?? 0
+        );
+    };
+
+    const tallyItem = (outcome: ItemOutcome) => {
+        if (phase.kind !== 'running' || trial === null || evaluation.multi_eval == null || liveItemKey === null) {
+            return;
+        }
+        const target = trialTargetCount(evaluation.multi_eval, trial.scene_id);
+        const cap = target ?? MAX_MULTI_EVAL_ITEMS;
+        if (liveItemOutcomes.length >= cap) {
+            return;
+        }
+        const next: ItemOutcome[] = [...liveItemOutcomes, outcome];
+        setOptimisticItems({ key: liveItemKey, items: next });
+        if (target !== null && next.length >= target) {
+            void finishMultiTrial(next);
+            return;
+        }
+        const attempt = evaluation.live?.index === trial.index ? evaluation.live.attempt : (trial.attempt ?? 0);
+        void annotate.mutateAsync({
+            params: path(trial.index),
+            body: {
+                attempt,
+                item_outcomes: next,
+            },
+        });
+    };
+
+    const undoItem = () => {
+        if (phase.kind !== 'running' || trial === null || evaluation.multi_eval == null || liveItemKey === null) {
+            return;
+        }
+        if (liveItemOutcomes.length === 0) {
+            return;
+        }
+        const next = liveItemOutcomes.slice(0, -1);
+        setOptimisticItems({ key: liveItemKey, items: next });
+        const attempt = evaluation.live?.index === trial.index ? evaluation.live.attempt : (trial.attempt ?? 0);
+        void annotate.mutateAsync({
+            params: path(trial.index),
+            body: {
+                attempt,
+                item_outcomes: next,
+            },
+        });
+    };
+
     const skipModel = async (model_id: string) => {
         await skip.mutateAsync({ params: { path: { project_id, evaluation_id, model_id } } });
         setLoad(null);
@@ -375,6 +444,10 @@ export const useRun = (evaluation: SchemaEvaluation) => {
         pendingStop: () => stopping.current,
         toggleLabel,
         setVibeScore,
+        liveItemOutcomes,
+        tallyItem,
+        undoItem,
+        finishMultiTrial,
         skipModel,
         finishEarly,
     };

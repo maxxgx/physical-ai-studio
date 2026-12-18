@@ -18,8 +18,11 @@ from schemas.evaluation import (
     EvaluationResults,
     ModelResult,
     ModelSceneResult,
+    MultiEvalConfig,
     SuccessStats,
+    normalize_item_outcomes,
     trial_matches_slot,
+    trial_target_count,
 )
 
 if TYPE_CHECKING:
@@ -52,12 +55,21 @@ def _aborted(trial: EvaluationTrial) -> int:
     return trial.aborts + interrupted
 
 
-def _stats(trials: Iterable[EvaluationTrial]) -> SuccessStats:
+def _stats(trials: Iterable[EvaluationTrial], multi_eval: MultiEvalConfig | None = None) -> SuccessStats:
     """Over the trials planned to run: a skipped trial is never planned, scored or aborted."""
     trials = [trial for trial in trials if trial.status != "skipped"]
     scored = [trial for trial in trials if trial.status == "scored" and trial.result is not None]
     successes = sum(trial.result == "success" for trial in scored)
     interval = wilson_interval(successes, len(scored))
+    items_succeeded = 0
+    items_total = 0
+    if multi_eval is not None:
+        for trial in scored:
+            target = trial_target_count(multi_eval, trial.scene_id)
+            items = normalize_item_outcomes(trial.item_outcomes, target_count=target, pad_missing_as_fail=True)
+            items_succeeded += sum(o == "success" for o in items)
+            items_total += len(items)
+    item_interval = wilson_interval(items_succeeded, items_total) if items_total > 0 else None
     return SuccessStats(
         n=len(scored),
         successes=successes,
@@ -67,6 +79,12 @@ def _stats(trials: Iterable[EvaluationTrial]) -> SuccessStats:
         planned=len(trials),
         aborted=sum(_aborted(trial) for trial in trials),
         labels=dict(Counter(str(label_id) for trial in scored for label_id in set(trial.label_ids))),
+        items_succeeded=items_succeeded,
+        items_total=items_total,
+        item_success_rate=items_succeeded / items_total if items_total > 0 else None,
+        item_ci_low=item_interval[0] if item_interval else None,
+        item_ci_high=item_interval[1] if item_interval else None,
+        avg_items_succeeded=items_succeeded / len(scored) if (multi_eval is not None and scored) else None,
     )
 
 
@@ -97,7 +115,7 @@ def evaluation_results(evaluation: Evaluation, trained_on_set: Collection[UUID] 
             slot=slot,
             scene_id=scene.id,
             skipped=_skipped(trials_of(slot, scene.id)),
-            **_stats(trials_of(slot, scene.id)).model_dump(),
+            **_stats(trials_of(slot, scene.id), evaluation.multi_eval).model_dump(),
         )
         for slot, model in enumerate(evaluation.models)
         for scene in evaluation.scenes
@@ -110,7 +128,7 @@ def evaluation_results(evaluation: Evaluation, trained_on_set: Collection[UUID] 
             trained_on_set=model.model_id in trained_on_set,
             skipped=_skipped(trials_of(slot)),
             not_run=_not_run(trials_of(slot)),
-            **_stats(trials_of(slot)).model_dump(),
+            **_stats(trials_of(slot), evaluation.multi_eval).model_dump(),
         )
         for slot, model in enumerate(evaluation.models)
     ]
