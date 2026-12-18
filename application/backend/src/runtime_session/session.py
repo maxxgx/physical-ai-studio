@@ -83,6 +83,7 @@ from schemas.runtime_session import (
     DiscardEpisodeCommand,
     EpisodeEnded,
     ErrorMessage,
+    GetStateCommand,
     HeldReply,
     HoldAndDiscardCommand,
     HoldAndSaveCommand,
@@ -168,6 +169,7 @@ def _available_memory_bytes() -> int:
 
 def _model_key(model_id: UUID, backend: str, device: str, variant: VariantId) -> _ModelKey:
     return (model_id, backend, device, variant)
+
 
 _PARK_S = RobotWorker.stop_timeout_s + 5.0
 """How long a load waits for a closing session that holds one of its robots, which may park first."""
@@ -590,6 +592,8 @@ class RuntimeSession:
         # The dataset worker serves the other episode commands; whether to start one needs what the session knows.
         bus.serve(command_key("start_episode"), StartEpisodeCommand, self.start_episode)
         bus.serve(command_key("unload_dataset"), UnloadDatasetCommand, self._unload_dataset_command)
+        # For a client that joins the bus later than the socket, like the Stream Deck companion.
+        bus.serve(command_key("get_state"), GetStateCommand, lambda _command: StateMessage(data=self.state()))
         # The evaluation runner's: an episode and its model control in one step, and a hold before the save.
         bus.serve(command_key("start_model_episode"), StartModelEpisodeCommand, self._start_model_episode_command)
         bus.serve(command_key("hold_and_save"), HoldAndSaveCommand, self._hold_and_save_command)
@@ -2694,9 +2698,7 @@ def _describe_control(config: ControlConfig) -> str:
     fields = config.model_dump(exclude={"type"})
     if (execution := fields.pop("execution", None)) is not None:
         if execution.get("mode") == "rtc":
-            fields.update(
-                {k: v for k, v in execution.items() if k != "request_threshold" and v is not None}
-            )
+            fields.update({k: v for k, v in execution.items() if k != "request_threshold" and v is not None})
         else:
             fields["mode"] = execution["mode"]
             fields["request_threshold"] = execution["request_threshold"]

@@ -648,6 +648,17 @@ class HoldAndSaveCommand(BaseModel):
     episode_id: str = Field(max_length=64)
 
 
+class GetStateCommand(BaseModel):
+    """Ask the session for its state, answered with a ``StateMessage``.
+
+    For a second client on the session's bus (the Stream Deck companion), which joins after the
+    browser's socket has already received the state it starts from.
+    """
+
+    command: Literal["get_state"] = "get_state"
+    request_id: str = ""
+
+
 class HoldAndDiscardCommand(BaseModel):
     """Internal: as ``hold_and_save``, but the episode is discarded once the follower holds."""
 
