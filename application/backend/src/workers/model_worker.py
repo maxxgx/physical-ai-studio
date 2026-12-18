@@ -47,6 +47,7 @@ def rpc_keys(worker_id: str | None = None) -> tuple[str, str, str]:
     prefix = f"rpc/model/{worker_id}"
     return f"{prefix}/infer", f"{prefix}/reset", f"{prefix}/ready"
 
+
 # The model input names physicalai.inference expects.
 STATE = "state"
 TASK = "task"

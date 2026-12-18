@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
@@ -103,7 +103,7 @@ class LeaderMonitor:
                 await asyncio.wait_for(stopping.wait(), self._period)
 
 
-def _read(leader: Robot, store: Callable[[], Store | None] | None) -> object:
+def _read(leader: Robot, store: Callable[[], Store | None] | None) -> Any:
     """One reading, after the follower's joints reach a leader that needs them (on the same thread)."""
     if store is not None:
         pass_follower(leader, store())

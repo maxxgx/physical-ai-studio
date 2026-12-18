@@ -126,7 +126,10 @@
     font-size: var(--spectrum-global-dimension-font-size-75);
     font-weight: 600;
     cursor: pointer;
-    transition: background 0.12s, border-color 0.12s, filter 0.12s;
+    transition:
+        background 0.12s,
+        border-color 0.12s,
+        filter 0.12s;
 }
 
 .labelChip[aria-pressed='true'] {

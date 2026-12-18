@@ -15,12 +15,7 @@ import {
 } from '@geti-ui/ui';
 import { Add, Close } from '@geti-ui/ui/icons';
 
-import {
-    SchemaDraftModel,
-    SchemaDraftProblem,
-    SchemaExecutionConfig,
-    SchemaModel,
-} from '../../../api/openapi-spec';
+import { SchemaDraftModel, SchemaDraftProblem, SchemaExecutionConfig, SchemaModel } from '../../../api/openapi-spec';
 import { defaultBackend } from '../../models/backend-selection/backend-selection';
 import { INFERENCE_BACKENDS } from '../../models/inference-backends';
 import { LABEL_COLORS, LabelColor } from '../labels';
@@ -113,11 +108,7 @@ const ModelColorPicker = ({
     onChange: (next: LabelColor | null) => void;
 }) => (
     <DialogTrigger type='popover'>
-        <ActionButton
-            isQuiet
-            UNSAFE_className={classes.modelColorButton}
-            aria-label={`Color of ${name}`}
-        >
+        <ActionButton isQuiet UNSAFE_className={classes.modelColorButton} aria-label={`Color of ${name}`}>
             <SlotSwatch slot={slot} color={color} />
         </ActionButton>
         {(close) => (

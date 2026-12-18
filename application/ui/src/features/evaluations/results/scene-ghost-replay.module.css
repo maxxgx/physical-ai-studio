@@ -261,7 +261,10 @@
     padding: 8px 9px;
     background: var(--spectrum-global-color-gray-75);
     cursor: pointer;
-    transition: border-color 0.12s, opacity 0.12s, background 0.12s;
+    transition:
+        border-color 0.12s,
+        opacity 0.12s,
+        background 0.12s;
     display: flex;
     flex-direction: column;
     gap: 5px;

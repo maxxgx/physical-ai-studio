@@ -264,7 +264,8 @@
     gap: var(--spectrum-global-dimension-size-100);
     padding: 3px 6px 3px var(--spectrum-global-dimension-size-125);
     border-radius: var(--spectrum-alias-border-radius-regular);
-    border: 1px solid color-mix(in srgb, var(--spectrum-global-color-blue-500) 45%, var(--spectrum-global-color-gray-400));
+    border: 1px solid
+        color-mix(in srgb, var(--spectrum-global-color-blue-500) 45%, var(--spectrum-global-color-gray-400));
     background: var(--spectrum-global-color-gray-200);
 }
 

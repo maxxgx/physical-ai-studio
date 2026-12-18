@@ -1,11 +1,6 @@
 import { describe, expect, it } from '@rstest/core';
 
-import {
-    computeTargetWeights,
-    hexToRgb,
-    pickRolloutAtCameraPixel,
-    slotHexColor,
-} from './ghost-replay-engine';
+import { computeTargetWeights, hexToRgb, pickRolloutAtCameraPixel, slotHexColor } from './ghost-replay-engine';
 
 describe('ghost-replay-engine', () => {
     it('maps slot colors deterministically and parses hex RGB', () => {

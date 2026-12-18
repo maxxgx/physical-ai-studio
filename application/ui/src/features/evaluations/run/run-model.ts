@@ -122,11 +122,8 @@ export const trialModel = (evaluation: SchemaEvaluation, trial: SchemaEvaluation
 };
 
 /** Whether ``trial`` belongs to ``evaluation.models[slot]``. */
-export const trialBelongsToSlot = (
-    evaluation: SchemaEvaluation,
-    trial: SchemaEvaluationTrial,
-    slot: number
-): boolean => trialSlot(evaluation, trial) === slot;
+export const trialBelongsToSlot = (evaluation: SchemaEvaluation, trial: SchemaEvaluationTrial, slot: number): boolean =>
+    trialSlot(evaluation, trial) === slot;
 
 /** Display name for one model entry: adds execution mode suffix when the same model appears in multiple slots. */
 export const modelDisplayName = (evaluation: Pick<SchemaEvaluation, 'models' | 'control'>, slot: number): string => {

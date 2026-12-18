@@ -261,7 +261,9 @@ class ProcessModel:
         if self.inputs.relative_rtc_mask is None:
             return ()
         try:
-            from physicalai.inference.preprocessors.relative_rtc_prefix import RelativeRTCPrefixPreprocessor
+            from physicalai.inference.preprocessors.relative_rtc_prefix import (  # pyrefly: ignore[missing-import]
+                RelativeRTCPrefixPreprocessor,
+            )
         except ImportError:
             return ()
         return (RelativeRTCPrefixPreprocessor(self.inputs.relative_rtc_mask),)

@@ -1,4 +1,12 @@
-import { CSSProperties, PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    CSSProperties,
+    PointerEvent as ReactPointerEvent,
+    useCallback,
+    useEffect,
+    useMemo,
+    useRef,
+    useState,
+} from 'react';
 
 import { Button, ButtonGroup, Content, Dialog, Divider, Heading, Loading } from '@geti-ui/ui';
 import { useQueries } from '@tanstack/react-query';
@@ -95,9 +103,7 @@ export const SceneGhostReplayDialog = ({ evaluation, scene, sceneIndex, close }:
     // Recorded trials on this scene, ordered by model slot then trial index
     const sceneTrials = useMemo(() => {
         const list = sceneRecordedTrials(evaluation, scene.id ?? '');
-        return [...list].sort(
-            (a, b) => trialSlot(evaluation, a) - trialSlot(evaluation, b) || a.index - b.index
-        );
+        return [...list].sort((a, b) => trialSlot(evaluation, a) - trialSlot(evaluation, b) || a.index - b.index);
     }, [evaluation, scene.id]);
 
     // Fetch dataset + environment so we can resolve the 3D robot URDF
@@ -183,10 +189,7 @@ export const SceneGhostReplayDialog = ({ evaluation, scene, sceneIndex, close }:
     const camKeys = useMemo(() => orderedCameraKeys(episodes), [episodes]);
     const primaryCam = camKeys[0] ?? null;
     const secondaryCams = camKeys.slice(1);
-    const maxDurationS = useMemo(
-        () => Math.max(0.5, ...rollouts.map((r) => r.durationS)),
-        [rollouts]
-    );
+    const maxDurationS = useMemo(() => Math.max(0.5, ...rollouts.map((r) => r.durationS)), [rollouts]);
 
     // UI state
     const [visibleMap, setVisibleMap] = useState<Record<string, boolean>>({});
@@ -548,32 +551,31 @@ export const SceneGhostReplayDialog = ({ evaluation, scene, sceneIndex, close }:
         setPinnedId((prev) => (prev === id ? null : id));
     };
 
-    const handleCameraPointerMove = (camKey: string, width: number, height: number) => (
-        event: ReactPointerEvent<HTMLDivElement>
-    ) => {
-        const rect = event.currentTarget.getBoundingClientRect();
-        const nx = Math.min(0.999, Math.max(0, (event.clientX - rect.left) / rect.width));
-        const ny = Math.min(0.999, Math.max(0, (event.clientY - rect.top) / rect.height));
-        if (camKey === primaryCam && blendMode === 'wipe' && event.buttons === 1) {
-            setWipePos(Math.min(0.95, Math.max(0.05, nx)));
-            return;
-        }
-        const visibleIds = rollouts.filter((r) => isVisible(r.id)).map((r) => r.id);
-        const hit = pickRolloutAtCameraPixel({
-            visibleIds,
-            pinnedId,
-            blendMode,
-            wipePos,
-            frameCache: frameCacheRef.current[camKey],
-            width,
-            height,
-            nx,
-            ny,
-        });
-        if (hit !== hoveredId) {
-            setHoveredId(hit);
-        }
-    };
+    const handleCameraPointerMove =
+        (camKey: string, width: number, height: number) => (event: ReactPointerEvent<HTMLDivElement>) => {
+            const rect = event.currentTarget.getBoundingClientRect();
+            const nx = Math.min(0.999, Math.max(0, (event.clientX - rect.left) / rect.width));
+            const ny = Math.min(0.999, Math.max(0, (event.clientY - rect.top) / rect.height));
+            if (camKey === primaryCam && blendMode === 'wipe' && event.buttons === 1) {
+                setWipePos(Math.min(0.95, Math.max(0.05, nx)));
+                return;
+            }
+            const visibleIds = rollouts.filter((r) => isVisible(r.id)).map((r) => r.id);
+            const hit = pickRolloutAtCameraPixel({
+                visibleIds,
+                pinnedId,
+                blendMode,
+                wipePos,
+                frameCache: frameCacheRef.current[camKey],
+                width,
+                height,
+                nx,
+                ny,
+            });
+            if (hit !== hoveredId) {
+                setHoveredId(hit);
+            }
+        };
 
     const robotTracks: GhostRobotTrack[] = useMemo(
         () =>
@@ -586,7 +588,7 @@ export const SceneGhostReplayDialog = ({ evaluation, scene, sceneIndex, close }:
         [isVisible, rollouts]
     );
 
-    const focusedRollout = activeFocusId ? rollouts.find((r) => r.id === activeFocusId) ?? null : null;
+    const focusedRollout = activeFocusId ? (rollouts.find((r) => r.id === activeFocusId) ?? null) : null;
 
     const renderWeightHud = () => {
         const visible = rollouts.filter((r) => isVisible(r.id));
@@ -951,12 +953,7 @@ export const SceneGhostReplayDialog = ({ evaluation, scene, sceneIndex, close }:
                     )}
 
                     <div className={classes.transport}>
-                        <Button
-                            variant='secondary'
-                            isQuiet
-                            onPress={() => handleScrub(0)}
-                            aria-label='Rewind to start'
-                        >
+                        <Button variant='secondary' isQuiet onPress={() => handleScrub(0)} aria-label='Rewind to start'>
                             ⏮
                         </Button>
                         <Button variant='accent' onPress={() => setIsPlaying((prev) => !prev)}>

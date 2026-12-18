@@ -584,5 +584,3 @@ def test_edit_existing_evaluation_in_place_preserves_scored_trials(client, db, s
     assert scored[0]["notes"] == "great"
     assert scored[0]["episode_index"] == 0
     assert updated["status"] == "running"
-
-

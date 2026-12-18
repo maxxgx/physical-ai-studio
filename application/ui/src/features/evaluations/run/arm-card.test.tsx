@@ -463,27 +463,30 @@ describe('Real arm between trials', () => {
     it.each([
         ['other joints on the leader', { comparable: false }],
         ['units that are not degrees', { unit: 'unknown' as const }],
-    ])("says it can't compare positions (%s), keeps Take over with leader…, and invents no jump", async (_, alignment) => {
-        const view = render();
-        view.publish({ alignment: { ...getMockedAlignment(LEADER), ...alignment } });
+    ])(
+        "says it can't compare positions (%s), keeps Take over with leader…, and invents no jump",
+        async (_, alignment) => {
+            const view = render();
+            view.publish({ alignment: { ...getMockedAlignment(LEADER), ...alignment } });
 
-        const card = await expandLeader();
-        expect(card).toHaveTextContent('Not comparable');
-        expect(within(card).queryByTestId('arm-number')).not.toBeInTheDocument();
-        expect(card).toHaveTextContent('Base · Shoulder · Elbow · Wrist · Wrist yaw · Wrist roll');
-        await userEvent.click(within(card).getByRole('button', { name: 'Take over with leader…' }));
-        const dialog = await screen.findByRole('alertdialog');
-        expect(dialog).toHaveTextContent('The arm jumps to the leader’s pose, however far');
-        expect(dialog).not.toHaveTextContent('°');
-        await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
-        // No measured jump, so no bound: only the robot it was confirmed on.
-        expect(view.session.sent).toContainEqual({
-            command: 'set_control',
-            control: { type: 'teleop' },
-            environment_generation: 0,
-        });
-        expect(view.session.sent.some(({ command }) => command === 'take_over_when_aligned')).toBe(false);
-    });
+            const card = await expandLeader();
+            expect(card).toHaveTextContent('Not comparable');
+            expect(within(card).queryByTestId('arm-number')).not.toBeInTheDocument();
+            expect(card).toHaveTextContent('Base · Shoulder · Elbow · Wrist · Wrist yaw · Wrist roll');
+            await userEvent.click(within(card).getByRole('button', { name: 'Take over with leader…' }));
+            const dialog = await screen.findByRole('alertdialog');
+            expect(dialog).toHaveTextContent('The arm jumps to the leader’s pose, however far');
+            expect(dialog).not.toHaveTextContent('°');
+            await userEvent.click(within(dialog).getByRole('button', { name: 'Take over' }));
+            // No measured jump, so no bound: only the robot it was confirmed on.
+            expect(view.session.sent).toContainEqual({
+                command: 'set_control',
+                control: { type: 'teleop' },
+                environment_generation: 0,
+            });
+            expect(view.session.sent.some(({ command }) => command === 'take_over_when_aligned')).toBe(false);
+        }
+    );
 });
 
 describe('Departing', () => {

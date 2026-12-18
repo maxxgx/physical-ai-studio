@@ -201,9 +201,7 @@ export const renderGhostCameraCanvas = ({
 
             // Layer 2: Unfocused rollouts' moving objects as faint color-tinted ghosts BEHIND
             const ghostScale =
-                focusMode === 'clean'
-                    ? 0
-                    : (focusMode === 'solo' ? 0.3 : 0.48) * (0.55 + ghostAlpha * 1.25);
+                focusMode === 'clean' ? 0 : (focusMode === 'solo' ? 0.3 : 0.48) * (0.55 + ghostAlpha * 1.25);
 
             if (ghostScale > 0.01) {
                 for (const other of bufs) {
@@ -277,9 +275,7 @@ export const renderGhostCameraCanvas = ({
                     const [cr, cg, cb] = other.rgb;
                     for (let p = 0; p < bd.length; p += 4) {
                         const diff =
-                            Math.abs(od[p] - bd[p]) +
-                            Math.abs(od[p + 1] - bd[p + 1]) +
-                            Math.abs(od[p + 2] - bd[p + 2]);
+                            Math.abs(od[p] - bd[p]) + Math.abs(od[p + 1] - bd[p + 1]) + Math.abs(od[p + 2] - bd[p + 2]);
                         if (diff > 36) {
                             const k = Math.min(1, (diff - 36) / 75) * ghostW;
                             const tr = od[p] * (1 - tintMix) + cr * tintMix;
